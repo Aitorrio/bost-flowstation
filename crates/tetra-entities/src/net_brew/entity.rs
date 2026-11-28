@@ -1533,7 +1533,7 @@ impl BrewEntity {
             let Some(jitter) = self.dl_jitter.get_mut(uuid) else {
                 continue;
             };
-            jitter.maybe_warn_unhealthy(*uuid);
+            jitter.maybe_warn_unhealthy(*uuid, call.source_issi, call.dest_gssi);
             if let Some(frame) = jitter.pop_ready() {
                 to_send.push((carrier_num, ts, *uuid, jitter.target_frames(), frame));
             }
