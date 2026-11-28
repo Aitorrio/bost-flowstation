@@ -2495,3 +2495,91 @@ fn test_release_in_traffic_mode_is_still_stolen() {
     assert_goes_to_common_control(&pdu);
     assert!(!umac_of(&mut test).channel_scheduler.circuit_is_active(Direction::Dl, 2));
 }
+
+/// On an encrypted cell the D-RELEASE on the traffic channel is encrypted together with its
+/// channel allocation: everything after the channel allocation flag (EN 300 392-7 clause
+/// 6.7.1.2), with the group's ESI in the header (clause 4.2.6). A group configured as clear
+/// stays clear.
+#[test]
+fn test_release_on_an_encrypted_cell() {
+    use tetra_config::bluestation::{CfgAie, CipherKey};
+    use tetra_entities::aie::cipher::CellCipher;
+
+    debug::setup_logging_verbose();
+    // In hangtime (SCH/F signalling) and while somebody talks (stolen half slot).
+    for (clear_group, hangtime) in [(false, true), (true, true), (false, false)] {
+        let aie = CfgAie {
+            class3: None,
+            enabled: true,
+            ksg: 1,
+            sckn: 1,
+            sck: CipherKey([0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01, 0x23]),
+            sck_vn: 1,
+            clear_groups: if clear_group { vec![released_group().ssi] } else { vec![] },
+        };
+        let mut config = ComponentTest::get_default_test_config(StackMode::Bs);
+        config.security.aie = Some(aie.clone());
+        let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 4 };
+        let mut test = ComponentTest::from_config(config, Some(dltime));
+        let cfg = test.get_shared_config();
+        let cipher = {
+            let c = cfg.config();
+            std::sync::Arc::new(CellCipher::new(&aie, &[c.cell.main_carrier], c.cell.location_area, c.cell.colour_code))
+        };
+        let mut umac = UmacBs::new(cfg, None);
+        umac.set_cipher(Some(cipher.clone()));
+        test.register_entity(umac);
+        test.populate_entities(vec![], vec![TetraEntity::Lmac, TetraEntity::Cmce]);
+        test.submit_message(open_shared_voice_circuit(2));
+        if hangtime {
+            test.submit_message(floor_released(2));
+        }
+        test.run_stack(Some(4));
+        test.dump_sinks();
+
+        let sdu = sdu_bits(40);
+        test.submit_message(close_shared_voice_circuit(2));
+        test.submit_message(call_ended(2));
+        test.submit_message(stealing_req(released_group(), &sdu, Some((MAIN_CARRIER, 2)), None, None));
+        test.run_stack(Some(24));
+
+        let on_air_ssi = if clear_group { released_group().ssi } else { cipher.esi(released_group().ssi) };
+        let mut found = None;
+        for slot in downlink_slots(test.dump_sinks()).into_iter().filter(|s| s.ts.t == 2) {
+            let Some(blk) = &slot.blk1 else { continue };
+            let mut b = blk.mac_block.clone();
+            b.seek(0);
+            // The header up to the channel allocation flag is always clear.
+            if b.read_bits(2) != Some(0) {
+                continue;
+            }
+            b.seek(13);
+            if b.read_bits(3) == Some(1) && b.read_bits(24) == Some(on_air_ssi as u64) {
+                found = Some((blk.clone(), slot.ts, slot.carrier_num));
+            }
+        }
+        let (blk, ts, carrier) = found.expect("D-RELEASE on the traffic channel with the address as it goes on air");
+        assert_eq!(blk.logical_channel, if hangtime { LogicalChannel::SchF } else { LogicalChannel::Stch });
+
+        // PDU type 2, fill 1, grant 1, encryption 2, RA 1, length 6, address type 3, SSI 24,
+        // power control, slot granting and channel allocation flags: 43 bits, then the element.
+        const CLEAR_HDR: usize = 43;
+        const CHAN_ALLOC: usize = 27;
+        let mut block = blk.mac_block.clone();
+        if !clear_group {
+            cipher.kss(carrier, ts, false).apply(&mut block, CLEAR_HDR, CHAN_ALLOC + sdu.len(), 0);
+        }
+        block.seek(0);
+        let pdu = MacResource::from_bitbuf(&mut block).unwrap();
+        assert_eq!(pdu.encryption_mode != 0, !clear_group);
+        assert_goes_to_common_control(&pdu);
+        assert_eq!(read_bits(&mut block, sdu.len()), sdu, "TM-SDU after decryption");
+
+        if !clear_group {
+            // Without decryption neither the element nor the TM-SDU is readable.
+            let mut raw = blk.mac_block.clone();
+            raw.seek(CLEAR_HDR + CHAN_ALLOC);
+            assert_ne!(read_bits(&mut raw, sdu.len()), sdu);
+        }
+    }
+}
