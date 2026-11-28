@@ -2583,3 +2583,264 @@ fn test_release_on_an_encrypted_cell() {
         }
     }
 }
+
+fn ul_speech_frame(ts: u8, rssi_dbfs: f32) -> SapMsg {
+    SapMsg {
+        sap: Sap::TmdSap,
+        src: TetraEntity::Lmac,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::TmdCircuitDataInd(tetra_saps::tmd::TmdCircuitDataInd {
+            carrier_num: MAIN_CARRIER,
+            ts,
+            data: vec![0u8; 274],
+            rssi_dbfs,
+        }),
+    }
+}
+
+fn talker_rssi_reports(test: &mut ComponentTest) -> Vec<(u32, f32)> {
+    test.deliver_all_messages();
+    test.dump_sinks()
+        .into_iter()
+        .filter_map(|m| match m.msg {
+            SapMsgInner::MsRssiUpdate { issi, rssi_dbfs } if m.dest == TetraEntity::Mm => Some((issi, rssi_dbfs)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// While a radio talks its level is reported about once a second, as the mean of the speech
+/// frames that decoded. Before, a level was reported only from the random access (PTT press).
+#[test]
+fn test_talking_radio_level_is_reported_once_a_second() {
+    let mut test = ComponentTest::new(StackMode::Bs, Some(TdmaTime { h: 0, m: 1, f: 1, t: 1 }));
+    test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Cmce, TetraEntity::Mm, TetraEntity::Brew]);
+    test.submit_message(open_shared_voice_circuit(2));
+    let floor = |granted: bool| SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Cmce,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::CmceCallControl(if granted {
+            CallControl::FloorGranted { call_id: 1, source_issi: 1000001, dest_gssi: 1000002, carrier_num: MAIN_CARRIER, ts: 2 }
+        } else {
+            CallControl::RemoteFloorGranted { call_id: 1, carrier_num: MAIN_CARRIER, ts: 2 }
+        }),
+    };
+    test.submit_message(floor(true));
+    assert!(talker_rssi_reports(&mut test).is_empty());
+
+    // 17 speech frames (one multiframe): one report with their mean.
+    for i in 0..17 {
+        test.submit_message(ul_speech_frame(2, if i % 2 == 0 { -30.0 } else { -32.0 }));
+    }
+    let reports = talker_rssi_reports(&mut test);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].0, 1000001);
+    assert!((reports[0].1 - (-30.0 * 9.0 - 32.0 * 8.0) / 17.0).abs() < 0.01, "{reports:?}");
+
+    // Frames that did not decode carry no level and do not count.
+    for _ in 0..16 {
+        test.submit_message(ul_speech_frame(2, -40.0));
+    }
+    for _ in 0..10 {
+        test.submit_message(ul_speech_frame(2, f32::NEG_INFINITY));
+    }
+    assert!(talker_rssi_reports(&mut test).is_empty());
+    test.submit_message(ul_speech_frame(2, -40.0));
+    assert_eq!(talker_rssi_reports(&mut test), vec![(1000001, -40.0)]);
+
+    // A network speaker: the uplink carries no local radio, nothing is reported.
+    for _ in 0..5 {
+        test.submit_message(ul_speech_frame(2, -20.0));
+    }
+    test.submit_message(floor(false));
+    for _ in 0..40 {
+        test.submit_message(ul_speech_frame(2, -20.0));
+    }
+    assert!(talker_rssi_reports(&mut test).is_empty());
+
+    // The floor comes back to a local radio: counting starts again from zero.
+    test.submit_message(floor(true));
+    for _ in 0..16 {
+        test.submit_message(ul_speech_frame(2, -50.0));
+    }
+    assert!(talker_rssi_reports(&mut test).is_empty());
+    test.submit_message(ul_speech_frame(2, -50.0));
+    assert_eq!(talker_rssi_reports(&mut test), vec![(1000001, -50.0)]);
+}
+
+// Field case 2026-11-26: in hangtime a listener acknowledged a downlink message with a stand-alone
+// BL-ACK in a MAC-ACCESS without a capacity request. Only accesses with a capacity request were
+// acknowledged on an assigned channel, so the radio repeated the access five times (clause
+// 23.5.1.4.8) and every copy was logged as an unexpected ACK.
+
+/// MAC-ACCESS as the radio sent it: a stand-alone BL-ACK (N(R) = 1), no capacity request.
+fn listener_bl_ack_access() -> SapMsg {
+    let mut uplink = BitBuffer::new_autoexpand(92);
+    MacAccess {
+        fill_bits: true,
+        encrypted: false,
+        addr: Some(listener_addr()),
+        event_label: None,
+        length_ind: Some(6),
+        frag_flag: None,
+        reservation_req: None,
+    }
+    .to_bitbuf(&mut uplink);
+    // BL-ACK without FCS, N(R) = 1, then fill bits up to the 6-octet length.
+    let sdu = BitBuffer::from_bitstr("00111100");
+    for i in 0..sdu.get_len() {
+        uplink.write_bits(sdu.peek_bits_startoffset(i, 1).unwrap(), 1);
+    }
+    uplink.seek(0);
+
+    SapMsg {
+        sap: Sap::TmvSap,
+        src: TetraEntity::Lmac,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::TmvUnitdataInd(TmvUnitdataInd {
+            carrier_num: MAIN_CARRIER,
+            pdu: uplink,
+            block_num: PhyBlockNum::Block1,
+            logical_channel: LogicalChannel::SchHu,
+            crc_pass: true,
+            scrambling_code: 864282631,
+            rssi_dbfs: f32::NEG_INFINITY,
+        }),
+    }
+}
+
+#[test]
+fn test_listener_access_without_capacity_request_in_hangtime_is_acknowledged() {
+    debug::setup_logging_verbose();
+    let mut test = call_in_hangtime();
+
+    test.submit_message(listener_bl_ack_access());
+    test.run_stack(Some(12));
+    let slots = downlink_slots(test.dump_sinks());
+    let resources = resources_for_listener(&slots, 2);
+
+    assert!(
+        resources.iter().any(|pdu| pdu.random_access_flag),
+        "a random access on the assigned channel must be answered with the random access flag \
+         even without a capacity request (clauses 23.5.1.4.8, 23.5.1.4.12), otherwise the radio repeats it"
+    );
+    assert!(
+        resources.iter().all(|pdu| pdu.slot_granting_element.is_none()),
+        "no capacity was asked for, so nothing is granted"
+    );
+}
+
+#[test]
+fn test_access_without_capacity_request_in_own_reserved_slot_is_not_flagged() {
+    // Reserved access (clause 23.5.2) is not a random access: no acknowledgement flag.
+    debug::setup_logging_verbose();
+    let mut test = call_in_hangtime();
+
+    {
+        let umac = umac_of(&mut test);
+        let mut t = TdmaTime { h: 0, m: 1, f: 1, t: 2 };
+        for _ in 0..(18 * 60) {
+            if umac.channel_scheduler.ul_get_slot_owner(t, PhyBlockNum::Block1).is_none() {
+                umac.channel_scheduler.ul_reserve_grant(LISTENER_ISSI, vec![t], true, None);
+            }
+            t = t.add_timeslots(4);
+        }
+    }
+
+    test.submit_message(listener_bl_ack_access());
+    test.run_stack(Some(12));
+    let slots = downlink_slots(test.dump_sinks());
+    let resources = resources_for_listener(&slots, 2);
+    assert!(
+        resources.iter().all(|pdu| !pdu.random_access_flag),
+        "an access in a subslot reserved for the radio is reserved access, not random access"
+    );
+}
+
+#[test]
+fn test_unsent_ack_without_capacity_request_does_not_flag_a_later_facch() {
+    // As test_unsent_grant_does_not_leave_random_access_flag_for_later_facch, for the
+    // acknowledgement that has no grant: when a new talker ends hangtime before it went out, it
+    // is dropped and must not turn up on a later FACCH to that radio.
+    debug::setup_logging_verbose();
+    let mut test = call_in_hangtime();
+
+    test.submit_message(listener_bl_ack_access());
+    test.submit_message(SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Cmce,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::CmceCallControl(CallControl::RemoteFloorGranted {
+            call_id: 1,
+            carrier_num: MAIN_CARRIER,
+            ts: 2,
+        }),
+    });
+    test.run_stack(Some(2));
+    let early = downlink_slots(test.dump_sinks());
+    assert!(
+        resources_for_listener(&early, 2).is_empty(),
+        "test premise: the acknowledgement is dropped before it goes out"
+    );
+
+    test.submit_message(SapMsg {
+        sap: Sap::TmaSap,
+        src: TetraEntity::Llc,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::TmaUnitdataReq(TmaUnitdataReq {
+            req_handle: 0,
+            pdu: BitBuffer::from_bitstr("1010101010101010"),
+            main_address: listener_addr(),
+            link_id: 2,
+            endpoint_id: 0,
+            stealing_permission: true,
+            subscriber_class: 0,
+            air_interface_encryption: None,
+            stealing_repeats_flag: None,
+            data_category: None,
+            carrier_num: Some(MAIN_CARRIER),
+            chan_alloc: Some(CmceChanAllocReq {
+                usage: Some(4),
+                carrier: Some(MAIN_CARRIER),
+                timeslots: [false, true, false, false],
+                alloc_type: ChanAllocType::Replace,
+                ul_dl_assigned: UlDlAssignment::Both,
+                cell_change: false,
+            }),
+            stealing_slot: None,
+            tx_reporter: None,
+        }),
+    });
+    test.run_stack(Some(8));
+    let slots = downlink_slots(test.dump_sinks());
+    let resources = resources_for_listener(&slots, 2);
+    assert!(!resources.is_empty(), "expected the FACCH to the listener on ts 2");
+    assert!(
+        resources.iter().all(|pdu| !pdu.random_access_flag),
+        "a later FACCH must not carry the flag of a dropped acknowledgement"
+    );
+}
+
+#[test]
+fn test_access_without_capacity_request_with_downlink_traffic_queues_no_acknowledgement() {
+    // With downlink traffic a MAC-RESOURCE of its own cannot go out in time. Nothing is queued,
+    // so no stale acknowledgement reaches the radio later (after the call, or many frames on).
+    debug::setup_logging_verbose();
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 4 };
+    let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
+    test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac, TetraEntity::Cmce]);
+    test.submit_message(open_shared_voice_circuit(2));
+    test.run_stack(Some(4));
+    test.dump_sinks();
+
+    test.submit_message(listener_bl_ack_access());
+    test.run_stack(Some(4));
+    test.submit_message(floor_released(2));
+    test.run_stack(Some(4 * 18 * 2));
+    let slots = downlink_slots(test.dump_sinks());
+    assert!(
+        resources_for_listener(&slots, 2).iter().all(|pdu| !pdu.random_access_flag),
+        "an access during downlink traffic must not be acknowledged later, out of context"
+    );
+}
