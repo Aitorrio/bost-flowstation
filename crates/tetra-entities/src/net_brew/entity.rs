@@ -64,6 +64,9 @@ const MAX_PENDING_INBOUND: usize = 4;
 /// talking — the entry (and the CMCE circuit behind it) would then live forever. Mirrors
 /// the 30s stale `pending_sds` reaper in the worker.
 const INBOUND_CALL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// One jitter / dropout warning (and so one station alert) per network talker in this time; the
+/// lines in between are logged at INFO. A bad link usually stays bad for the whole conversation.
+const JITTER_WARN_PER_TALKER: Duration = Duration::from_secs(600);
 
 // ─── Active call tracking ─────────────────────────────────────────
 
@@ -226,6 +229,8 @@ pub struct BrewEntity {
     dl_jitter: HashMap<Uuid, VoiceJitterBuffer>,
     /// Pending tails after GROUP_IDLE — media first, then NetworkCallEnd / hangtime.
     pending_tails: HashMap<Uuid, PendingTail>,
+    /// Network talkers with a jitter / dropout warning, and when (see `JITTER_WARN_PER_TALKER`).
+    jitter_warned: HashMap<u32, Instant>,
 
     /// Inbound GROUP_TX held until the first local MS affiliates (keyed by GSSI).
     pending_inbound: HashMap<u32, PendingInbound>,
@@ -350,6 +355,7 @@ impl BrewEntity {
             active_calls: HashMap::new(),
             dl_jitter: HashMap::new(),
             pending_tails: HashMap::new(),
+            jitter_warned: HashMap::new(),
             pending_inbound: HashMap::new(),
             hanging_calls: HashMap::new(),
             ul_forwarded: HashMap::new(),
@@ -1535,7 +1541,11 @@ impl BrewEntity {
             let Some(jitter) = self.dl_jitter.get_mut(uuid) else {
                 continue;
             };
-            jitter.maybe_warn_unhealthy(*uuid, call.source_issi, call.dest_gssi);
+            let now = Instant::now();
+            let may_warn = talker_may_warn(&self.jitter_warned, call.source_issi, now);
+            if jitter.maybe_warn_unhealthy(*uuid, call.source_issi, call.dest_gssi, may_warn) {
+                note_talker_warned(&mut self.jitter_warned, call.source_issi, now);
+            }
             if let Some(frame) = jitter.pop_ready() {
                 to_send.push((carrier_num, ts, *uuid, jitter.target_frames(), frame));
             }
@@ -2998,6 +3008,35 @@ fn ms_cell(directory: Option<&SharedDirectory>, issi: u32, own: CellId) -> CellI
     directory
         .and_then(|d| d.read().expect("site directory").location(issi))
         .unwrap_or(own)
+}
+
+/// Whether a network talker may get a jitter / dropout warning now (one per `JITTER_WARN_PER_TALKER`).
+fn talker_may_warn(warned: &HashMap<u32, Instant>, issi: u32, now: Instant) -> bool {
+    warned.get(&issi).is_none_or(|at| now.duration_since(*at) >= JITTER_WARN_PER_TALKER)
+}
+
+/// Remember a talker's jitter / dropout warning; forget the ones that have lapsed.
+fn note_talker_warned(warned: &mut HashMap<u32, Instant>, issi: u32, now: Instant) {
+    warned.retain(|_, at| now.duration_since(*at) < JITTER_WARN_PER_TALKER);
+    warned.insert(issi, now);
+}
+
+#[cfg(test)]
+mod jitter_warn_tests {
+    use super::*;
+
+    #[test]
+    fn one_jitter_warning_per_talker_in_the_window() {
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        assert!(talker_may_warn(&warned, 2140344, t0));
+        note_talker_warned(&mut warned, 2140344, t0);
+        assert!(!talker_may_warn(&warned, 2140344, t0 + Duration::from_secs(12)), "same talker, same conversation");
+        assert!(talker_may_warn(&warned, 2320972, t0 + Duration::from_secs(12)), "another talker");
+        assert!(talker_may_warn(&warned, 2140344, t0 + JITTER_WARN_PER_TALKER), "window over");
+        note_talker_warned(&mut warned, 2320972, t0 + JITTER_WARN_PER_TALKER);
+        assert!(!warned.contains_key(&2140344), "lapsed entries are dropped");
+    }
 }
 
 #[cfg(test)]
