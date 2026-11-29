@@ -810,9 +810,15 @@ impl SiteSwitch {
                     let copy = SapMsg::new(message.sap, TetraEntity::Cmce, TetraEntity::Cmce, message.msg.clone());
                     self.deliver_all(queue, others, &copy);
                 }
-                // The single-cell rule, site-wide: only an SDS for nobody on site goes to the
-                // network, and only with Brew's SDS feature on.
-                self.location(dest).is_none() && members.is_empty() && net_brew::feature_sds_enabled(&self.primary)
+                // The single-cell rule, site-wide: an SDS for nobody on site goes to the network
+                // with Brew's SDS feature on, and so does a group SDS (members on site) towards a
+                // server that offered `group-sds`.
+                let on_site = self.location(dest).is_some() || !members.is_empty();
+                if on_site {
+                    self.location(dest).is_none() && net_brew::group_sds_to_network(&self.primary, dest)
+                } else {
+                    net_brew::feature_sds_enabled(&self.primary)
+                }
             }
             SapMsgInner::TmdCircuitDataInd(ind) => {
                 self.copy_uplink_voice(cell, ind.carrier_num, ind.ts, &ind.data);
@@ -2880,6 +2886,43 @@ main_carrier = 1529
         let (_, c1) = site.tick();
         assert!(c1.iter().any(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 91)));
         assert!(site.net_got().is_empty(), "the group has members on site");
+    }
+
+    /// Towards a server that offered `group-sds` the group SDS also goes to the network, once,
+    /// for the members on other stations; a local-only group and an SDS to a radio on site stay.
+    #[test]
+    fn group_sds_also_goes_to_a_server_offering_group_sds() {
+        let mut site = Site::new();
+        site.primary.state_write().brew_server_extensions = vec!["group-sds".into()];
+        site.member(0, 100, 91);
+        site.member(1, 200, 91);
+        site.member(1, 200, 5001);
+        site.from_cell(0, sds(100, 91));
+        let (_, c1) = site.tick();
+        assert_eq!(c1.iter().filter(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 91)).count(), 1);
+        let net = site.net_got();
+        assert_eq!(net.iter().filter(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 91)).count(), 1);
+
+        site.from_cell(0, sds(100, 5001));
+        let (_, c1) = site.tick();
+        assert!(c1.iter().any(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 5001)));
+        assert!(site.net_got().is_empty(), "5001 is in a local-only range");
+
+        site.from_cell(0, sds(100, 200));
+        site.tick();
+        assert!(site.net_got().is_empty(), "radio 200 is on this site");
+    }
+
+    /// A group SDS from the network is copied to the cells, never sent back to the network.
+    #[test]
+    fn group_sds_from_the_network_is_not_sent_back() {
+        let mut site = Site::new();
+        site.primary.state_write().brew_server_extensions = vec!["group-sds".into()];
+        site.member(1, 200, 91);
+        site.from_net(sds(777_777, 91));
+        let (_, c1) = site.tick();
+        assert!(c1.iter().any(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 91)));
+        assert!(site.net_got().is_empty());
     }
 
     #[test]

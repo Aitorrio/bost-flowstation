@@ -604,8 +604,10 @@ impl SdsBsSubentity {
             });
         } else if is_local_group {
             tracing::info!("SDS: group delivery: {} -> GSSI {}", source_ssi, dest_ssi);
-            if net_brew::is_site_linked(&self.config) {
-                // Linked multi-cell: members on the other cells get it via the site switch.
+            if net_brew::is_site_linked(&self.config) || net_brew::group_sds_to_network(&self.config, dest_ssi) {
+                // Linked multi-cell: members on the other cells get it via the site switch (which
+                // also decides about the network). Single cell: members on other stations get it
+                // from a server that offered `group-sds`.
                 self.push_sds_to_network_slot(queue, source_ssi, dest_ssi, pdu.user_defined_data.clone());
             }
             self.send_d_sds_data(queue, source_ssi, dest_ssi, SsiType::Gssi, pdu.user_defined_data);

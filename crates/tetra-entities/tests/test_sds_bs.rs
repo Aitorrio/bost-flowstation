@@ -1402,3 +1402,52 @@ fn test_site_linked_sds_to_non_local_issi_goes_to_the_site_switch() {
     assert_eq!(count_brew_sds(&msgs), 1);
     assert_eq!(count_d_sds_data(&msgs), 0);
 }
+
+fn group_sds_test(extensions: &[&str], tweak: impl FnOnce(&mut tetra_config::bluestation::StackConfig)) -> (usize, usize) {
+    debug::setup_logging_verbose();
+
+    let mut config = brew_test_config();
+    tweak(&mut config);
+    let mut test = ComponentTest::from_config(config, Some(TdmaTime { h: 0, m: 1, f: 1, t: 1 }));
+    test.populate_entities(vec![TetraEntity::Cmce], vec![TetraEntity::Mle, TetraEntity::Brew]);
+    test.config.state_write().brew_server_extensions = extensions.iter().map(|e| e.to_string()).collect();
+
+    let gssi = 100;
+    for issi in [1000001, 1000002] {
+        register_subscriber(&mut test, issi);
+        affiliate_subscriber(&mut test, issi, gssi);
+    }
+    test.submit_message(build_u_sds_data_msg(1000001, gssi, 0xBEEF));
+    test.run_stack(Some(1));
+    let msgs = test.dump_sinks();
+    (count_d_sds_data(&msgs), count_brew_sds(&msgs))
+}
+
+/// A group SDS with members here is delivered here and, towards a server that offered
+/// `group-sds`, also sent to the network for the members on other stations.
+#[test]
+fn test_group_sds_also_goes_to_a_server_offering_group_sds() {
+    assert_eq!(group_sds_test(&["ms-cell", "group-sds"], |_| {}), (1, 1));
+}
+
+/// Any other server keeps getting what it always got: nothing while the group has members here.
+#[test]
+fn test_group_sds_stays_local_without_the_group_sds_extension() {
+    assert_eq!(group_sds_test(&[], |_| {}), (1, 0));
+    assert_eq!(group_sds_test(&["ms-cell", "handover-v1"], |_| {}), (1, 0));
+}
+
+/// The extension does not override the station's own switches: SDS over Brew off, or a group
+/// outside the Brew whitelist, stays on the station.
+#[test]
+fn test_group_sds_extension_honours_sds_feature_and_whitelist() {
+    assert_eq!(group_sds_test(&["group-sds"], |c| c.brew.as_mut().unwrap().feature_sds_enabled = false), (1, 0));
+    assert_eq!(
+        group_sds_test(&["group-sds"], |c| c.brew.as_mut().unwrap().whitelisted_ssis = Some(vec![200])),
+        (1, 0)
+    );
+    assert_eq!(
+        group_sds_test(&["group-sds"], |c| c.brew.as_mut().unwrap().whitelisted_ssis = Some(vec![100])),
+        (1, 1)
+    );
+}
