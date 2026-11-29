@@ -42,6 +42,37 @@ ensure_soapysdr_util() {
     || die "could not install soapysdr-tools (SoapySDRUtil missing)"
 }
 
+run_soapysdr_util() {
+  if command -v SoapySDRUtil >/dev/null 2>&1; then
+    command SoapySDRUtil "$@"
+  elif [[ -x /usr/bin/SoapySDRUtil ]]; then
+    /usr/bin/SoapySDRUtil "$@"
+  else
+    /usr/local/bin/SoapySDRUtil "$@"
+  fi
+}
+
+soapy_factory_present() {
+  local driver="$1" module="$2" info module_count
+  # Query the active ABI's search paths and registered factories without
+  # opening the radio. A filename on disk is not proof of a loaded factory.
+  info="$(run_soapysdr_util --info 2>&1)" || die "could not inspect SoapySDR modules: $info"
+  module_count="$(grep -cE "^Module found: .*/${module}\.so([[:space:]]|$)" <<< "$info" || true)"
+  if (( module_count > 1 )); then
+    grep -E "^Module found: .*/${module}\.so([[:space:]]|$)" <<< "$info" >&2
+    die "multiple SoapySDR modules for driver=$driver in the active search paths"
+  fi
+  if sed -n 's/^Available factories\.\.\. //p' <<< "$info" \
+      | grep -E "(^|,[[:space:]]*)${driver}([[:space:]]*,|[[:space:]]*$)" >/dev/null; then
+    return 0
+  fi
+  if (( module_count == 1 )); then
+    printf '%s\n' "$info" >&2
+    die "$module was found but did not register driver=$driver; check ABI and library dependencies"
+  fi
+  return 1
+}
+
 # Resolve a directory that contains SoapySX/CMakeLists.txt (or is SoapySX itself).
 resolve_soapysx_src() {
   local root="$1"
@@ -109,25 +140,17 @@ install_driver_uhd() {
 }
 
 sx_module_present() {
-  # Module on disk or factory advertised by SoapySDRUtil --info.
-  local mod
-  for mod in \
-    /usr/local/lib/SoapySDR/modules0.8/libSXSupport.so \
-    /usr/lib/aarch64-linux-gnu/SoapySDR/modules0.8/libSXSupport.so \
-    /usr/lib/SoapySDR/modules0.8/libSXSupport.so; do
-    [[ -f "$mod" ]] && return 0
-  done
-  SoapySDRUtil --info 2>/dev/null | grep -qE 'factories.*\bsx\b|Module found:.*libSXSupport' && return 0
-  return 1
+  soapy_factory_present sx libSXSupport
 }
 
 install_driver_sx() {
   # Official flow from https://sxceiver.com/doc/getting-started and tejeez/sxxcvr.
   # If the module is already installed, succeed quickly — do NOT --probe while
   # bluestation-bs holds the GPIO (that looks like a failure in the wizard).
+  ensure_soapysdr_util
   if sx_module_present; then
     log "SXceiver Soapy module already installed"
-    SoapySDRUtil --find 2>/dev/null | head -n 20 || true
+    run_soapysdr_util --find=driver=sx 2>/dev/null | head -n 20 || true
     echo "OK: driver=sx ready (skip rebuild; device may be busy if RF is online)"
     return 0
   fi
@@ -179,11 +202,11 @@ install_driver_sx() {
   cmake --install "$src/build"
   ldconfig || true
 
-  sx_module_present || die "SoapySX built but libSXSupport.so / factory sx not found"
+  sx_module_present || die "SoapySX built but the sx factory was not found"
 
   log "SXceiver driver install finished"
   # --find is enough for the wizard; --probe fails if bluestation-bs already owns GPIO.
-  SoapySDRUtil --find 2>/dev/null | head -n 40 || true
+  run_soapysdr_util --find=driver=sx 2>/dev/null | head -n 40 || true
   echo "OK: driver=sx installed"
 }
 
@@ -192,36 +215,32 @@ mucell_overlay_present() {
 }
 
 mucell_module_present() {
-  local mod
-  shopt -s nullglob
-  local found=1
-  for mod in \
-    /usr/local/lib/SoapySDR/modules*/libMuCellSupport.so \
-    /usr/lib/*/SoapySDR/modules*/libMuCellSupport.so \
-    /usr/lib/SoapySDR/modules*/libMuCellSupport.so; do
-    if [[ -f "$mod" ]]; then
-      found=0
-      break
-    fi
-  done
-  shopt -u nullglob
-  [[ "$found" -eq 0 ]] && return 0
-  SoapySDRUtil --info 2>/dev/null | grep -qi 'mucell' && return 0
-  return 1
+  soapy_factory_present mucell libMuCellSupport
+}
+
+mucell_hat_present() {
+  local product_file=/proc/device-tree/hat/product
+  # The two HATs share the SX1255 product ID. The EEPROM product name
+  # identifies the µCell BB, while the driver advertises it even without a HAT.
+  [[ -r "$product_file" ]] && [[ "$(tr -d '\000' < "$product_file")" == "µCell-BB" ]]
 }
 
 install_driver_mucell() {
   ensure_soapysdr_util
+  local module_loaded=false
+  if mucell_module_present; then
+    module_loaded=true
+  fi
   # Already built, and the Pi has loaded the HAT overlay: nothing to do.
   # Do not --probe while bluestation-bs may hold the radio.
-  if mucell_module_present && mucell_overlay_present && [[ -d /proc/device-tree/hat ]]; then
+  if "$module_loaded" && mucell_overlay_present && mucell_hat_present; then
     echo "PHASE install"
     log "µCell driver and overlay already loaded"
     echo "OK: driver=mucell ready"
     return 0
   fi
   # Files are in place but the overlay is only read at boot.
-  if mucell_module_present && mucell_overlay_present; then
+  if "$module_loaded" && mucell_overlay_present; then
     echo "PHASE install"
     log "µCell driver installed; the Pi still has to reboot"
     echo "NEED_REBOOT"
@@ -237,7 +256,7 @@ install_driver_mucell() {
     libsoapysdr-dev soapysdr-tools libasound2-dev python3-soapysdr \
     libssl-dev clang llvm-dev libclang-dev \
     || apt-get install -y git make g++ cmake device-tree-compiler \
-      libsoapysdr-dev soapysdr-tools libssl-dev
+      libsoapysdr-dev soapysdr-tools libasound2-dev libssl-dev
 
   echo "PHASE clone"
   if [[ ! -d "$MUCELL_DIR/.git" ]]; then
@@ -258,14 +277,16 @@ install_driver_mucell() {
   make -C "$MUCELL_DIR/raspberry-pi-drivers/mu-cell-bb-dts" install
   mucell_overlay_present || die "overlay build finished but mu-cell-bb_raspberrypi.dtbo was not installed"
 
-  echo "PHASE build"
-  log "Building SoapyMuCell"
-  cmake -S "$MUCELL_DIR/SoapyMuCell" -B "$MUCELL_DIR/SoapyMuCell/build" -DCMAKE_BUILD_TYPE=Release
-  cmake --build "$MUCELL_DIR/SoapyMuCell/build" -j"$(nproc)"
-  echo "PHASE install"
-  cmake --install "$MUCELL_DIR/SoapyMuCell/build"
-  ldconfig || true
-  mucell_module_present || die "SoapyMuCell built but the mucell factory was not found"
+  if ! "$module_loaded"; then
+    echo "PHASE build"
+    log "Building SoapyMuCell"
+    cmake -S "$MUCELL_DIR/SoapyMuCell" -B "$MUCELL_DIR/SoapyMuCell/build" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$MUCELL_DIR/SoapyMuCell/build" -j"$(nproc)"
+    echo "PHASE install"
+    cmake --install "$MUCELL_DIR/SoapyMuCell/build"
+    ldconfig || true
+    mucell_module_present || die "SoapyMuCell built but the mucell factory was not found"
+  fi
 
   # The overlay is read only at boot. https://github.com/Jankyneering/mu-cell
   echo "NEED_REBOOT"
