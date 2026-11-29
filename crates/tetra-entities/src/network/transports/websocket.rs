@@ -19,6 +19,11 @@ use super::{NetworkAddress, NetworkError, NetworkMessage, NetworkTransport};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the server may take to answer the WebSocket upgrade (TLS handshake included).
+#[cfg(not(test))]
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Write timeout on the live WebSocket stream. Without one a peer that stops reading blocks
 /// `send` forever inside the single-threaded worker, which then never reaches its heartbeat
 /// check and never reconnects. Failing fast lets the existing reconnect logic run.
@@ -561,6 +566,12 @@ impl NetworkTransport for WebSocketTransport {
             .ok_or_else(|| NetworkError::ConnectionFailed(format!("no addresses found for '{}'", addr)))?;
         let tcp = TcpStream::connect_timeout(&socket_addr, DEFAULT_CONNECT_TIMEOUT)
             .map_err(|e| NetworkError::ConnectionFailed(format!("TCP connect failed: {}", e)))?;
+        // The TLS handshake and the upgrade below read from this socket. Without a timeout a
+        // server that accepted the connection and then never answers (hung, or its host gone
+        // right after the SYN) blocks the worker in here forever: it never reconnects, and only
+        // a restart of the station brings the link back.
+        let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
 
         let connector = if self.config.custom_root_certs.is_some() {
             let tls_config = build_tls_config(&self.config.custom_root_certs).map_err(|e| NetworkError::ConnectionFailed(e))?;
@@ -822,6 +833,50 @@ mod tests {
         assert!(parse_ca_certs(b"hello").unwrap_err().contains("not a DER or PEM"));
         assert!(parse_ca_certs(b"").is_err());
         assert!(parse_ca_certs(b"-----BEGIN PRIVATE KEY-----\nMAMCAQA=\n-----END PRIVATE KEY-----\n").unwrap_err().contains("no CERTIFICATE"));
+    }
+
+    /// A server that accepts the TCP connection and then never answers the WebSocket upgrade (it
+    /// hangs, or its host went away right after the SYN): `connect` must give up, or the worker
+    /// that called it never reconnects.
+    #[test]
+    fn connect_gives_up_when_the_server_never_answers_the_upgrade() {
+        use super::{NetworkTransport, WebSocketTransport, WebSocketTransportConfig};
+        use std::time::{Duration, Instant};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept and keep the socket open without ever writing.
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<std::net::TcpStream>();
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let _ = held_tx.send(stream);
+            }
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut transport = WebSocketTransport::new(WebSocketTransportConfig {
+                host: "127.0.0.1".into(),
+                port,
+                use_tls: false,
+                digest_auth_credentials: None,
+                basic_auth_credentials: None,
+                endpoint_path: "/".into(),
+                subprotocol: Some("test".into()),
+                user_agent: "test".into(),
+                heartbeat_interval: Duration::from_secs(10),
+                heartbeat_timeout: Duration::from_secs(30),
+                custom_root_certs: None,
+            });
+            let started = Instant::now();
+            let result = transport.connect();
+            let _ = done_tx.send((result.is_err(), transport.is_connected(), started.elapsed()));
+        });
+        let (failed, connected, took) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("connect() returns although the server never answers the upgrade");
+        assert!(failed && !connected);
+        assert!(took >= super::HANDSHAKE_TIMEOUT, "it waited for the answer: {took:?}");
+        drop(held_rx);
     }
 
     #[test]
