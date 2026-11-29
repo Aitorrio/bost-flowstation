@@ -631,8 +631,18 @@ fn open_given_device(dev_args: soapysdr::Args) -> Result<OpenedDevice, soapysdr:
 
 /// Enumerate devices and find the first supported device
 fn find_supported_device(filter_args: soapysdr::Args) -> Result<OpenedDevice, soapysdr::Error> {
-    for dev_args in soapycheck!("Enumerate SoapySDR devices", soapysdr::enumerate(filter_args)) {
-        //tracing::info!("Trying to open a device with arguments: {}", args_formatted);
+    let candidates = soapycheck!("Enumerate SoapySDR devices", soapysdr::enumerate(filter_args));
+    if candidates.len() > 1 {
+        let drivers = candidates
+            .iter()
+            .map(|args| args.get("driver").unwrap_or("unknown"))
+            .collect::<Vec<_>>();
+        tracing::warn!(
+            ?drivers,
+            "Multiple SoapySDR candidates; selecting the first supported device that opens. Set device in [phy_io.soapysdr] to select a board explicitly (driver=mucell or driver=sx)."
+        );
+    }
+    for dev_args in candidates {
         match open_given_device(dev_args) {
             Ok(opened_device) => return Ok(opened_device),
             Err(_) => {}
