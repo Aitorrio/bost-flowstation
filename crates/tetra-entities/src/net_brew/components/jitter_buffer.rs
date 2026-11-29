@@ -227,28 +227,50 @@ impl VoiceJitterBuffer {
         Some(health)
     }
 
-    /// Log the call's playout health: single dropouts at INFO, repeated dropouts and high jitter
-    /// as warnings (which also go out as station alerts). `issi` is the talker, `gssi` the group.
-    pub fn maybe_warn_unhealthy(&mut self, uuid: Uuid, issi: u32, gssi: u32) {
+    /// Log the call's playout health. Single dropouts are INFO. Repeated dropouts and high jitter
+    /// are WARN (which also goes out as a station alert) when `may_warn` is set, else INFO with
+    /// the same text, so the caller can allow one alert per talker. Returns whether it warned.
+    /// `issi` is the talker, `gssi` the group.
+    pub fn maybe_warn_unhealthy(&mut self, uuid: Uuid, issi: u32, gssi: u32, may_warn: bool) -> bool {
         let Some(health) = self.health_report(Instant::now()) else {
-            return;
+            return false;
         };
         let jitter_ms = self.jitter_us_ewma / 1000.0;
         let (target, queue, underruns, drops) = (self.target_frames(), self.frames.len(), self.underruns, self.dropped_overflow);
-        match health {
-            JitterHealth::Dropout => tracing::info!(
-                "BrewEntity: voice dropout on uuid={} issi={} gssi={} underruns={} target_frames={} queue={} overflow_drops={} jitter_ms={:.1}",
-                uuid, issi, gssi, underruns, target, queue, drops, jitter_ms
-            ),
-            JitterHealth::RepeatedDropouts => tracing::warn!(
-                "BrewEntity: repeated voice dropouts on uuid={} issi={} gssi={} underruns={} target_frames={} queue={} overflow_drops={} jitter_ms={:.1}",
-                uuid, issi, gssi, underruns, target, queue, drops, jitter_ms
-            ),
-            JitterHealth::HighJitter => tracing::warn!(
-                "BrewEntity: high jitter on uuid={} issi={} gssi={} jitter_ms={:.1} target_frames={} queue={} underruns={} overflow_drops={}",
-                uuid, issi, gssi, jitter_ms, target, queue, underruns, drops
-            ),
+        let what = match health {
+            JitterHealth::Dropout => "voice dropout",
+            JitterHealth::RepeatedDropouts => "repeated voice dropouts",
+            JitterHealth::HighJitter => "high jitter",
+        };
+        let warn = may_warn && health != JitterHealth::Dropout;
+        if warn {
+            tracing::warn!(
+                "BrewEntity: {} on uuid={} issi={} gssi={} jitter_ms={:.1} underruns={} target_frames={} queue={} overflow_drops={}",
+                what,
+                uuid,
+                issi,
+                gssi,
+                jitter_ms,
+                underruns,
+                target,
+                queue,
+                drops
+            );
+        } else {
+            tracing::info!(
+                "BrewEntity: {} on uuid={} issi={} gssi={} jitter_ms={:.1} underruns={} target_frames={} queue={} overflow_drops={}",
+                what,
+                uuid,
+                issi,
+                gssi,
+                jitter_ms,
+                underruns,
+                target,
+                queue,
+                drops
+            );
         }
+        warn
     }
 }
 
@@ -404,5 +426,29 @@ mod tests {
         }
         assert!(buf.target_frames() >= BREW_JITTER_WARN_TARGET_FRAMES, "{}", buf.target_frames());
         assert_eq!(buf.health_report(t), Some(JitterHealth::HighJitter));
+    }
+
+    #[test]
+    fn warns_only_when_allowed_and_never_for_a_single_dropout() {
+        let mut buf = VoiceJitterBuffer::with_initial_latency(0);
+        let t = run(&mut buf, Instant::now(), 30, Duration::from_millis(60));
+        let t = drain(&mut buf, t);
+        run(&mut buf, t + Duration::from_millis(200), 30, Duration::from_millis(60));
+        assert!(!buf.maybe_warn_unhealthy(Uuid::nil(), 1, 2, true), "single dropout is info");
+
+        let jittery = || {
+            let mut buf = VoiceJitterBuffer::with_initial_latency(0);
+            let mut t = Instant::now();
+            for i in 0..100 {
+                buf.push_at(vec![0; 35], t);
+                t += Duration::from_millis(if i % 2 == 0 { 0 } else { 240 });
+            }
+            buf
+        };
+        assert!(
+            !jittery().maybe_warn_unhealthy(Uuid::nil(), 1, 2, false),
+            "talker already warned: info"
+        );
+        assert!(jittery().maybe_warn_unhealthy(Uuid::nil(), 1, 2, true), "high jitter warns");
     }
 }

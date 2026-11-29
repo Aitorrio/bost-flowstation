@@ -2356,6 +2356,234 @@ fn test_capacity_request_in_own_reserved_slot_is_not_flagged() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// Group call released out of its hangtime. By then the D-TX CEASED has put the channel in
+// signalling mode (TS 100 392-2 clause 19.4.4), and stealing only exists in traffic mode (clause
+// 19.4.3.2): the D-RELEASE for the radios on the channel goes out as SCH/F signalling.
+// ---------------------------------------------------------------------------------------------
+
+fn released_group() -> TetraAddress {
+    TetraAddress {
+        ssi: 9,
+        ssi_type: SsiType::Gssi,
+    }
+}
+
+fn call_ended(ts: u8) -> SapMsg {
+    SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Cmce,
+        dest: TetraEntity::Umac,
+        msg: SapMsgInner::CmceCallControl(CallControl::CallEnded {
+            call_id: 1,
+            carrier_num: MAIN_CARRIER,
+            ts,
+        }),
+    }
+}
+
+/// The CMCE's release of a group call on `ts`: close the circuit, end the call, and the copy of
+/// the D-RELEASE for the radios on the traffic channel.
+fn release_group_call(test: &mut ComponentTest, ts: u8) {
+    test.submit_message(close_shared_voice_circuit(ts));
+    test.submit_message(call_ended(ts));
+    test.submit_message(stealing_req(released_group(), &sdu_bits(40), Some((MAIN_CARRIER, ts)), None, None));
+}
+
+fn resources_for_group(slots: &[tetra_saps::tmv::TmvUnitdataReqSlot], ts: u8) -> Vec<(LogicalChannel, MacResource)> {
+    let mut out = Vec::new();
+    for slot in slots.iter().filter(|s| s.ts.t == ts) {
+        for blk in [&slot.blk1, &slot.blk2] {
+            if let Some(pdu) = block_mac_resource_for(blk, released_group()) {
+                out.push((blk.as_ref().unwrap().logical_channel, pdu));
+            }
+        }
+    }
+    out
+}
+
+/// The D-RELEASE on the traffic channel sends the radios to their common control channel:
+/// channel allocation with "timeslot assigned" 0000 (TS 100 392-2 clauses 21.5.2, 23.5.4.3.2).
+/// Field test 2026-11-28: a Motorola MTP700 that got the D-RELEASE without it lost the network
+/// 10 s later; with it, it stayed.
+fn assert_goes_to_common_control(pdu: &MacResource) {
+    let alloc = pdu.chan_alloc_element.as_ref().expect("channel allocation with the D-RELEASE");
+    assert_eq!(alloc.alloc_type, ChanAllocType::Replace);
+    assert_eq!(alloc.ts_assigned, [false; 4], "timeslot assigned 0000 = common control channel");
+    assert!(!alloc.cell_change_flag);
+    assert_eq!(alloc.carrier_num, MAIN_CARRIER);
+}
+
+/// Signalling stolen on a traffic channel that is not being released (a D-TX CEASED, a D-SDS-DATA)
+/// must not send the radios away.
+#[test]
+fn test_stolen_signalling_during_a_call_carries_no_channel_allocation() {
+    debug::setup_logging_verbose();
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 4 };
+    let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
+    test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac, TetraEntity::Cmce]);
+    test.submit_message(open_shared_voice_circuit(2));
+    test.run_stack(Some(4));
+    test.dump_sinks();
+
+    test.submit_message(stealing_req(released_group(), &sdu_bits(40), Some((MAIN_CARRIER, 2)), None, None));
+    test.run_stack(Some(8));
+    let stolen = stch_slots(test.dump_sinks(), 2);
+    assert_eq!(stolen.len(), 1);
+    let pdu = block_mac_resource_for(&stolen[0].blk1, released_group()).expect("PDU in the first half slot");
+    assert!(pdu.chan_alloc_element.is_none());
+
+    // The release of a call to an individual keeps its form too.
+    test.submit_message(close_shared_voice_circuit(2));
+    test.submit_message(stealing_req(listener_addr(), &sdu_bits(40), Some((MAIN_CARRIER, 2)), None, None));
+    test.run_stack(Some(8));
+    let stolen = stch_slots(test.dump_sinks(), 2);
+    assert_eq!(stolen.len(), 1);
+    let pdu = block_mac_resource_for(&stolen[0].blk1, listener_addr()).expect("PDU in the first half slot");
+    assert!(pdu.chan_alloc_element.is_none());
+}
+
+#[test]
+fn test_release_in_hangtime_goes_out_as_signalling_not_stolen() {
+    debug::setup_logging_verbose();
+    let mut test = call_in_hangtime();
+
+    release_group_call(&mut test, 2);
+    test.run_stack(Some(1));
+    assert!(
+        umac_of(&mut test).channel_scheduler.circuit_is_active(Direction::Dl, 2),
+        "the channel stays up until the D-RELEASE has gone out on it"
+    );
+    test.run_stack(Some(23));
+
+    let slots = downlink_slots(test.dump_sinks());
+    assert!(
+        slots
+            .iter()
+            .filter(|s| s.ts.t == 2)
+            .all(|s| s.blk1.as_ref().is_none_or(|b| b.logical_channel != LogicalChannel::Stch)),
+        "a channel in signalling mode must not get a stolen (traffic mode) slot, clause 19.4.3.2"
+    );
+    let resources = resources_for_group(&slots, 2);
+    assert_eq!(resources.len(), 1, "the D-RELEASE goes out once on the assigned channel");
+    assert_eq!(resources[0].0, LogicalChannel::SchF, "as ordinary signalling");
+    assert!(resources[0].1.usage_marker.is_none());
+    assert_goes_to_common_control(&resources[0].1);
+
+    let umac = umac_of(&mut test);
+    assert!(!umac.channel_scheduler.circuit_is_active(Direction::Dl, 2), "the channel is closed afterwards");
+    assert!(!umac.channel_scheduler.circuit_is_active(Direction::Ul, 2));
+    assert!(!umac.channel_scheduler.in_signalling_mode(2), "and a later call starts without hangtime");
+}
+
+#[test]
+fn test_release_in_traffic_mode_is_still_stolen() {
+    debug::setup_logging_verbose();
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 4 };
+    let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
+    test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac, TetraEntity::Cmce]);
+    test.submit_message(open_shared_voice_circuit(2));
+    test.run_stack(Some(4));
+    test.dump_sinks();
+
+    release_group_call(&mut test, 2);
+    test.run_stack(Some(24));
+
+    let stolen = stch_slots(test.dump_sinks(), 2);
+    assert_eq!(stolen.len(), 1, "a channel in traffic mode gets the D-RELEASE on a stolen slot");
+    let pdu = block_mac_resource_for(&stolen[0].blk1, released_group()).expect("D-RELEASE in the first half slot");
+    assert_goes_to_common_control(&pdu);
+    assert!(!umac_of(&mut test).channel_scheduler.circuit_is_active(Direction::Dl, 2));
+}
+
+/// On an encrypted cell the D-RELEASE on the traffic channel is encrypted together with its
+/// channel allocation: everything after the channel allocation flag (EN 300 392-7 clause
+/// 6.7.1.2), with the group's ESI in the header (clause 4.2.6). A group configured as clear
+/// stays clear.
+#[test]
+fn test_release_on_an_encrypted_cell() {
+    use tetra_config::bluestation::{CfgAie, CipherKey};
+    use tetra_entities::aie::cipher::CellCipher;
+
+    debug::setup_logging_verbose();
+    // In hangtime (SCH/F signalling) and while somebody talks (stolen half slot).
+    for (clear_group, hangtime) in [(false, true), (true, true), (false, false)] {
+        let aie = CfgAie {
+            class3: None,
+            enabled: true,
+            ksg: 1,
+            sckn: 1,
+            sck: CipherKey([0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01, 0x23]),
+            sck_vn: 1,
+            clear_groups: if clear_group { vec![released_group().ssi] } else { vec![] },
+        };
+        let mut config = ComponentTest::get_default_test_config(StackMode::Bs);
+        config.security.aie = Some(aie.clone());
+        let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 4 };
+        let mut test = ComponentTest::from_config(config, Some(dltime));
+        let cfg = test.get_shared_config();
+        let cipher = {
+            let c = cfg.config();
+            std::sync::Arc::new(CellCipher::new(&aie, &[c.cell.main_carrier], c.cell.location_area, c.cell.colour_code))
+        };
+        let mut umac = UmacBs::new(cfg, None);
+        umac.set_cipher(Some(cipher.clone()));
+        test.register_entity(umac);
+        test.populate_entities(vec![], vec![TetraEntity::Lmac, TetraEntity::Cmce]);
+        test.submit_message(open_shared_voice_circuit(2));
+        if hangtime {
+            test.submit_message(floor_released(2));
+        }
+        test.run_stack(Some(4));
+        test.dump_sinks();
+
+        let sdu = sdu_bits(40);
+        test.submit_message(close_shared_voice_circuit(2));
+        test.submit_message(call_ended(2));
+        test.submit_message(stealing_req(released_group(), &sdu, Some((MAIN_CARRIER, 2)), None, None));
+        test.run_stack(Some(24));
+
+        let on_air_ssi = if clear_group { released_group().ssi } else { cipher.esi(released_group().ssi) };
+        let mut found = None;
+        for slot in downlink_slots(test.dump_sinks()).into_iter().filter(|s| s.ts.t == 2) {
+            let Some(blk) = &slot.blk1 else { continue };
+            let mut b = blk.mac_block.clone();
+            b.seek(0);
+            // The header up to the channel allocation flag is always clear.
+            if b.read_bits(2) != Some(0) {
+                continue;
+            }
+            b.seek(13);
+            if b.read_bits(3) == Some(1) && b.read_bits(24) == Some(on_air_ssi as u64) {
+                found = Some((blk.clone(), slot.ts, slot.carrier_num));
+            }
+        }
+        let (blk, ts, carrier) = found.expect("D-RELEASE on the traffic channel with the address as it goes on air");
+        assert_eq!(blk.logical_channel, if hangtime { LogicalChannel::SchF } else { LogicalChannel::Stch });
+
+        // PDU type 2, fill 1, grant 1, encryption 2, RA 1, length 6, address type 3, SSI 24,
+        // power control, slot granting and channel allocation flags: 43 bits, then the element.
+        const CLEAR_HDR: usize = 43;
+        const CHAN_ALLOC: usize = 27;
+        let mut block = blk.mac_block.clone();
+        if !clear_group {
+            cipher.kss(carrier, ts, false).apply(&mut block, CLEAR_HDR, CHAN_ALLOC + sdu.len(), 0);
+        }
+        block.seek(0);
+        let pdu = MacResource::from_bitbuf(&mut block).unwrap();
+        assert_eq!(pdu.encryption_mode != 0, !clear_group);
+        assert_goes_to_common_control(&pdu);
+        assert_eq!(read_bits(&mut block, sdu.len()), sdu, "TM-SDU after decryption");
+
+        if !clear_group {
+            // Without decryption neither the element nor the TM-SDU is readable.
+            let mut raw = blk.mac_block.clone();
+            raw.seek(CLEAR_HDR + CHAN_ALLOC);
+            assert_ne!(read_bits(&mut raw, sdu.len()), sdu);
+        }
+    }
+}
+
 fn ul_speech_frame(ts: u8, rssi_dbfs: f32) -> SapMsg {
     SapMsg {
         sap: Sap::TmdSap,
