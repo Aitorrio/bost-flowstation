@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
+use tetra_entities::live_link::LiveLink;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_entities::net_control::channel::build_all_control_links;
 use tetra_entities::net_control::{
@@ -132,56 +134,80 @@ fn ca_certs_or_none(link: &str, path: &str) -> Vec<rustls::pki_types::Certificat
     }
 }
 
-fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) -> thread::JoinHandle<()> {
-    let config = cfg.config();
-    let tcfg = config.telemetry.as_ref().unwrap();
-
-    let custom_root_certs = tcfg.ca_cert.as_deref().map(|path| ca_certs_or_none("telemetry", path));
-
-    let ws_config = WebSocketTransportConfig {
-        host: tcfg.host.clone(),
-        port: tcfg.port,
-        use_tls: tcfg.use_tls,
+/// Transport settings for a `[telemetry]` / `[control]` link, `None` when the section is absent.
+fn link_transport(link: &str, section: Option<(&str, u16, bool, Option<(String, String)>, Option<&str>)>, protocol: &str, heartbeat: (Duration, Duration)) -> Option<WebSocketTransport> {
+    let (host, port, use_tls, credentials, ca_cert) = section?;
+    Some(WebSocketTransport::new(WebSocketTransportConfig {
+        host: host.to_string(),
+        port,
+        use_tls,
         digest_auth_credentials: None,
-        basic_auth_credentials: tcfg.credentials.clone(),
+        basic_auth_credentials: credentials,
         endpoint_path: "/".to_string(),
-        subprotocol: Some(TELEMETRY_PROTOCOL_VERSION.to_string()),
+        subprotocol: Some(protocol.to_string()),
         user_agent: format!("BlueStation/{}", tetra_core::STACK_VERSION),
-        heartbeat_interval: TELEMETRY_HEARTBEAT_INTERVAL,
-        heartbeat_timeout: TELEMETRY_HEARTBEAT_TIMEOUT,
-        custom_root_certs,
-    };
+        heartbeat_interval: heartbeat.0,
+        heartbeat_timeout: heartbeat.1,
+        custom_root_certs: ca_cert.map(|path| ca_certs_or_none(link, path)),
+    }))
+}
 
+fn telemetry_transport(c: &StackConfig) -> Option<WebSocketTransport> {
+    let t = c.telemetry.as_ref();
+    link_transport(
+        "telemetry",
+        t.map(|t| (t.host.as_str(), t.port, t.use_tls, t.credentials.clone(), t.ca_cert.as_deref())),
+        TELEMETRY_PROTOCOL_VERSION,
+        (TELEMETRY_HEARTBEAT_INTERVAL, TELEMETRY_HEARTBEAT_TIMEOUT),
+    )
+}
+
+fn control_transport(c: &StackConfig) -> Option<WebSocketTransport> {
+    let t = c.control.as_ref();
+    link_transport(
+        "control",
+        t.map(|t| (t.host.as_str(), t.port, t.use_tls, t.credentials.clone(), t.ca_cert.as_deref())),
+        CONTROL_PROTOCOL_VERSION,
+        (CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT),
+    )
+}
+
+/// A transport that is never connected, for a link that is not configured yet (the worker idles
+/// until a live reload adds the section).
+fn idle_transport() -> WebSocketTransport {
+    WebSocketTransport::new(WebSocketTransportConfig {
+        host: String::new(),
+        port: 0,
+        use_tls: false,
+        digest_auth_credentials: None,
+        basic_auth_credentials: None,
+        endpoint_path: "/".to_string(),
+        subprotocol: None,
+        user_agent: String::new(),
+        heartbeat_interval: Duration::from_secs(60),
+        heartbeat_timeout: Duration::from_secs(60),
+        custom_root_certs: None,
+    })
+}
+
+fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) -> thread::JoinHandle<()> {
+    let first = telemetry_transport(&cfg.config());
+    let enabled = first.is_some();
+    let live = LiveLink::new(cfg, |c| tetra_config::bluestation::debug_with_secrets(&c.telemetry), Box::new(telemetry_transport));
     thread::spawn(move || {
-        let transport = WebSocketTransport::new(ws_config);
-        let mut worker = TelemetryWorker::new(telemetry_source, transport);
+        let transport = first.unwrap_or_else(idle_transport);
+        let mut worker = TelemetryWorker::new(telemetry_source, transport).with_live(live, enabled);
         worker.run();
     })
 }
 
 fn start_control_worker(cfg: SharedConfig, command_dispatchers: HashMap<TetraEntity, CommandDispatcher>) -> thread::JoinHandle<()> {
-    let config = cfg.config();
-    let ccfg = config.control.as_ref().unwrap();
-
-    let custom_root_certs = ccfg.ca_cert.as_deref().map(|path| ca_certs_or_none("control", path));
-
-    let ws_config = WebSocketTransportConfig {
-        host: ccfg.host.clone(),
-        port: ccfg.port,
-        use_tls: ccfg.use_tls,
-        digest_auth_credentials: None,
-        basic_auth_credentials: ccfg.credentials.clone(),
-        endpoint_path: "/".to_string(),
-        subprotocol: Some(CONTROL_PROTOCOL_VERSION.to_string()),
-        user_agent: format!("BlueStation/{}", tetra_core::STACK_VERSION),
-        heartbeat_interval: CONTROL_HEARTBEAT_INTERVAL,
-        heartbeat_timeout: CONTROL_HEARTBEAT_TIMEOUT,
-        custom_root_certs,
-    };
-
+    let first = control_transport(&cfg.config());
+    let enabled = first.is_some();
+    let live = LiveLink::new(cfg.clone(), |c| tetra_config::bluestation::debug_with_secrets(&c.control), Box::new(control_transport));
     thread::spawn(move || {
-        let transport = WebSocketTransport::new(ws_config);
-        let mut worker = ControlWorker::new(command_dispatchers, transport).with_shared(cfg);
+        let transport = first.unwrap_or_else(idle_transport);
+        let mut worker = ControlWorker::new(command_dispatchers, transport).with_shared(cfg).with_live(live, enabled);
         worker.run();
     })
 }
@@ -224,27 +250,37 @@ fn open_shared_sdrs(
             }
         }
     }
-    for (device, members) in groups.into_iter().filter(|(_, m)| m.len() > 1) {
-        let ids: Vec<CellId> = members.iter().map(|&i| cells[i].0).collect();
-        let carriers_of = |i: usize| cells[i].1.config().bs_phase_mod_carriers().unwrap_or_default();
-        let owner = members[0];
-        let cell_carriers: Vec<Vec<u16>> = members.iter().map(|&i| carriers_of(i).iter().map(|(c, _, _)| *c).collect()).collect();
-        let device_carriers: Vec<u16> = cell_carriers.iter().flatten().copied().collect();
-        let extra_carriers: Vec<(u16, u32, u32)> = members.iter().skip(1).flat_map(|&i| carriers_of(i)).collect();
-        let sink = if owner == 0 { primary_sink.clone() } else { cell_sink.map(|s| s.for_cell(cells[owner].0 .0)) };
-        eprintln!(" -> Opening shared SDR '{device}' for cells {ids:?}…");
+    for (_, members) in groups.into_iter().filter(|(_, m)| m.len() > 1) {
+        let group: Vec<(CellId, SharedConfig)> = members.iter().map(|&i| cells[i].clone()).collect();
+        let sink = if group[0].0.is_primary() { primary_sink.clone() } else { cell_sink.map(|s| s.for_cell(group[0].0 .0)) };
         tetra_entities::rf_status::set_starting("SoapySdr");
-        match RxTxDevSoapySdr::with_shared_carriers(&cells[owner].1, sink, &extra_carriers) {
-            Ok(dev) => {
-                let hub_views = SdrHub::new(dev, cell_carriers, device_carriers, DEFAULT_STEP_TIMEOUT);
-                for (id, view) in ids.into_iter().zip(hub_views) {
-                    views.insert(id, Ok(view));
-                }
+        views.extend(open_shared_group(&group, sink));
+    }
+    views
+}
+
+/// Open one SDR for the cells of `group` (same device, first = the cell that owns the device) and
+/// give each its view. Used at start-up and when a whole shared SDR is switched on live.
+fn open_shared_group(group: &[(CellId, SharedConfig)], sink: Option<TelemetrySink>) -> HashMap<CellId, SharedSdrView> {
+    let mut views = HashMap::new();
+    let Some((_, owner_cfg)) = group.first() else { return views };
+    let device = owner_cfg.config().phy_io.soapysdr.as_ref().and_then(|s| s.device.clone()).unwrap_or_default();
+    let ids: Vec<CellId> = group.iter().map(|(id, _)| *id).collect();
+    let carriers_of = |c: &SharedConfig| c.config().bs_phase_mod_carriers().unwrap_or_default();
+    let cell_carriers: Vec<Vec<u16>> = group.iter().map(|(_, c)| carriers_of(c).iter().map(|(n, _, _)| *n).collect()).collect();
+    let device_carriers: Vec<u16> = cell_carriers.iter().flatten().copied().collect();
+    let extra_carriers: Vec<(u16, u32, u32)> = group.iter().skip(1).flat_map(|(_, c)| carriers_of(c)).collect();
+    eprintln!(" -> Opening shared SDR '{}' for cells {ids:?}…", device.trim());
+    match RxTxDevSoapySdr::with_shared_carriers(owner_cfg, sink, &extra_carriers) {
+        Ok(dev) => {
+            let hub_views = SdrHub::new(dev, cell_carriers, device_carriers, DEFAULT_STEP_TIMEOUT);
+            for (id, view) in ids.into_iter().zip(hub_views) {
+                views.insert(id, Ok(view));
             }
-            Err(e) => {
-                for id in ids {
-                    views.insert(id, Err(e.clone()));
-                }
+        }
+        Err(e) => {
+            for id in ids {
+                views.insert(id, Err(e.clone()));
             }
         }
     }
@@ -311,45 +347,188 @@ fn try_attach_phy(router: &mut MessageRouter, cfg: &SharedConfig, tsink: Option<
     }
 }
 
-/// Start one thread per additional cell (`[[cells]]`). Each runs its own radio stack
-/// (PHY → CMCE) on its own SDR with a config from [`StackConfig::for_extra_cell`], so the cells
-/// are fully independent for now: separate registrations, no Brew/LST/dashboard. Threads stop
-/// with the primary via `is_running`.
-fn spawn_extra_cells(
-    cell_cfgs: Vec<(CellId, SharedConfig)>,
-    mut shared_sdrs: HashMap<CellId, SharedSdrView>,
-    is_running: Arc<AtomicBool>,
-    mut links: HashMap<CellId, CellLink>,
-    mut hosts: HashMap<CellId, NetworkHome>,
-    tsink: Option<TelemetrySink>,
-) -> Vec<thread::JoinHandle<()>> {
-    let mut handles = Vec::new();
-    for (id, cell_cfg) in cell_cfgs {
-        let is_running = is_running.clone();
-        let cell_sink = tsink.as_ref().map(|s| s.for_cell(id.0));
-        let link = links.remove(&id);
-        let home = hosts.remove(&id);
-        let shared = shared_sdrs.remove(&id);
-        let spawned = thread::Builder::new().name(format!("{id}")).spawn(move || {
-            tetra_entities::cell_context::set_current(id);
-            let phy_sink = cell_sink.clone();
-            let mut router = build_cell_router(&cell_cfg, link, home, cell_sink);
-            eprintln!(" -> {id}: opening SDR…");
-            if !try_attach_phy(&mut router, &cell_cfg, phy_sink, shared) {
-                // Without a PHY nothing paces the loop, so don't run it; the cell stays down.
-                tracing::error!("{id}: no PHY — cell not started");
-                return;
-            }
-            tracing::info!("{id}: cell stack running");
-            router.run_stack(None, Some(is_running));
-            tracing::info!("{id}: cell stack stopped");
-        });
-        match spawned {
-            Ok(h) => handles.push(h),
-            Err(e) => tracing::error!("{id}: failed to spawn cell thread: {e}"),
+/// Start one additional cell's thread: its radio stack (PHY → CMCE) on its own SDR (or its view
+/// of a shared one) with a config from [`StackConfig::for_extra_cell`]. The thread runs until
+/// `running` is cleared.
+fn spawn_cell(
+    id: CellId,
+    cell_cfg: SharedConfig,
+    shared: Option<SharedSdrView>,
+    link: Option<CellLink>,
+    home: Option<NetworkHome>,
+    tsink: Option<&TelemetrySink>,
+    running: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    let cell_sink = tsink.map(|s| s.for_cell(id.0));
+    let spawned = thread::Builder::new().name(format!("{id}")).spawn(move || {
+        tetra_entities::cell_context::set_current(id);
+        let phy_sink = cell_sink.clone();
+        let mut router = build_cell_router(&cell_cfg, link, home, cell_sink);
+        eprintln!(" -> {id}: opening SDR…");
+        let attached = {
+            let _sdr = SDR_OPEN_CLOSE.lock().unwrap_or_else(|e| e.into_inner());
+            try_attach_phy(&mut router, &cell_cfg, phy_sink, shared)
+        };
+        if !attached {
+            // Without a PHY nothing paces the loop, so don't run it; the cell stays down.
+            tracing::error!("{id}: no PHY — cell not started");
+            return;
+        }
+        tracing::info!("{id}: cell stack running");
+        router.run_stack(None, Some(running));
+        // The SDR closes when the router drops; one close at a time (see `CellManager`).
+        let _sdr = SDR_OPEN_CLOSE.lock().unwrap_or_else(|e| e.into_inner());
+        drop(router);
+        tracing::info!("{id}: cell stack stopped");
+    });
+    match spawned {
+        Ok(h) => Some(h),
+        Err(e) => {
+            tracing::error!("{id}: failed to spawn cell thread: {e}");
+            None
         }
     }
-    handles
+}
+
+/// One SDR opens or closes at a time: libiio segfaults in closeStream when two Pluto streams
+/// close concurrently.
+static SDR_OPEN_CLOSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Time a removed cell stays on the air after it was retired: its MM and CMCE release the calls
+/// and registrations on the next tick and the releases reach the radios and the network.
+const CELL_RETIRE_GRACE: Duration = Duration::from_secs(2);
+
+/// A running additional cell.
+struct RunningCell {
+    running: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+/// The additional cells' threads: started at boot, and added or removed by a live reload
+/// (`tetra_entities::live_cells`). Cells stop when the primary stops ([`Self::stop_all`]).
+struct CellManager {
+    cells: std::sync::Mutex<HashMap<CellId, RunningCell>>,
+    /// Cells being taken off the air.
+    retiring: std::sync::Mutex<Vec<thread::JoinHandle<()>>>,
+    /// The primary network's site switch, to join or detach cells (linked cells only).
+    site: Option<tetra_entities::net_site::SiteHandle>,
+    tsink: Option<TelemetrySink>,
+    stopping: AtomicBool,
+}
+
+impl CellManager {
+    fn new(site: Option<tetra_entities::net_site::SiteHandle>, tsink: Option<TelemetrySink>) -> Self {
+        Self {
+            cells: Default::default(),
+            retiring: Default::default(),
+            site,
+            tsink,
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    /// Start the cells configured at boot.
+    fn start_boot_cells(
+        &self,
+        cell_cfgs: Vec<(CellId, SharedConfig)>,
+        mut shared_sdrs: HashMap<CellId, SharedSdrView>,
+        mut links: HashMap<CellId, CellLink>,
+        mut hosts: HashMap<CellId, NetworkHome>,
+    ) -> usize {
+        let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, cell_cfg) in cell_cfgs {
+            let running = Arc::new(AtomicBool::new(true));
+            let handle = spawn_cell(id, cell_cfg, shared_sdrs.remove(&id), links.remove(&id), hosts.remove(&id), self.tsink.as_ref(), running.clone());
+            if handle.is_some() {
+                cells.insert(id, RunningCell { running, handle });
+            }
+        }
+        cells.len()
+    }
+
+    fn apply(&self, change: tetra_entities::live_cells::CellChange) {
+        use tetra_entities::live_cells::CellChange;
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        match change {
+            CellChange::Add { id, cfg } => self.start(vec![(id, cfg)], false),
+            CellChange::AddShared { cells } => self.start(cells, true),
+            CellChange::Remove { id, how } => {
+                let Some(cell) = self.cells.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else {
+                    return;
+                };
+                if let Some((_, cfg)) = tetra_entities::net_site::extra_cells().into_iter().find(|(c, _)| *c == id) {
+                    cfg.retire(how);
+                }
+                tetra_entities::net_site::remove_extra_cell(id);
+                let site = self.site.clone();
+                let retire = thread::Builder::new().name(format!("{id} retire")).spawn(move || {
+                    thread::sleep(CELL_RETIRE_GRACE);
+                    cell.running.store(false, Ordering::SeqCst);
+                    if let Some(handle) = cell.handle
+                        && handle.join().is_err()
+                    {
+                        tracing::error!("{id}: cell thread panicked while stopping");
+                    }
+                    if let Some(site) = site {
+                        site.remove_cell(id);
+                    }
+                    tracing::info!("{id}: removed by a live reload");
+                });
+                match retire {
+                    Ok(h) => self.retiring.lock().unwrap_or_else(|e| e.into_inner()).push(h),
+                    Err(e) => tracing::error!("{id}: failed to stop the cell: {e}"),
+                }
+            }
+        }
+    }
+
+    /// Start cells added live: each on an SDR of its own, or (`shared`) all of them on one SDR,
+    /// opened here once for the group. Only these SDRs open; the running cells are untouched.
+    fn start(&self, group: Vec<(CellId, SharedConfig)>, shared: bool) {
+        let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
+        let group: Vec<(CellId, SharedConfig)> = group
+            .into_iter()
+            .filter(|(id, _)| {
+                let running = cells.contains_key(id);
+                if running {
+                    tracing::warn!("{id}: already running, not started again");
+                }
+                !running
+            })
+            .collect();
+        let mut views = if shared && group.len() > 1 {
+            let sink = self.tsink.as_ref().map(|s| s.for_cell(group[0].0 .0));
+            // One open at a time (see `SDR_OPEN_CLOSE`).
+            let _sdr = SDR_OPEN_CLOSE.lock().unwrap_or_else(|e| e.into_inner());
+            open_shared_group(&group, sink)
+        } else {
+            HashMap::new()
+        };
+        for (id, cfg) in group {
+            let link = if cfg.config().is_site_linked() { self.site.as_ref().map(|h| h.add_cell(id, cfg.clone())) } else { None };
+            tetra_entities::net_site::add_extra_cell(id, cfg.clone());
+            let running = Arc::new(AtomicBool::new(true));
+            let handle = spawn_cell(id, cfg, views.remove(&id), link, None, self.tsink.as_ref(), running.clone());
+            cells.insert(id, RunningCell { running, handle });
+        }
+    }
+
+    /// Stop every cell and wait for it to close its SDR.
+    fn stop_all(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let cells: Vec<RunningCell> = self.cells.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, c)| c).collect();
+        for cell in &cells {
+            cell.running.store(false, Ordering::SeqCst);
+        }
+        let retiring: Vec<_> = self.retiring.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        for handle in cells.into_iter().filter_map(|c| c.handle).chain(retiring) {
+            if handle.join().is_err() {
+                tracing::error!("cell thread panicked during shutdown");
+            }
+        }
+    }
 }
 
 /// A network whose switch and core link run in one of the additional cells: the network's home
@@ -367,7 +546,7 @@ fn network_entity(cfg: &SharedConfig, directory: Option<&SharedDirectory>, tsink
     let name = cfg.config().network.clone();
     match cfg.config().brew.clone() {
         Some(brew_cfg) => {
-            let mut brew = BrewEntity::new(cfg.clone(), new_websocket_transport(&brew_cfg));
+            let mut brew = BrewEntity::new_following_config(cfg.clone(), new_websocket_transport(&brew_cfg), new_websocket_transport);
             if let Some(sink) = tsink {
                 brew.set_telemetry_sink(sink.clone());
             }
@@ -443,16 +622,12 @@ fn wrap_network_entity(entity: Box<dyn TetraEntityTrait>, cfg: &SharedConfig, si
     }
 }
 
-/// The WAP status pages consume live telemetry even on an otherwise headless station.
-fn needs_telemetry(cfg: &SharedConfig) -> bool {
-    let config = cfg.config();
-    config.telemetry.is_some()
-        || config.dashboard.is_some()
-        || config.telegram.is_some()
-        || config.geoalarm.enabled
-        || cfg.effective_snom_notify().enabled
-        || config.cell.wap_enabled()
-        || config.extra_cells.iter().any(|cell| cell.cell.wap_enabled())
+/// The telemetry stream always runs: the telemetry link, Telegram alerts, the dashboard, geo-fence
+/// alarms, Snom notifications and the WAP status pages can all be switched on at run time (live
+/// configuration reload), so their consumers must find the stream already there. Costs one channel
+/// and one idle thread on a headless station.
+fn needs_telemetry(_cfg: &SharedConfig) -> bool {
+    true
 }
 
 fn build_bs_stack(
@@ -472,7 +647,7 @@ fn build_bs_stack(
     let (tsink, tsource) = if needs_telemetry(cfg) {
         let (a, b) = telemetry_channel();
         // Multi-cell: tag the primary's events with its cell (registrations get an MsCell).
-        let a = if cfg.config().extra_cells.is_empty() { a } else { a.for_cell(0) };
+        let a = if cfg.config().extra_cells.is_empty() && cfg.config().disabled_cells.is_empty() { a } else { a.for_cell(0) };
         (Some(a), Some(b))
     } else {
         (None, None)
@@ -492,38 +667,43 @@ fn build_bs_stack(
         // Background lite stack-health monitor — samples the global health registry and emits a
         // HealthSnapshot through telemetry (→ dashboard tile + Telegram alerts). Tunable via the
         // `[health]` config section; observe-only unless `restart_on_core_stall` is enabled.
-        let hcfg = cfg.config().health.clone();
-        if hcfg.enabled {
+        {
             use std::time::Duration;
             // The backhaul indicator follows the primary cell's network; other networks' links
             // show per cell in the Cells card.
             tetra_entities::health::registry().set_brew_configured(cfg.config().brew.is_some());
-            tetra_entities::health::spawn_health_monitor(
+            // The cooldown has to survive the restart it triggers, otherwise a stall that
+            // reproduces at boot reboots forever. Stamp file next to the config, same
+            // convention as recovery_cache.json.
+            let state_path = std::path::Path::new(config_path)
+                .parent()
+                .map(|d| d.join("health_restart_state"))
+                .unwrap_or_else(|| std::path::PathBuf::from("health_restart_state"));
+            // Read again every cycle, so `[health]` changes apply without a restart.
+            let health_cfg = cfg.clone();
+            tetra_entities::health::spawn_health_monitor_live(
                 sink.clone(),
-                tetra_entities::health::HealthMonitorConfig {
-                    snapshot_interval: Duration::from_secs(hcfg.snapshot_interval_secs),
-                    thresholds: tetra_entities::health::HealthThresholds {
-                        core_stall_critical_ms: hcfg.core_stall_secs.saturating_mul(1000),
-                        radios_silent_degraded_secs: hcfg.radios_silent_secs,
-                        periodic_registration_secs: cfg.config().cell.periodic_registration_secs as u64,
-                        dl_queue_degraded: hcfg.dl_queue_degraded as usize,
-                        dl_queue_critical: hcfg.dl_queue_critical as usize,
-                        sds_queue_degraded: hcfg.sds_queue_degraded as usize,
-                        sds_queue_critical: hcfg.sds_queue_critical as usize,
-                    },
-                    restart_on_core_stall: hcfg.restart_on_core_stall,
-                    restart_after_critical: Duration::from_secs(hcfg.restart_after_critical_secs),
-                    restart_cooldown: Duration::from_secs(hcfg.restart_cooldown_secs),
-                    // The cooldown has to survive the restart it triggers, otherwise a stall that
-                    // reproduces at boot reboots forever. Stamp file next to the config, same
-                    // convention as recovery_cache.json.
-                    restart_state_path: Some(
-                        std::path::Path::new(config_path)
-                            .parent()
-                            .map(|d| d.join("health_restart_state"))
-                            .unwrap_or_else(|| std::path::PathBuf::from("health_restart_state")),
-                    ),
-                },
+                Box::new(move || {
+                    let config = health_cfg.config();
+                    let hcfg = &config.health;
+                    tetra_entities::health::HealthMonitorConfig {
+                        enabled: hcfg.enabled,
+                        snapshot_interval: Duration::from_secs(hcfg.snapshot_interval_secs),
+                        thresholds: tetra_entities::health::HealthThresholds {
+                            core_stall_critical_ms: hcfg.core_stall_secs.saturating_mul(1000),
+                            radios_silent_degraded_secs: hcfg.radios_silent_secs,
+                            periodic_registration_secs: config.cell.periodic_registration_secs as u64,
+                            dl_queue_degraded: hcfg.dl_queue_degraded as usize,
+                            dl_queue_critical: hcfg.dl_queue_critical as usize,
+                            sds_queue_degraded: hcfg.sds_queue_degraded as usize,
+                            sds_queue_critical: hcfg.sds_queue_critical as usize,
+                        },
+                        restart_on_core_stall: hcfg.restart_on_core_stall,
+                        restart_after_critical: Duration::from_secs(hcfg.restart_after_critical_secs),
+                        restart_cooldown: Duration::from_secs(hcfg.restart_cooldown_secs),
+                        restart_state_path: Some(state_path.clone()),
+                    }
+                }),
             );
         }
     }
@@ -596,6 +776,7 @@ fn build_bs_stack(
         if !lst_enabled {
             tracing::warn!("LST handle provided but lst_dispatch not enabled — ignoring");
         } else {
+            tetra_entities::config_reload::LST_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
             let entity = LstDispatchEntity::new(cfg.clone(), handle);
             router.register_entity(wrap_network_entity(Box::new(entity), cfg, &mut site));
             eprintln!(" -> LST Dispatch (local console) enabled");
@@ -619,6 +800,7 @@ fn build_bs_stack(
     if cfg.config().asterisk.enabled {
         match AsteriskEntity::new(cfg.clone()) {
             Ok(asterisk_entity) => {
+                tetra_entities::config_reload::ASTERISK_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
                 // Multi-cell: wrapped so radios on every cell can use the SIP bridge.
                 let entity: Box<dyn TetraEntityTrait> = match asterisk_relay {
                     Some((ports, extra, directory)) => Box::new(SiteRelay::new(Box::new(asterisk_entity), cfg, &extra, ports, directory)),
@@ -739,7 +921,7 @@ fn main() {
 
     // If the dashboard OR Telegram alerts are enabled, set up the log capture channel BEFORE
     // logging initialises (Telegram forwards WARN/ERROR lines as its critical-status catch-all).
-    let dashboard_log_rx = if cfg.config().dashboard.is_some() || cfg.config().telegram.is_some() {
+    let dashboard_log_rx = if true {
         let (tx, rx) = crossbeam_channel::bounded::<(String, String)>(4096);
         debug::set_dashboard_log_sender(tx);
         Some(rx)
@@ -842,8 +1024,15 @@ fn main() {
         }
     }
 
+    let site_handle = site.as_ref().map(|(ports, _, _)| ports.handle());
     let (mut router, tsource, cdispatchers, dapnet_telemetry_sink) =
         build_bs_stack(&mut cfg, &args.config, lst_handle.clone(), site);
+    // A station of one cell can gain or lose its core link at run time: the reload sends the Brew
+    // entity to the router between two ticks.
+    if cfg.config().extra_cells.is_empty() && cfg.config().disabled_cells.is_empty() && lst_handle.is_none() {
+        let swap_sink = dapnet_telemetry_sink.clone();
+        tetra_entities::network_swap::register(router.mailbox(), Box::new(move |c| network_entity(c, None, swap_sink.as_ref())));
+    }
     // Clone for PHY attach after the dashboard is listening (degraded boot).
     let phy_tsink = dapnet_telemetry_sink.clone();
     // Additional cells report registrations etc. through the same stream, tagged per cell.
@@ -870,14 +1059,12 @@ fn main() {
     // Start Telemetry and Control threads, if enabled
     // If dashboard is also enabled, tee the telemetry events to both.
     if let Some(telemetry_source) = tsource {
-        let has_telemetry_server = cfg.config().telemetry.is_some();
         let has_dashboard = cfg.config().dashboard.is_some();
-        let has_telegram = cfg.config().telegram.is_some();
 
         // Telegram alerter — independent of the dashboard. Spawned whenever [telegram_alerts]
         // exists; it idles when alerts are disabled and reads settings live via
         // effective_telegram(), so toggling from the dashboard takes effect without a restart.
-        let alert_sink = if has_telegram {
+        let alert_sink = if true {
             let (sink, alert_source) = telegram_alert_channel();
             let alert_cfg = cfg.clone();
             let snom_for_alerts = snom_notify_sink.clone();
@@ -892,6 +1079,8 @@ fn main() {
             None
         };
         dapnet_telegram_sink = alert_sink.clone();
+        // "System IP info": host addresses for Telegram (idles while the category is off).
+        tetra_entities::system_ip::spawn_monitor(cfg.clone(), alert_sink.clone());
         // GeoAlarm worker — fed TETRA LIP positions from the telemetry fan-out below.
         geoalarm_sink = spawn_geoalarm_worker(cfg.clone(), dapnet_cmd_tx.clone(), alert_sink.clone(), snom_notify_sink.clone());
 
@@ -1013,11 +1202,9 @@ fn main() {
 
         // Single telemetry consumer: fan each event out to the dashboard, the Telegram alerter, and
         // the network telemetry worker — each independently optional.
-        let (tee_sink, tee_source) = if has_telemetry_server {
+        let (tee_sink, tee_source) = {
             let (a, b) = telemetry_channel();
             (Some(a), Some(b))
-        } else {
-            (None, None)
         };
         {
             let dash = dashboard.clone();
@@ -1121,9 +1308,7 @@ fn main() {
         }
     };
 
-    if cfg.config().control.is_some() {
-        start_control_worker(cfg.clone(), cdispatchers);
-    };
+    start_control_worker(cfg.clone(), cdispatchers);
 
     // DAPNET worker — off-path; idles when disabled and reads settings live.
     spawn_dapnet_worker(cfg.clone(), dapnet_cmd_tx, dapnet_telegram_sink, dapnet_telemetry_sink);
@@ -1151,26 +1336,24 @@ fn main() {
     let mut shared_sdrs = open_shared_sdrs(&cfg, &extra_cell_cfgs, phy_tsink.clone(), cell_tsink.as_ref());
     try_attach_phy(&mut router, &cfg, phy_tsink, shared_sdrs.remove(&CellId::PRIMARY));
 
-    // Multi-cell: additional cells run independently for now (multi-cell plan, phase 2).
-    let extra_cell_threads = spawn_extra_cells(extra_cell_cfgs, shared_sdrs, is_running.clone(), cell_links, network_homes, cell_tsink);
-    if !extra_cell_threads.is_empty() {
-        tracing::warn!(
-            "{} additional cell(s) started — calls and SDS are routed across cells through the site switch",
-            extra_cell_threads.len()
-        );
+    // Multi-cell: one thread per additional cell; a live reload may add or remove cells.
+    let cell_manager = Arc::new(CellManager::new(site_handle, cell_tsink));
+    let started = cell_manager.start_boot_cells(extra_cell_cfgs, shared_sdrs, cell_links, network_homes);
+    if started > 0 {
+        tracing::warn!("{started} additional cell(s) started — calls and SDS are routed across cells through the site switch");
+    }
+    {
+        let manager = cell_manager.clone();
+        tetra_entities::live_cells::install(Box::new(move |change| manager.apply(change)));
     }
 
     // Start the stack
     router.run_stack(None, Some(is_running));
 
-    // The extra cells stop on the same `is_running` flag. Wait for them to close their SDRs before
-    // this thread exits or closes its own: libiio segfaults in closeStream when two Pluto streams
-    // close concurrently, or when the process exits while a cell is still closing.
-    for handle in extra_cell_threads {
-        if handle.join().is_err() {
-            tracing::error!("cell thread panicked during shutdown");
-        }
-    }
+    // Stop the extra cells and wait for them to close their SDRs before this thread exits or
+    // closes its own: libiio segfaults in closeStream when two Pluto streams close concurrently,
+    // or when the process exits while a cell is still closing.
+    cell_manager.stop_all();
 
     // Keep `router` alive while we may enter soft standby so the dashboard thread
     // (and SharedConfig) remain available for Arrancar / config / OTA.
@@ -1231,9 +1414,9 @@ mod telemetry_tests {
     }
 
     #[test]
-    fn headless_without_consumers_needs_no_telemetry() {
+    fn headless_station_still_runs_the_telemetry_stream() {
         let cfg = SharedConfig::try_from_parts(headless_config(), None).unwrap();
-        assert!(!needs_telemetry(&cfg));
+        assert!(needs_telemetry(&cfg), "consumers can be enabled live, so the stream is always there");
     }
 
     #[test]

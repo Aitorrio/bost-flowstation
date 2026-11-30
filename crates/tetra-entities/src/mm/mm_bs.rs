@@ -17,6 +17,7 @@ use tetra_saps::{SapMsg, SapMsgInner};
 
 use crate::mm::components::client_state::{ClientMgrErr, MmClientMgr, MmClientState};
 use crate::mm::components::not_supported::make_ul_mm_pdu_function_not_supported;
+use tetra_pdus::mm::pdus::ck_change::{ChangeTime, DCkChangeDemand, KeyChange};
 use tetra_pdus::cmce::ss_dgna::enums::results::GroupIdentityAttachmentMode;
 use tetra_pdus::mm::enums::energy_saving_mode::EnergySavingMode;
 use tetra_pdus::mm::enums::location_update_type::LocationUpdateType;
@@ -108,6 +109,24 @@ const AUTH_PASS_GRACE: Duration = Duration::from_secs(5);
 const REAUTH_HOLDOFF_ENCRYPTED: Duration = T354;
 /// How long to wait for U-OTAR SCK RESULT after an individually addressed provide.
 const T_OTAR_RESULT: Duration = Duration::from_secs(30);
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// A security class or key change saved at run time is committed to the cell's config this many
+/// slots after it took effect on the downlink (the uplink follows two slots later, EN 300 392-7
+/// clause 4.5.5.4; until the commit UMAC runs the new settings from their slot on).
+pub(crate) const AIR_CHANGE_COMMIT_SLOTS: i32 = 8;
+
+/// The slot of a key change at time `at_ms`, seen from `ts` at `now_ms`: the first slot of the
+/// multiframe that starts at or after that time (a past time: the next multiframe, "immediate" in
+/// EN 300 392-7 clause 4.5.5.6). One slot is 255/18 ms (TS 100 392-2 clause 7).
+pub(crate) fn sck_change_slot(ts: TdmaTime, at_ms: u64, now_ms: u64) -> TdmaTime {
+    let slots = (at_ms.saturating_sub(now_ms) * 18).div_ceil(255).min(i32::MAX as u64 / 2) as i32;
+    let t = ts.add_timeslots(slots.max(1));
+    let into_mf = t.to_int().rem_euclid(4 * 18);
+    if into_mf == 0 { t } else { t.add_timeslots(4 * 18 - into_mf) }
+}
 /// Maximum time to retain a location-update ciphering transition without an LLC ACK.
 const CIPHERING_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -128,6 +147,15 @@ pub struct MmBs {
     registration_checks_rf_ready: bool,
     registration_command_last_frame: Option<i32>,
     registration_check_last_tick: Option<Instant>,
+    /// Live reload of the location area: config generation and LA last seen, the radios still
+    /// to be asked to register in the new LA, and the frame of the last such command.
+    la_generation: u64,
+    la_current: u16,
+    la_change_pending: VecDeque<u32>,
+    la_change_last_frame: Option<i32>,
+    /// The cell identity (colour code, MCC, MNC) the registrations belong to.
+    /// `None` once the cell is retired by a live reload.
+    cell_identity: Option<tetra_config::bluestation::CellIdentity>,
     registration_probe_receipts: HashMap<u32, tetra_core::tx_receipt::TxReporter>,
 
     // ── Air-interface security (EN 300 392-7) ──────────────────────────────────────────────
@@ -166,6 +194,9 @@ pub struct MmBs {
     /// ghost while it re-registers (see `maybe_reactive_recovery`). Independent of `recovery`
     /// above â€” populated even when the proactive cache is disabled.
     reactive_recovery_cooldown: HashMap<u32, std::time::Instant>,
+    /// Radios seen on the uplink without a current registration, and the timeslots left until
+    /// reactive recovery looks at them (see `note_unregistered_uplink`).
+    reactive_recovery_settling: HashMap<u32, u8>,
     /// Per-ISSI timestamp of the last SwMI-initiated group report request (ETSI EN 300 392-2
     /// §16.8.3) after a U-ATTACH overflowed the single-PDU ACK cap. Prevents re-request loops
     /// while the MS is expected to multipacket (detach-all + amendments). Cleared on
@@ -173,6 +204,10 @@ pub struct MmBs {
     group_report_requested_at: HashMap<u32, std::time::Instant>,
     /// Group reports that must finish before a negotiated ciphering transition is committed.
     group_report_in_flight: HashMap<u32, Instant>,
+    /// Radios that sent a group change while they had no current registration. The registration
+    /// the station asks for overrides that request (TS 100 392-2 clause 16.8.6), so the groups
+    /// are fetched once it has completed, see `request_registration_for_group_update`.
+    group_change_owed: HashMap<u32, Instant>,
     /// Groups discarded by the ACK-size cap, kept until the MS finishes multipacket attach or
     /// we fall back to a SwMI D-ATTACH of the remainder (MXP600 often re-sends the full list
     /// in a PDU that exceeds the uplink and fails to parse).
@@ -196,6 +231,14 @@ enum Migration {
 /// Safety cap on `reactive_recovery_cooldown` so a churn of distinct unknown ISSIs can't grow it
 /// without bound; lapsed entries are pruned once this many are held.
 const REACTIVE_RECOVERY_COOLDOWN_CAP: usize = 4096;
+/// Timeslots between an uplink burst from a radio without a current registration and the
+/// reactive D-LOCATION UPDATE COMMAND: four TDMA frames. The burst is usually the radio's own
+/// registration, or the first fragment of it, and the rest arrives in the slot granted for the
+/// next frame; the command is only for a radio that sent something else.
+const REACTIVE_RECOVERY_SETTLE_TIMESLOTS: u8 = 16;
+/// How long a group change that arrived from a radio without a current registration stays
+/// owed: its registration has to complete within this time for the groups to be fetched.
+const GROUP_CHANGE_OWED_WINDOW: Duration = Duration::from_secs(60);
 
 /// Do not re-issue a SwMI group report request for the same ISSI within this window while a
 /// multipacket attach cycle may still be in flight.
@@ -224,6 +267,8 @@ impl MmBs {
                 );
             }
         }
+        let (la_generation, la_current) = (config.config_generation(), config.config().cell.location_area);
+        let cell_identity = config.live_identity();
         Self {
             config,
             telemetry,
@@ -232,6 +277,11 @@ impl MmBs {
             registration_checks_rf_ready: false,
             registration_command_last_frame: None,
             registration_check_last_tick: None,
+            la_generation,
+            la_current,
+            cell_identity,
+            la_change_pending: VecDeque::new(),
+            la_change_last_frame: None,
             registration_probe_receipts: HashMap::new(),
             auth_pending: HashMap::new(),
             auth_passed: HashMap::new(),
@@ -248,8 +298,10 @@ impl MmBs {
             recovery_attempts: HashMap::new(),
             recovery_last_frame: None,
             reactive_recovery_cooldown: HashMap::new(),
+            reactive_recovery_settling: HashMap::new(),
             group_report_requested_at: HashMap::new(),
             group_report_in_flight: HashMap::new(),
+            group_change_owed: HashMap::new(),
             attach_overflow_remainder: HashMap::new(),
             visitors: Visitors::new(cell_id),
         }
@@ -533,6 +585,42 @@ impl MmBs {
     /// and so covers the cases the cache misses (radio absent from the cache, or the sweep already
     /// gave up on it). Rate-limited per ISSI; gated by the access whitelist and the optional
     /// `[recovery] issi_allowlist`; on by default (`[recovery] reactive_enabled`).
+    /// An uplink burst from `issi` was received. A radio without a current registration is
+    /// looked at by reactive recovery once its message has had time to arrive in full: a radio
+    /// that is switching on sends its registration in two fragments, and a D-LOCATION UPDATE
+    /// COMMAND sent on the first one made it abandon the registration, start it again and report
+    /// its groups a second time.
+    fn note_unregistered_uplink(&mut self, issi: u32) {
+        if self.client_mgr.client_is_known(issi) && self.config.state_read().subscribers.is_registered(issi) {
+            return;
+        }
+        if self.reactive_recovery_settling.len() >= REACTIVE_RECOVERY_COOLDOWN_CAP {
+            return;
+        }
+        self.reactive_recovery_settling.entry(issi).or_insert(REACTIVE_RECOVERY_SETTLE_TIMESLOTS);
+    }
+
+    /// Once per timeslot: run reactive recovery for the radios whose settle time is over. A radio
+    /// that has registered meanwhile, or whose registration is being authenticated, is left alone
+    /// by `maybe_reactive_recovery`.
+    fn drive_reactive_recovery(&mut self, queue: &mut MessageQueue) {
+        if self.reactive_recovery_settling.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        self.reactive_recovery_settling.retain(|&issi, left| {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                due.push(issi);
+            }
+            *left != 0
+        });
+        due.sort_unstable();
+        for issi in due {
+            self.maybe_reactive_recovery(queue, issi);
+        }
+    }
+
     fn maybe_reactive_recovery(&mut self, queue: &mut MessageQueue, issi: u32) {
         // Do not launch a second recovery/location-update procedure while this ISSI's
         // registration challenge is already in flight. The radio's RSSI proves presence,
@@ -1218,7 +1306,7 @@ impl MmBs {
         let _ = self.client_mgr.set_client_monitoring_window(issi, mf, mmf);
 
         // Process optional GroupIdentityLocationDemand field
-        let _has_groups = pdu.group_identity_location_demand.is_some();
+        let groups_with_registration = pdu.group_identity_location_demand.is_some();
         let gila = if let Some(mut gild) = pdu.group_identity_location_demand {
             let mut forms = HashMap::new();
             if let Some(giu) = gild.group_identity_uplink.take() {
@@ -1288,7 +1376,7 @@ impl MmBs {
         // Fix: when a *known* MS re-registers without supplying a group report, but we
         // still hold groups for it in client_mgr, re-emit Affiliate for those groups so
         // CMCE's group_listeners (and Brew) are resynced with what the MS believes.
-        if !is_new && !_has_groups {
+        if !is_new && !groups_with_registration {
             let stored_groups: Vec<u32> = self
                 .client_mgr
                 .get_client_by_issi(issi)
@@ -1428,6 +1516,7 @@ impl MmBs {
             }),
         };
         queue.push_back(msg);
+        self.fetch_owed_group_change(queue, issi, groups_with_registration);
 
         if let Some(mni) = visitor_mni {
             if let Some(v) = self.visitors.get(issi)
@@ -1490,7 +1579,7 @@ impl MmBs {
         //  - Motorola handsets (MTM800/MXP600) that answer a COMMAND with another
         //    RoamingLocationUpdating are now known on that second update, so they get no
         //    further COMMAND and can't loop.
-        let has_groups = _has_groups;
+        let has_groups = groups_with_registration;
         if is_new && pdu.location_update_type != LocationUpdateType::ItsiAttach && !has_groups {
             tracing::info!("Sending D-LOCATION UPDATE COMMAND to returning MS {} to request group report", issi);
             self.send_d_location_update_command(queue, issi, handle);
@@ -1909,6 +1998,78 @@ impl MmBs {
         }
     }
 
+    /// Answer a U-ATTACH/DETACH GROUP IDENTITY from a radio without a current registration
+    /// (unknown, or dropped by the presence check).
+    ///
+    /// The request is not processed, so it must not be acknowledged: an acknowledgement
+    /// that lists no group tells the MS every requested group was accepted (TS 100 392-2
+    /// clause 16.8.2 and annex G rules 7 and 8), while the station attached none. The SwMI
+    /// initiates registration instead (clause 16.4.3), which overrides the request (clause
+    /// 16.8.6). The clause does not make the MS repeat it, so for a radio whose groups the
+    /// station still holds the change is noted as owed and the groups are fetched when the
+    /// registration has completed. An unknown radio is asked for its group report with the
+    /// registration command itself, as before.
+    ///
+    /// One command per attempt: the uplink burst that carried the request has normally
+    /// triggered it already (`maybe_reactive_recovery`), and a radio that repeats its request
+    /// gets the next one when that cooldown has lapsed.
+    fn request_registration_for_group_update(&mut self, queue: &mut MessageQueue, issi: u32, handle: u32) {
+        // A (V)ASSI is never one of this network's ISSIs: keep the plain refusal, the radio
+        // has to migrate again (clause 16.4.1.1 b)) and cannot be commanded to re-register.
+        if self.visitors.is_visitor(issi) || self.config.config().multi_network.is_vassi(issi) {
+            tracing::info!("MM: group update from unregistered visitor {}; refused", issi);
+            self.send_d_attach_detach_ack_reject(queue, issi, handle);
+            return;
+        }
+        let known = self.client_mgr.client_is_known(issi);
+        if known {
+            let now = Instant::now();
+            self.group_change_owed.retain(|_, at| now.duration_since(*at) < GROUP_CHANGE_OWED_WINDOW);
+            self.group_change_owed.insert(issi, now);
+        }
+        tracing::info!(
+            "MM: group update from unregistered ISSI {}; registration first{}",
+            issi,
+            if known { ", groups are fetched after it" } else { "" }
+        );
+        // The held registration has to finish first; its accept answers the radio.
+        if self.auth_pending.get(&issi).is_some_and(|pending| {
+            pending.held.is_some() && pending.started.elapsed() < T354
+        }) || self.auth_result_pending.get(&issi).is_some_and(|p| p.started.elapsed() < T354)
+           || self.auth_ack_pending.get(&issi).is_some_and(|(p, _)| p.started.elapsed() < T354) {
+            return;
+        }
+        self.maybe_reactive_recovery(queue, issi);
+        // Reactive recovery can be switched off or limited to an allowlist. A radio the station
+        // knows still has to be told that it is not registered, or its request stays unanswered.
+        let cooldown = std::time::Duration::from_secs(self.config.config().recovery.reactive_cooldown_secs);
+        let commanded = self.reactive_recovery_cooldown.get(&issi).is_some_and(|at| at.elapsed() < cooldown);
+        if known && !commanded && !self.recovery_attempts.contains_key(&issi) {
+            let now = std::time::Instant::now();
+            self.reactive_recovery_cooldown.insert(issi, now);
+            if let Some(receipt) = self.send_registration_check(queue, issi, true) {
+                self.client_mgr.queue_registration_command(issi, now);
+                self.registration_probe_receipts.insert(issi, receipt);
+            }
+        }
+    }
+
+    /// The registration of a radio that owed a group change has completed (its accept is
+    /// queued). A radio that sent its groups with the registration is up to date; any other is
+    /// asked for its group report (clause 16.8.3).
+    fn fetch_owed_group_change(&mut self, queue: &mut MessageQueue, issi: u32, groups_with_registration: bool) {
+        let Some(owed_at) = self.group_change_owed.remove(&issi) else {
+            return;
+        };
+        if groups_with_registration || owed_at.elapsed() >= GROUP_CHANGE_OWED_WINDOW {
+            return;
+        }
+        tracing::info!("MM: ISSI {} registered after a deferred group update; requesting its group report", issi);
+        self.group_report_requested_at.insert(issi, std::time::Instant::now());
+        self.mark_group_report_pending(issi);
+        self.send_d_group_report_request(queue, issi);
+    }
+
     fn rx_u_attach_detach_group_identity(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
         tracing::trace!("rx_u_attach_detach_group_identity");
         let SapMsgInner::LmmMleUnitdataInd(prim) = &mut message.msg else {
@@ -1962,9 +2123,8 @@ impl MmBs {
         // A group report cannot establish registration or bypass authentication.
         // Ask an unknown/expired subscriber to finish registration first.
         if !self.client_mgr.client_is_known(issi) || !self.config.state_read().subscribers.is_registered(issi) {
-            tracing::info!("MM: group update from unregistered ISSI {}; requesting registration", issi);
-            self.send_d_attach_detach_ack_reject(queue, issi, prim.handle);
-            self.maybe_reactive_recovery(queue, issi);
+            let handle = prim.handle;
+            self.request_registration_for_group_update(queue, issi, handle);
             return;
         }
 
@@ -2418,6 +2578,7 @@ impl MmBs {
         let mut accepted_groups = Vec::new();
         let mut aff_groups = Vec::new();
         let mut deaff_groups = Vec::new();
+        let mut reattached_groups = Vec::new();
 
         for giu in giu_vec.iter() {
             // Currently only address_type=0 (plain GSSI) is implemented. Anything else
@@ -2464,6 +2625,8 @@ impl MmBs {
                         if changed || !self.config.state_read().subscribers.attached_groups_of(issi).contains(&gssi) {
                             self.config.state_write().subscribers.affiliate(issi, gssi);
                             aff_groups.push(gssi);
+                        } else {
+                            reattached_groups.push(gssi);
                         }
                         // We have added the client to this group. Add an entry to the downlink response.
                         //
@@ -2514,6 +2677,23 @@ impl MmBs {
         }
         if !deaff_groups.is_empty() {
             self.emit_subscriber_update(queue, issi, deaff_groups, BrewSubscriberAction::Deaffiliate);
+        }
+        if !reattached_groups.is_empty() {
+            // A group the radio attaches again while it is still attached here (its group report
+            // after a cell change, TS 100 392-2 clause 16.4.1.1 a)) is no change for the network,
+            // so Brew hears nothing. CMCE must hear it: the radio ignored the late-entry D-SETUP
+            // sent before its own registration, and CMCE repeats it at once on this report instead
+            // of leaving the radio out of a running call until the periodic one.
+            queue.push_back(SapMsg {
+                sap: Sap::Control,
+                src: TetraEntity::Mm,
+                dest: TetraEntity::Cmce,
+                msg: SapMsgInner::MmSubscriberUpdate(MmSubscriberUpdate {
+                    issi,
+                    groups: reattached_groups,
+                    action: BrewSubscriberAction::Affiliate,
+                }),
+            });
         }
 
         // Emit a full snapshot so the dashboard can render both current affiliations and the
@@ -3386,6 +3566,189 @@ impl MmBs {
         }
     }
 
+    /// A live configuration reload moved this cell to another location area. The radios
+    /// registered here hold the old LA in their registered area and a radio that stays on the
+    /// cell has no reselection that would make it register (TS 100 392-2 clause 16.4.1.0), so the
+    /// SwMI asks each of them to register again with D-LOCATION UPDATE COMMAND (clause 16.4.3),
+    /// one radio per TDMA frame like the presence checks.
+    fn follow_location_area(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
+        let generation = self.config.config_generation();
+        if generation != self.la_generation {
+            self.la_generation = generation;
+            let identity = self.config.live_identity();
+            if identity != self.cell_identity {
+                self.cell_identity = identity;
+                self.la_current = self.config.config().cell.location_area;
+                match identity {
+                    // A new identity takes the LA along: everything registered is gone.
+                    Some(identity) => self.reset_registrations(queue, Some(identity)),
+                    None => match self.config.retirement() {
+                        Some(tetra_config::bluestation::Retirement::DropRegistrations) => self.reset_registrations(queue, None),
+                        _ => {
+                            // Another cell serves the location area: the radios reselect to it
+                            // without registering (TS 100 392-2 clause 16.4.1.0) and the site
+                            // switch moves their registrations there.
+                            tracing::info!("MM: cell retired by a live reload; its radios stay registered in the location area");
+                            self.la_change_pending.clear();
+                        }
+                    },
+                }
+                return;
+            }
+            let la = self.config.config().cell.location_area;
+            if la != self.la_current {
+                let issis = self.client_mgr.all_known_issis();
+                tracing::info!(
+                    "MM: location area {} -> {} by a live reload: asking {} registered radio(s) to register again (D-LOCATION-UPDATE-COMMAND)",
+                    self.la_current,
+                    la,
+                    issis.len()
+                );
+                self.la_current = la;
+                self.la_change_pending = issis.into_iter().collect();
+            }
+        }
+        if self.la_change_pending.is_empty() {
+            return;
+        }
+        let frame = ts.to_int() / 4;
+        if self.la_change_last_frame == Some(frame) {
+            return;
+        }
+        while let Some(issi) = self.la_change_pending.pop_front() {
+            // A radio that left in the meantime is not asked.
+            if self.client_mgr.get_client_by_issi(issi).is_none() {
+                continue;
+            }
+            self.la_change_last_frame = Some(frame);
+            self.send_d_location_update_command(queue, issi, 0);
+            break;
+        }
+    }
+
+    /// A security class or cipher key change saved at run time (`config_reload::reload_with`
+    /// holds it in `StackState::air_change`). First it is announced to every registered radio with
+    /// D-CK CHANGE DEMAND for the first slot of the multiframe at or after the configured lead
+    /// time (EN 300 392-7 clauses 4.5.5.0, 4.5.5.6, 4.5.6.1 to 4.5.6.3); UMAC switches the cipher
+    /// and SYSINFO on that slot. A few slots later the change is committed to the cell's config.
+    /// Radios registered in clear are told too: on a change from class 1 they must register again
+    /// (clause 4.5.6.0); on a change to class 1 encrypted radios stay registered in clear.
+    fn follow_air_change(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
+        let Some(change) = self.config.state_read().air_change.clone() else {
+            return;
+        };
+        let cfg = self.config.config();
+        let from = crate::aie::on_air(cfg.security.aie.as_ref());
+        let to = crate::aie::on_air(change.target.as_ref());
+        let Some(at) = change.at else {
+            if tetra_config::bluestation::debug_with_secrets(&from) == tetra_config::bluestation::debug_with_secrets(&to) {
+                // Nothing on air changes (a staged key, clear groups): commit at once.
+                self.commit_air_change(change.target, from.map(|f| f.0), to.map(|t| t.0));
+                return;
+            }
+            let now = now_ms();
+            let at = sck_change_slot(ts, now + change.lead_secs * 1000, now);
+            let from_class = from.as_ref().map_or(1, |f| f.0);
+            let (change_of_class, key) = match &to {
+                None => (0b01, KeyChange::NoCipherKey),
+                Some((class, sckn, vn, _)) => {
+                    let key = if *class == 3 { KeyChange::Cck(*vn) } else { KeyChange::Sck(vec![(sckn & 0x1f, *vn)]) };
+                    (if *class == from_class { 0b00 } else { *class }, key)
+                }
+            };
+            let pdu = DCkChangeDemand { ack_required: false, change_of_class, key, time: ChangeTime::AbsoluteIv { t: at.t, f: at.f, m: at.m, h: at.h } };
+            let mut radios = self.client_mgr.all_known_issis();
+            radios.sort_unstable();
+            tracing::warn!(
+                "MM: security change by a live reload: class {} -> {} ({}) from {}/{}/{}/{}, announced to {} registered radio(s) with D-CK CHANGE DEMAND",
+                from_class,
+                to.as_ref().map_or(1, |t| t.0),
+                match &to {
+                    None => "no cipher key".to_string(),
+                    Some((3, _, vn, _)) => format!("CCK-id {vn}"),
+                    Some((_, n, vn, _)) => format!("SCKN {n} version {vn}"),
+                },
+                at.h,
+                at.m,
+                at.f,
+                at.t,
+                radios.len()
+            );
+            for issi in radios {
+                self.send_auth_pdu(queue, issi, 0, "DCkChangeDemand", |b| pdu.to_bitbuf(b));
+            }
+            if let Some(c) = self.config.state_write().air_change.as_mut() {
+                c.at = Some(at);
+            }
+            return;
+        };
+        if ts.diff(at) >= AIR_CHANGE_COMMIT_SLOTS {
+            self.commit_air_change(change.target, from.map(|f| f.0), to.map(|t| t.0));
+        }
+    }
+
+    fn commit_air_change(&mut self, target: Option<tetra_config::bluestation::CfgAie>, from: Option<u8>, to: Option<u8>) {
+        let mut cfg = (*self.config.config()).clone();
+        cfg.security.aie = target;
+        self.config.state_write().air_change = None;
+        if let Err(e) = self.config.replace_config(cfg) {
+            tracing::error!("MM: security change could not be committed: {e}");
+            return;
+        }
+        if from.is_some() && to.is_none() {
+            // Class 1 now: encrypted radios stay registered with ciphering off (clause 4.5.6.0).
+            let issis: Vec<u32> = self.registration_encryption.keys().copied().collect();
+            let mut st = self.config.state_write();
+            for issi in issis {
+                self.registration_encryption.insert(issi, false);
+                st.subscribers.set_encrypted(issi, false);
+            }
+        }
+        tracing::info!("MM: security change in effect: class {}", to.unwrap_or(1));
+    }
+
+    /// A live reload gave the cell another colour code, network code or carrier. Every radio on it
+    /// loses the cell (the scrambling or the frequency changes) and, finding it again, sees another network and must
+    /// register anew (TS 100 392-2 clause 16.4.1.0). The cell is rebuilt in place: each radio is
+    /// deregistered towards the network first (groups, then the registration, as for a radio that
+    /// left), and the registry, authentication and key state of the old identity are dropped.
+    /// `identity` is `None` when the cell is retired: no cell serves its location area any more,
+    /// so its radios register anew wherever they reselect to.
+    fn reset_registrations(&mut self, queue: &mut MessageQueue, identity: Option<tetra_config::bluestation::CellIdentity>) {
+        let issis = self.client_mgr.all_known_issis();
+        match identity {
+            Some(identity) => tracing::warn!(
+                "MM: cell identity changed by a live reload (colour code {}, MCC {}, MNC {}, carrier {}): {} radio(s) deregistered, they register again on the new identity",
+                identity.0,
+                identity.1,
+                identity.2,
+                identity.3,
+                issis.len()
+            ),
+            None => tracing::warn!("MM: cell retired by a live reload: {} radio(s) deregistered, they register again on another cell", issis.len()),
+        }
+        for issi in issis {
+            let groups = self
+                .client_mgr
+                .get_client_by_issi(issi)
+                .map(|client| client.groups.iter().copied().collect::<Vec<_>>())
+                .unwrap_or_default();
+            if !groups.is_empty() {
+                self.emit_subscriber_update(queue, issi, groups, BrewSubscriberAction::Deaffiliate);
+            }
+            self.emit_subscriber_update(queue, issi, Vec::new(), BrewSubscriberAction::Deregister);
+            self.config.state_write().subscribers.deregister(issi);
+            self.client_mgr.remove_client(issi);
+        }
+        self.la_change_pending.clear();
+        self.registration_probe_receipts.clear();
+        self.auth_pending.clear();
+        self.auth_passed.clear();
+        self.registration_authenticated.clear();
+        self.dck.clear();
+        self.recovery_mark_dirty();
+    }
+
     fn drive_registration_checks(&mut self, queue: &mut MessageQueue, ts: TdmaTime, now: Instant, rf_ready: bool) {
         let interval_secs = self.config.config().cell.periodic_registration_secs;
         let presence_secs = self.config.config().cell.presence_check_secs;
@@ -3568,7 +3931,10 @@ impl TetraEntityTrait for MmBs {
         let rf_ready = crate::rf_status::get_all()
             .into_iter()
             .any(|(cell, status)| cell == self.config.config().cell_id && status.state == crate::rf_status::RfState::Online);
+        self.follow_location_area(queue, ts);
+        self.follow_air_change(queue, ts);
         self.drive_registration_checks(queue, ts, Instant::now(), rf_ready);
+        self.drive_reactive_recovery(queue);
 
         // Restart recovery: replay D-LOCATION-UPDATE-COMMANDs to cached terminals awaiting
         // re-registration (no-op once the sweep drains / when recovery is disabled), then flush
@@ -3607,8 +3973,9 @@ impl TetraEntityTrait for MmBs {
                         // This RSSI sample proves `issi` is RF-present on the uplink right now. If
                         // MM has no record of it (registry lost to a restart while the radio stayed
                         // camped), command it to re-register immediately rather than waiting for its
-                        // periodic T351 or a manual DMO/TMO toggle.
-                        self.maybe_reactive_recovery(queue, issi);
+                        // periodic T351 or a manual DMO/TMO toggle. Not on this burst itself: it
+                        // may be the start of the radio's own registration.
+                        self.note_unregistered_uplink(issi);
                         // Emit RSSI telemetry for dashboard
                         if let Some(sink) = &self.telemetry {
                             sink.send(crate::net_telemetry::TelemetryEvent::MsRssi { issi, rssi_dbfs });
@@ -4634,6 +5001,62 @@ mod presence_tests {
     /// Simulation (field question 2026-11-18): an idle radio that misses one presence check.
     /// Step the clock second by second, let every probe go out over the air, record what
     /// reaches Brew, then let the radio answer a later probe with a demand location update.
+    /// D-LOCATION UPDATE COMMANDs and Brew updates of a station whose config is the example
+    /// file plus `presence`, for one registered radio that stays silent for `secs` seconds.
+    fn sim_silent_radio(presence: Option<u32>, secs: u64) -> (Vec<u64>, usize) {
+        let mut text = include_str!("../../../../example_config/config.toml").to_string();
+        if let Some(v) = presence {
+            text = text.replace("[cell_info]\n", &format!("[cell_info]\npresence_check_secs = {v}\n"));
+            assert!(text.contains("\npresence_check_secs = "), "the example config has a [cell_info] section");
+        }
+        let cfg = tetra_config::bluestation::from_toml_str(&text).unwrap();
+        let (sink, _events) = telemetry_channel();
+        let mut mm = MmBs::new(SharedConfig::from_parts(cfg, None), Some(sink), None);
+        mm.registration_checks_rf_ready = true;
+        radio(&mut mm, 100);
+        mm.config.state_write().subscribers.affiliate(100, 268);
+        let start = Instant::now();
+        mm.client_mgr.reset_registration_timer_at(100, start);
+        mm.registration_check_last_tick = Some(start);
+        let (mut probes, mut brew) = (Vec::new(), 0);
+        for sec in 1..=secs {
+            let now = start + Duration::from_secs(sec);
+            let ts = TdmaTime { t: 1, f: ((sec % 18) + 1) as u8, m: ((sec / 18) % 60 + 1) as u8, h: 0 };
+            let mut queue = MessageQueue::new();
+            mm.drive_registration_checks(&mut queue, ts, now, true);
+            for r in mm.registration_probe_receipts.values() {
+                if !r.has_been_transmitted() {
+                    r.mark_transmitted();
+                }
+            }
+            while let Some(m) = queue.pop_front() {
+                match m.msg {
+                    SapMsgInner::LmmMleUnitdataReq(_) => probes.push(sec),
+                    SapMsgInner::MmSubscriberUpdate(_) => brew += 1,
+                    _ => {}
+                }
+            }
+        }
+        (probes, brew)
+    }
+
+    /// A station whose config does not set `presence_check_secs` runs no presence check: a
+    /// silent radio is not commanded to register and stays registered (it is the periodic
+    /// registration, 3600 s, that ends a registration). An explicit value still runs the check.
+    #[test]
+    fn sim_presence_check_is_off_unless_the_config_sets_it() {
+        let (probes, brew) = sim_silent_radio(None, 1800);
+        assert!(probes.is_empty(), "no D-LOCATION UPDATE COMMAND without presence_check_secs: {probes:?}");
+        assert_eq!(brew, 0, "the silent radio stays registered at the Brew server");
+
+        let (probes, brew) = sim_silent_radio(Some(0), 1800);
+        assert!(probes.is_empty() && brew == 0, "0 is off too: {probes:?}");
+
+        let (probes, brew) = sim_silent_radio(Some(30), 120);
+        assert_eq!(probes.first(), Some(&30), "an explicit 30 checks after 30 s of silence: {probes:?}");
+        assert!(brew > 0, "and drops the radio that does not answer");
+    }
+
     #[test]
     fn sim_missed_presence_check_drops_the_radio_at_brew_until_it_answers_again() {
         let (mut mm, _events) = station();
@@ -4900,6 +5323,186 @@ mod presence_tests {
     }
 
     #[test]
+    fn live_location_area_change_asks_every_registered_radio_to_register_again() {
+        let (mut mm, _) = station();
+        radio(&mut mm, 100);
+        radio(&mut mm, 101);
+        let mut queue = MessageQueue::new();
+        let lu_commands = |queue: &mut MessageQueue| {
+            let mut issis = Vec::new();
+            while let Some(m) = queue.pop_front() {
+                if let SapMsgInner::LmmMleUnitdataReq(mut r) = m.msg
+                    && r.sdu.read_field(4, "pdu_type").unwrap()
+                        == tetra_pdus::mm::enums::mm_pdu_type_dl::MmPduTypeDl::DLocationUpdateCommand.into_raw()
+                {
+                    issis.push(r.address.ssi);
+                }
+            }
+            issis
+        };
+        let ts = TdmaTime::default();
+        mm.follow_location_area(&mut queue, ts);
+        assert!(lu_commands(&mut queue).is_empty(), "no reload, no command");
+
+        // A reload that changes something else: nobody is asked.
+        let mut other = (*mm.config.config()).clone();
+        other.cell.presence_check_secs += 1;
+        mm.config.replace_config(other).unwrap();
+        mm.follow_location_area(&mut queue, ts);
+        assert!(lu_commands(&mut queue).is_empty());
+
+        let mut moved = (*mm.config.config()).clone();
+        moved.cell.location_area = (moved.cell.location_area + 1) & 0x3FFF;
+        mm.config.replace_config(moved).unwrap();
+        mm.follow_location_area(&mut queue, ts);
+        mm.follow_location_area(&mut queue, ts);
+        let mut asked = lu_commands(&mut queue);
+        assert_eq!(asked.len(), 1, "one radio per frame");
+        mm.follow_location_area(&mut queue, ts.add_timeslots(4));
+        asked.extend(lu_commands(&mut queue));
+        mm.follow_location_area(&mut queue, ts.add_timeslots(8));
+        asked.extend(lu_commands(&mut queue));
+        asked.sort();
+        assert_eq!(asked, vec![100, 101], "every registered radio is asked once");
+    }
+
+    #[test]
+    fn a_new_cell_identity_deregisters_every_radio_instead_of_commanding_it() {
+        let (mut mm, _) = station();
+        radio(&mut mm, 100);
+        radio(&mut mm, 101);
+        let mut queue = MessageQueue::new();
+        let mut moved = (*mm.config.config()).clone();
+        moved.cell.colour_code = (moved.cell.colour_code + 1) % 64;
+        moved.cell.location_area = (moved.cell.location_area + 1) & 0x3FFF;
+        mm.config.replace_config(moved).unwrap();
+        mm.follow_location_area(&mut queue, TdmaTime::default());
+        let mut deregistered = Vec::new();
+        let mut commands = 0;
+        while let Some(m) = queue.pop_front() {
+            match m.msg {
+                SapMsgInner::MmSubscriberUpdate(u) if u.action == BrewSubscriberAction::Deregister && m.dest == TetraEntity::Cmce => deregistered.push(u.issi),
+                SapMsgInner::LmmMleUnitdataReq(_) => commands += 1,
+                _ => {}
+            }
+        }
+        deregistered.sort();
+        assert_eq!(deregistered, vec![100, 101]);
+        assert_eq!(commands, 0, "radios lost the cell: nothing to command");
+        assert!(mm.client_mgr.all_known_issis().is_empty());
+        assert!(!mm.config.state_read().subscribers.is_registered(100));
+        mm.follow_location_area(&mut queue, TdmaTime::default().add_timeslots(4));
+        assert!(queue.pop_front().is_none(), "once");
+    }
+
+    fn class2(key: u8) -> tetra_config::bluestation::CfgAie {
+        tetra_config::bluestation::CfgAie {
+            class3: None,
+            enabled: true,
+            ksg: 1,
+            sckn: 4,
+            sck: tetra_config::bluestation::CipherKey([key; 10]),
+            sck_vn: u16::from(key),
+            clear_groups: Vec::new(),
+        }
+    }
+
+    fn ck_change_demands(queue: &mut MessageQueue) -> Vec<(u32, DCkChangeDemand)> {
+        let mut out = Vec::new();
+        while let Some(m) = queue.pop_front() {
+            if let SapMsgInner::LmmMleUnitdataReq(mut req) = m.msg
+                && let Ok(d) = DCkChangeDemand::from_bitbuf(&mut req.sdu)
+            {
+                out.push((req.address.ssi, d));
+            }
+        }
+        out
+    }
+
+    /// A security change saved at run time: every registered radio, clear ones too, is told the
+    /// slot with D-CK CHANGE DEMAND (EN 300 392-7 clauses 4.5.5.6, 4.5.6.0, 4.5.6.2), at least the
+    /// lead time ahead and on a multiframe start; the config follows a few slots after that slot.
+    #[test]
+    fn a_saved_class_change_is_announced_to_every_radio_and_committed_after_its_slot() {
+        let (mut mm, _) = station();
+        radio(&mut mm, 100);
+        radio(&mut mm, 101);
+        mm.config.state_write().air_change = Some(tetra_config::bluestation::AirChange { target: Some(class2(9)), lead_secs: 5, at: None });
+        let ts = TdmaTime { t: 2, f: 3, m: 10, h: 7 };
+        let mut queue = MessageQueue::new();
+        mm.follow_air_change(&mut queue, ts);
+        let demands = ck_change_demands(&mut queue);
+        assert_eq!(demands.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![100, 101]);
+        let d = &demands[0].1;
+        assert_eq!(d.change_of_class, 0b10, "transition to security class 2");
+        assert_eq!(d.key, KeyChange::Sck(vec![(4, 9)]));
+        let at = mm.config.state_read().air_change.as_ref().unwrap().at.expect("announced");
+        assert_eq!(d.time, ChangeTime::AbsoluteIv { t: at.t, f: at.f, m: at.m, h: at.h });
+        assert_eq!((at.t, at.f), (1, 1), "first slot of a multiframe");
+        assert!(at.diff(ts) >= 5 * 18 * 1000 / 255, "at least the lead time ahead");
+
+        mm.follow_air_change(&mut queue, at.add_timeslots(AIR_CHANGE_COMMIT_SLOTS - 1));
+        assert!(queue.pop_front().is_none(), "announced once");
+        assert!(mm.config.config().security.aie.is_none(), "not committed before its slot has passed");
+        mm.follow_air_change(&mut queue, at.add_timeslots(AIR_CHANGE_COMMIT_SLOTS));
+        assert_eq!(mm.config.config().security.aie.as_ref().map(|a| a.sck_vn), Some(9));
+        assert!(mm.config.state_read().air_change.is_none());
+    }
+
+    #[test]
+    fn back_to_class_1_names_no_key_and_keeps_encrypted_radios_registered_in_clear() {
+        let (mut mm, _) = station();
+        let mut cfg = (*mm.config.config()).clone();
+        cfg.security.aie = Some(class2(3));
+        mm.config.replace_config(cfg).unwrap();
+        radio(&mut mm, 100);
+        mm.registration_encryption.insert(100, true);
+        mm.config.state_write().subscribers.set_encrypted(100, true);
+        mm.config.state_write().air_change = Some(tetra_config::bluestation::AirChange { target: None, lead_secs: 5, at: None });
+        let mut queue = MessageQueue::new();
+        let ts = TdmaTime { t: 1, f: 1, m: 1, h: 0 };
+        mm.follow_air_change(&mut queue, ts);
+        let demands = ck_change_demands(&mut queue);
+        assert_eq!(demands.len(), 1);
+        assert_eq!((demands[0].1.change_of_class, demands[0].1.key.clone()), (0b01, KeyChange::NoCipherKey));
+        let at = mm.config.state_read().air_change.as_ref().unwrap().at.unwrap();
+        mm.follow_air_change(&mut queue, at.add_timeslots(AIR_CHANGE_COMMIT_SLOTS));
+        assert!(crate::aie::effective(&mm.config.config()).is_none());
+        assert_eq!(mm.registration_encryption.get(&100), Some(&false));
+        assert_eq!(mm.config.state_read().subscribers.encrypted(100), Some(false));
+        assert!(mm.client_mgr.client_is_known(100), "stays registered (clause 4.5.6.0)");
+    }
+
+    #[test]
+    fn a_retired_cell_drops_its_registrations_only_when_no_other_cell_serves_its_area() {
+        let deregistered = |mm: &mut MmBs| {
+            let mut queue = MessageQueue::new();
+            mm.follow_location_area(&mut queue, TdmaTime::default());
+            let mut issis = Vec::new();
+            while let Some(m) = queue.pop_front() {
+                match m.msg {
+                    SapMsgInner::MmSubscriberUpdate(u) if u.action == BrewSubscriberAction::Deregister => issis.push(u.issi),
+                    SapMsgInner::LmmMleUnitdataReq(_) => panic!("nothing goes on air for a cell that leaves"),
+                    _ => {}
+                }
+            }
+            issis.sort();
+            issis
+        };
+        let (mut kept, _) = station();
+        radio(&mut kept, 100);
+        kept.config.retire(tetra_config::bluestation::Retirement::KeepRegistrations);
+        assert!(deregistered(&mut kept).is_empty(), "radios reselect within the location area");
+
+        let (mut dropped, _) = station();
+        radio(&mut dropped, 100);
+        radio(&mut dropped, 101);
+        dropped.config.retire(tetra_config::bluestation::Retirement::DropRegistrations);
+        assert_eq!(deregistered(&mut dropped), vec![100, 101]);
+        assert!(dropped.client_mgr.all_known_issis().is_empty());
+    }
+
+    #[test]
     fn class1_registration_command_remains_clear() {
         let (mut mm, _) = station();
         let mut cfg = (*mm.config.config()).clone();
@@ -5073,6 +5676,242 @@ mod presence_tests {
         assert!(mm.client_mgr.get_client_by_issi(100).unwrap().groups.contains(&268));
         mm.maybe_reactive_recovery(&mut queue, 100);
         assert!(queue.pop_front().is_none(), "a burst of returning PTT samples must not flood MCCH");
+    }
+
+    fn group_update_ind(issi: u32, sdu: BitBuffer) -> SapMsg {
+        SapMsg {
+            sap: Sap::LmmSap,
+            src: TetraEntity::Mle,
+            dest: TetraEntity::Mm,
+            msg: SapMsgInner::LmmMleUnitdataInd(tetra_saps::lmm::LmmMleUnitdataInd {
+                rx_ack: None,
+                encrypted: false,
+                sdu,
+                handle: 0,
+                received_address: TetraAddress::issi(issi),
+            }),
+        }
+    }
+
+    /// The radio selects `gssi`: the MAC sees the burst first (RSSI sample), then the PDU reaches MM.
+    fn radio_selects_group(mm: &mut MmBs, queue: &mut MessageQueue, issi: u32, gssi: u32) {
+        let pdu = UAttachDetachGroupIdentity {
+            group_identity_report: false,
+            group_identity_attach_detach_mode: true,
+            group_report_response: None,
+            group_identity_uplink: Some(vec![tetra_pdus::mm::fields::group_identity_uplink::GroupIdentityUplink {
+                class_of_usage: Some(4),
+                group_identity_detachment_uplink: None,
+                gssi: Some(gssi),
+                address_extension: None,
+                vgssi: None,
+            }]),
+            proprietary: None,
+        };
+        let mut sdu = BitBuffer::new_autoexpand(128);
+        pdu.to_bitbuf(&mut sdu).unwrap();
+        sdu.seek(0);
+        mm.client_mgr.update_client_rssi(issi, -60.0);
+        mm.maybe_reactive_recovery(queue, issi);
+        mm.rx_u_attach_detach_group_identity(queue, group_update_ind(issi, sdu));
+    }
+
+    /// The radio registers on the command, with or without its groups in the registration.
+    fn radio_answers_command(mm: &mut MmBs, queue: &mut MessageQueue, issi: u32, groups: Option<&[u32]>) {
+        use tetra_pdus::mm::fields::group_identity_location_demand::GroupIdentityLocationDemand;
+        use tetra_pdus::mm::fields::group_identity_uplink::GroupIdentityUplink;
+        let pdu = ULocationUpdateDemand {
+            location_update_type: LocationUpdateType::DemandLocationUpdating,
+            request_to_append_la: false,
+            cipher_control: false,
+            ciphering_parameters: None,
+            class_of_ms: None,
+            energy_saving_mode: None,
+            la_information: None,
+            ssi: Some(issi as u64),
+            address_extension: None,
+            group_identity_location_demand: groups.map(|groups| GroupIdentityLocationDemand {
+                group_identity_attach_detach_mode: 1,
+                group_identity_uplink: Some(
+                    groups
+                        .iter()
+                        .map(|&gssi| GroupIdentityUplink {
+                            class_of_usage: Some(4),
+                            group_identity_detachment_uplink: None,
+                            gssi: Some(gssi),
+                            address_extension: None,
+                            vgssi: None,
+                        })
+                        .collect(),
+                ),
+            }),
+            group_report_response: None,
+            authentication_uplink: None,
+            extended_capabilities: None,
+            proprietary: None,
+        };
+        let mut sdu = BitBuffer::new_autoexpand(512);
+        pdu.to_bitbuf(&mut sdu).unwrap();
+        sdu.seek(0);
+        mm.rx_u_location_update_demand(queue, group_update_ind(issi, sdu));
+    }
+
+    /// What MM sent, in the queue's order.
+    #[derive(Debug, Default, PartialEq)]
+    struct Sent {
+        /// Group report bit of every D-LOCATION UPDATE COMMAND.
+        commands: Vec<u64>,
+        /// D-ATTACH/DETACH GROUP IDENTITY ACKNOWLEDGEMENTs.
+        acks: usize,
+        /// D-LOCATION UPDATE ACCEPTs.
+        accepts: usize,
+        /// D-ATTACH/DETACH GROUP IDENTITY with the group report request set (clause 16.8.3).
+        report_requests: usize,
+    }
+
+    fn sent(queue: &mut MessageQueue) -> Sent {
+        use tetra_pdus::mm::enums::mm_pdu_type_dl::MmPduTypeDl;
+        let mut sent = Sent::default();
+        while let Some(message) = queue.pop_front() {
+            let SapMsgInner::LmmMleUnitdataReq(mut request) = message.msg else { continue };
+            let pdu_type = request.sdu.read_field(4, "pdu_type").unwrap();
+            if pdu_type == MmPduTypeDl::DLocationUpdateCommand.into_raw() {
+                sent.commands.push(request.sdu.read_field(1, "group_report").unwrap());
+            } else if pdu_type == MmPduTypeDl::DAttachDetachGroupIdentityAcknowledgement.into_raw() {
+                sent.acks += 1;
+            } else if pdu_type == MmPduTypeDl::DLocationUpdateAccept.into_raw() {
+                sent.accepts += 1;
+            } else if pdu_type == MmPduTypeDl::DAttachDetachGroupIdentity.into_raw() {
+                assert_eq!(request.sdu.read_field(1, "group_identity_report").unwrap(), 1);
+                sent.report_requests += 1;
+            }
+        }
+        sent
+    }
+
+    fn groups_of(mm: &mut MmBs, issi: u32) -> Vec<u32> {
+        let mut groups: Vec<u32> = mm.client_mgr.get_client_by_issi(issi).unwrap().groups.iter().copied().collect();
+        groups.sort();
+        groups
+    }
+
+    /// A radio the presence check dropped: MM keeps the client and its groups.
+    fn dropped_radio(mm: &mut MmBs, issi: u32) {
+        radio(mm, issi);
+        mm.config.state_write().subscribers.deregister(issi);
+    }
+
+    #[test]
+    fn group_change_of_a_dropped_radio_gets_one_plain_command_and_no_empty_ack() {
+        let (mut mm, _) = station();
+        dropped_radio(&mut mm, 100);
+        let mut queue = MessageQueue::new();
+
+        radio_selects_group(&mut mm, &mut queue, 100, 300);
+        let first = sent(&mut queue);
+        assert_eq!(first.acks, 0, "an acknowledgement without a group list means 'all accepted' (annex G rule 8)");
+        assert_eq!(first.commands, vec![0], "one command to register (clause 16.4.3), the groups are fetched after it");
+        assert_eq!(first.report_requests, 0);
+        assert!(!mm.config.state_read().subscribers.is_registered(100));
+        assert_eq!(groups_of(&mut mm, 100), vec![268], "the unprocessed request must not change the groups");
+
+        // The radio repeats the attach before it has acted on the command: nothing more.
+        radio_selects_group(&mut mm, &mut queue, 100, 300);
+        assert_eq!(sent(&mut queue), Sent::default());
+    }
+
+    #[test]
+    fn owed_group_change_is_fetched_with_a_group_report_request_after_the_registration() {
+        let (mut mm, _) = station();
+        dropped_radio(&mut mm, 100);
+        let mut queue = MessageQueue::new();
+        radio_selects_group(&mut mm, &mut queue, 100, 300);
+        sent(&mut queue);
+
+        // The radio registers without its groups: the station asks for them (clause 16.8.3).
+        radio_answers_command(&mut mm, &mut queue, 100, None);
+        assert!(mm.config.state_read().subscribers.is_registered(100));
+        let after_registration = sent(&mut queue);
+        assert_eq!(after_registration.accepts, 1);
+        assert_eq!(after_registration.report_requests, 1);
+        assert_eq!(after_registration.commands, Vec::<u64>::new());
+
+        // The report: detach all, attach the selected group.
+        radio_selects_group(&mut mm, &mut queue, 100, 300);
+        let after_report = sent(&mut queue);
+        assert_eq!((after_report.acks, after_report.report_requests), (1, 0));
+        assert_eq!(groups_of(&mut mm, 100), vec![300]);
+        assert_eq!(mm.config.state_read().subscribers.attached_groups_of(100), vec![300]);
+
+        // Fetched once: the next registration is a plain one again.
+        radio_answers_command(&mut mm, &mut queue, 100, None);
+        assert_eq!(sent(&mut queue).report_requests, 0);
+    }
+
+    #[test]
+    fn owed_group_change_needs_no_report_request_when_the_registration_carries_the_groups() {
+        let (mut mm, _) = station();
+        dropped_radio(&mut mm, 100);
+        let mut queue = MessageQueue::new();
+        radio_selects_group(&mut mm, &mut queue, 100, 300);
+        sent(&mut queue);
+
+        radio_answers_command(&mut mm, &mut queue, 100, Some(&[300]));
+        let after_registration = sent(&mut queue);
+        assert_eq!((after_registration.accepts, after_registration.report_requests), (1, 0));
+        assert_eq!(groups_of(&mut mm, 100), vec![300]);
+
+        radio_answers_command(&mut mm, &mut queue, 100, None);
+        assert_eq!(sent(&mut queue).report_requests, 0, "nothing is owed any more");
+    }
+
+    #[test]
+    fn plain_return_of_a_dropped_radio_is_not_asked_for_its_groups() {
+        let (mut mm, _) = station();
+        dropped_radio(&mut mm, 100);
+        let mut queue = MessageQueue::new();
+        mm.client_mgr.update_client_rssi(100, -60.0);
+        mm.maybe_reactive_recovery(&mut queue, 100);
+        assert_eq!(sent(&mut queue).commands, vec![0]);
+
+        radio_answers_command(&mut mm, &mut queue, 100, None);
+        let after_registration = sent(&mut queue);
+        assert_eq!((after_registration.accepts, after_registration.report_requests), (1, 0));
+        assert_eq!(groups_of(&mut mm, 100), vec![268]);
+    }
+
+    #[test]
+    fn repeated_group_change_is_commanded_again_once_the_cooldown_has_lapsed() {
+        let (mut mm, _) = station();
+        dropped_radio(&mut mm, 100);
+        let mut queue = MessageQueue::new();
+        radio_selects_group(&mut mm, &mut queue, 100, 300);
+        assert_eq!(sent(&mut queue).commands, vec![0]);
+
+        let cooldown = Duration::from_secs(mm.config.config().recovery.reactive_cooldown_secs);
+        *mm.reactive_recovery_cooldown.get_mut(&100).unwrap() = Instant::now() - cooldown;
+        radio_selects_group(&mut mm, &mut queue, 100, 300);
+        let again = sent(&mut queue);
+        assert_eq!((again.commands, again.acks), (vec![0], 0));
+    }
+
+    #[test]
+    fn group_update_of_an_unknown_radio_gets_the_one_recovery_command_and_no_ack() {
+        let (mut mm, _) = station();
+        let mut queue = MessageQueue::new();
+        // The uplink activity already triggered the command; the PDU itself adds nothing.
+        radio_selects_group(&mut mm, &mut queue, 200, 300);
+        assert_eq!(sent(&mut queue), Sent { commands: vec![1], ..Sent::default() });
+        assert!(!mm.client_mgr.client_is_known(200));
+
+        // Reactive recovery switched off: an unknown radio is not commanded and, as the
+        // request is not processed, not acknowledged either.
+        let (mut mm, _) = station();
+        let mut cfg = (*mm.config.config()).clone();
+        cfg.recovery.reactive_enabled = false;
+        mm.config = SharedConfig::from_parts(cfg, None);
+        radio_selects_group(&mut mm, &mut queue, 200, 300);
+        assert_eq!(sent(&mut queue), Sent::default());
     }
 
     #[test]

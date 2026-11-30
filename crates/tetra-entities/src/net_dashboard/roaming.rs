@@ -11,7 +11,7 @@ use tetra_core::CellId;
 use toml::{Table, Value as TomlValue};
 
 /// Brew extensions shown as server features: `fleet-control` (Fleet Control, offered on the Brew link or the control channel, with its switch), the ones this station uses (FlowStation ↔ brew-server, opt-in), plus `issi-check` (a brew-server answers it for another server's Multi Network link) and `mni` (Multi Network visitors; this station does not use it yet).
-const HANDOVER_EXTENSIONS: &[&str] = &["fleet-control", "bts-info", "handover-v1", "ms-cell", "ms-moved", "ms-reselection", "call-restore", "call-handoff", "cell-directory", "group-access", "dgna-report", "issi-check", "mni"];
+const HANDOVER_EXTENSIONS: &[&str] = &["fleet-control", "bts-info", "handover-v1", "ms-cell", "ms-moved", "ms-reselection", "call-restore", "call-handoff", "cell-directory", "group-access", "group-sds", "dgna-report", "issi-check", "mni"];
 
 /// Integer neighbour keys with their maximum (field widths, TS 100 392-2 table 18.64).
 const NEIGHBOUR_INT_KEYS: &[(&str, i64)] = &[
@@ -710,7 +710,7 @@ pub fn apply_roaming(original: &str, body: &JsonValue) -> Result<String, String>
             }
         }
         if let Some(v) = obj.get("presence_check_secs") {
-            cell_info.insert("presence_check_secs".into(), TomlValue::Integer(int_in(v, "presence_check_secs", 0, 86_400)?));
+            cell_info.insert("presence_check_secs".into(), TomlValue::Integer(int_in(v, "presence_check_secs", 0, 3600)?));
         }
     }
 
@@ -935,6 +935,24 @@ main_carrier = 1525
         assert_eq!(v["directory"][0]["id"], "1000002/0");
         assert_eq!(v["directory"][0]["rxlev_access_min_dbm"], -100);
         assert_eq!(v["directory"][0]["neighbours"], json!([]));
+    }
+
+    /// The presence check takes 0 (off) to 3600 s, the range the station reads; a body
+    /// without the value leaves the config as it is (absent = off).
+    #[test]
+    fn presence_check_takes_0_to_3600_and_is_off_when_absent() {
+        let cfg = |text: &str| parsing::from_toml_str(text).unwrap();
+        assert_eq!(cfg(BASE).cell.presence_check_secs, 0, "absent = off");
+        let untouched = apply_roaming(BASE, &json!({"migration": true})).unwrap();
+        assert!(!untouched.contains("presence_check_secs"), "not written when the page does not send it");
+        for (value, read) in [(0, 0), (30, 30), (3600, 3600)] {
+            let text = apply_roaming(BASE, &json!({"presence_check_secs": value})).unwrap();
+            assert_eq!(cfg(&text).cell.presence_check_secs, read);
+        }
+        for bad in [-1, 3601, 86_400] {
+            let err = apply_roaming(BASE, &json!({"presence_check_secs": bad})).unwrap_err();
+            assert!(err.contains("presence_check_secs must be 0-3600"), "{err}");
+        }
     }
 
     #[test]

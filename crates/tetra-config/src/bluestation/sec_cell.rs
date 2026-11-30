@@ -361,7 +361,7 @@ pub struct CfgCellInfo {
     pub periodic_registration_secs: u32,
 
     /// Check an idle radio with D-LOCATION-UPDATE-COMMAND independently of T351.
-    /// 0 disables the additional check. Default: 30 seconds; range: 5–3600.
+    /// 0 disables the additional check. Default: 0 (off); range when non-zero: 5–3600.
     pub presence_check_secs: u32,
 
     /// Response grace for an independent presence check. Default: 30; range: 10–300.
@@ -395,6 +395,11 @@ pub struct CfgCellInfo {
 
 /// RXLEV_ACCESS_MIN when `[cell_info] rxlev_access_min_dbm` is absent: -110 dBm (permissive).
 pub const DEFAULT_RXLEV_ACCESS_MIN_DBM: i16 = -110;
+
+/// `presence_check_secs` of a config that does not set it: 0, no presence check. The check
+/// commands every idle radio to register (TS 100 392-2 clause 16.4.3), which some radios show
+/// as a short loss of service, so it runs only where the operator switches it on.
+pub const PRESENCE_CHECK_DEFAULT_SECS: u32 = 0;
 
 /// The 4-bit RXLEV_ACCESS_MIN / minimum RX access level code for a level in dBm
 /// (TS 100 392-2 table 21.65 and table 18.56: 0 = -125 dBm, 5 dB steps, 15 = -50 dBm).
@@ -499,7 +504,7 @@ pub struct CellInfoDto {
     /// Periodic registration interval in seconds. 0 = disabled. Default: 3600.
     pub periodic_registration_secs: Option<u32>,
 
-    /// Idle-radio presence check interval; 0 disables it. Default: 30.
+    /// Idle-radio presence check interval; 0 disables it. Default: 0 (off).
     pub presence_check_secs: Option<u32>,
 
     /// Response grace for independent presence checks. Default: 30.
@@ -613,7 +618,7 @@ pub fn cell_dto_to_cfg(ci: CellInfoDto) -> CfgCellInfo {
             if v == 0 { 0 } else { v.clamp(60, 86400) }
         },
         presence_check_secs: {
-            let v = ci.presence_check_secs.unwrap_or(30);
+            let v = ci.presence_check_secs.unwrap_or(PRESENCE_CHECK_DEFAULT_SECS);
             if v == 0 { 0 } else { v.clamp(5, 3600) }
         },
         presence_response_secs: ci.presence_response_secs.unwrap_or(30).clamp(10, 300),
@@ -712,8 +717,15 @@ mod presence_config_tests {
                 defaults.presence_check_secs,
                 defaults.presence_response_secs
             ),
-            (3600, 30, 30)
+            (3600, 0, 30),
+            "a config without presence_check_secs runs no presence check"
         );
+        assert_eq!(PRESENCE_CHECK_DEFAULT_SECS, 0);
+        let on = cell_dto_to_cfg(CellInfoDto {
+            presence_check_secs: Some(30),
+            ..Default::default()
+        });
+        assert_eq!(on.presence_check_secs, 30, "an explicit value still switches it on");
         let low = cell_dto_to_cfg(CellInfoDto {
             presence_check_secs: Some(1),
             presence_response_secs: Some(1),

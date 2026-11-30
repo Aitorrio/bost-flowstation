@@ -43,6 +43,8 @@ pub struct LmacBs {
     /// Cached from global config
     stack_mode: StackMode,
     scrambling_code: u32,
+    /// Config generation the scrambling code was derived from.
+    config_generation: u64,
 
     /// Traffic channels and associated state
     // ul_circuits: [Option<LmacTrafficChan>; 4],
@@ -54,7 +56,9 @@ pub struct LmacBs {
     uplink_phy_chan: HashMap<(u16, u8), PhysicalChannel>,
 
     /// Signalled by Umac per timeslot. Set to true when in a traffic burst, the 1st stolen block shows that the 2nd slot is also stolen
-    blk2_stolen: HashMap<(u16, u8), bool>,
+    /// Uplink slot whose first half slot said that the second half is stolen too, per carrier
+    /// and timeslot. It holds for that slot only.
+    blk2_stolen: HashMap<(u16, u8), TdmaTime>,
     // Details about current burst, parsed from BBK broadcast block
     // cur_burst: CurBurst,
 }
@@ -81,6 +85,7 @@ impl LmacBs {
             config,
             stack_mode,
             scrambling_code: sc,
+            config_generation: 0,
 
             dltime: TdmaTime::default(),
             uplink_phy_chan: HashMap::new(),
@@ -200,6 +205,7 @@ impl LmacBs {
             return;
         }
 
+        let rssi_dbfs = blk.rssi_dbfs;
         let (decoded, crc_ok) = errorcontrol::decode_tp(lchan, blk.block, self.scrambling_code);
         let Some(acelp_bits) = decoded else {
             tracing::warn!("rx_blk_traffic: decode_tp returned None");
@@ -224,6 +230,7 @@ impl LmacBs {
                 carrier_num: blk.carrier_num,
                 ts: ul_time.t,
                 data,
+                rssi_dbfs: if crc_ok { rssi_dbfs } else { f32::NEG_INFINITY },
             }),
         };
         queue.push_back(msg);
@@ -288,6 +295,14 @@ impl LmacBs {
         queue.push_prio(m, MessagePrio::Immediate);
     }
 
+    /// Whether the first half slot of the uplink slot at `slot` said that its second half is
+    /// stolen too. That holds for the one slot only (TS 100 392-2 clause 23.8.4.1.4), so the note
+    /// is used up here and one left from an earlier slot is dropped. It used to stay until the
+    /// next burst on the timeslot and was then reported as a warning at every PTT release.
+    fn take_second_half_stolen(&mut self, key: (u16, u8), slot: TdmaTime) -> bool {
+        self.blk2_stolen.remove(&key).is_some_and(|noted| noted == slot)
+    }
+
     fn rx_tp_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         tracing::debug!("rx_tp_prim: msg {:?}", message);
 
@@ -299,20 +314,11 @@ impl LmacBs {
         let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago. 
         let key = (prim.carrier_num, msg_dltime.t);
         let pchan = self.uplink_phy_chan.get(&key).copied().unwrap_or(PhysicalChannel::Unallocated);
-        let blk2_stolen = self.blk2_stolen.get(&key).copied().unwrap_or(false);
+        let blk2_stolen = self.take_second_half_stolen(key, msg_dltime);
         let lchan = Self::determine_logical_channel_ul(&prim, pchan == PhysicalChannel::Tp, blk2_stolen);
 
-        // Sanity checks
-        if prim.block_num == PhyBlockNum::Block1 && blk2_stolen {
-            tracing::warn!("lmac_bs: blk2_stolen set when receiving block1, resetting");
-            self.blk2_stolen.insert(key, false);
-        }
         if pchan != PhysicalChannel::Tp && blk2_stolen {
-            tracing::warn!(
-                "lmac_bs: blk2_stolen set on non-traffic burst (pchan={:?}), resetting — likely late STCH after circuit close",
-                pchan
-            );
-            self.blk2_stolen.insert(key, false);
+            tracing::warn!("lmac_bs: second half slot marked stolen on a non-traffic burst (pchan={:?}), ignoring the burst", pchan);
             return;
         }
 
@@ -338,7 +344,11 @@ impl LmacBs {
         };
         let carrier_num = prim.carrier_num.unwrap_or(self.config.config().cell.main_carrier);
         if let (Some(time), Some(stolen)) = (prim.time, prim.blk2_stolen) {
-            self.blk2_stolen.insert((carrier_num, time.t), stolen);
+            if stolen {
+                self.blk2_stolen.insert((carrier_num, time.t), time);
+            } else {
+                self.blk2_stolen.remove(&(carrier_num, time.t));
+            }
         }
     }
 
@@ -586,5 +596,40 @@ impl TetraEntityTrait for LmacBs {
 
     fn tick_start(&mut self, _queue: &mut MessageQueue, ts: TdmaTime) {
         self.dltime = ts;
+        let generation = self.config.config_generation();
+        if generation != self.config_generation {
+            // Live reload: colour code or MCC/MNC may have changed.
+            self.config_generation = generation;
+            let c = self.config.config();
+            self.scrambling_code = scrambler::tetra_scramb_get_init(c.net.mcc, c.net.mnc, c.cell.colour_code);
+        }
+    }
+}
+
+#[cfg(test)]
+mod second_half_stolen_tests {
+    use super::*;
+
+    fn lmac() -> LmacBs {
+        let cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../example_config/config.toml")).unwrap();
+        LmacBs::new(SharedConfig::from_parts(cfg, None))
+    }
+
+    /// The note of a stolen second half slot applies to the second block of the same uplink slot
+    /// and to nothing after it (TS 100 392-2 clause 23.8.4.1.4).
+    #[test]
+    fn the_note_holds_for_its_own_slot_only() {
+        let mut lmac = lmac();
+        let slot = TdmaTime { h: 0, m: 1, f: 5, t: 2 };
+        let key = (1528, 2);
+
+        lmac.blk2_stolen.insert(key, slot);
+        assert!(lmac.take_second_half_stolen(key, slot), "second block of the same slot");
+        assert!(!lmac.take_second_half_stolen(key, slot), "used up");
+
+        lmac.blk2_stolen.insert(key, slot);
+        let next_frame = slot.add_timeslots(4);
+        assert!(!lmac.take_second_half_stolen(key, next_frame), "a burst one frame later is not marked");
+        assert!(lmac.blk2_stolen.is_empty(), "and the old note is gone");
     }
 }

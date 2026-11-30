@@ -168,6 +168,9 @@ pub struct BsChannelScheduler {
 
     /// Air interface encryption (class 2), when the cell runs it.
     cipher: Option<std::sync::Arc<crate::aie::cipher::CellCipher>>,
+    /// A security class or key change saved at run time: from this downlink slot on, these
+    /// broadcast PDUs and this cipher (EN 300 392-7 clause 4.5.5.6).
+    next_air: Option<(TdmaTime, PrecomputedUmacPdus, Option<std::sync::Arc<crate::aie::cipher::CellCipher>>)>,
     /// Per timeslot: the traffic channel carries an encrypted call (set when its channel
     /// allocation is sent, cleared when the circuit closes).
     tch_encrypted: [bool; 4],
@@ -201,10 +204,11 @@ pub enum DlSchedElem {
     /// A received MAC-ACCESS PDU still has to be acknowledged
     RandomAccessAck(TetraAddress),
 
-    /// Acknowledgement of a random access on an assigned channel that is answered by a grant
-    /// (TS 100 392-2 clause 23.5.1.4.8). It goes out in the MAC-RESOURCE that carries the grant;
-    /// when the grant is dropped (downlink back in traffic mode) it is dropped with it, so it can
-    /// never end up on a later, unrelated PDU to the same radio.
+    /// Acknowledgement of a random access on an assigned channel (TS 100 392-2 clauses 23.5.1.4.8
+    /// and 23.5.1.4.12). It goes out in the MAC-RESOURCE that carries the grant, or in a MAC-RESOURCE
+    /// of its own when the access asked for no capacity (queued in hangtime only); when it is
+    /// dropped as the downlink goes back to traffic mode it is dropped for good, so it can never
+    /// end up on a later, unrelated stolen PDU to the same radio.
     GrantRandomAccessAck(TetraAddress),
 
     /// A slotgrant response, which has to be transmitted with high priority or the delay numbers will be off.
@@ -376,6 +380,7 @@ impl BsChannelScheduler {
             pending_ra_acks: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             mcch_chan_alloc_sent_this_frame: false,
             cipher: None,
+            next_air: None,
             tch_encrypted: [false; 4],
             pdch_ms: Vec::new(),
             tch_dl_address: [None; 4],
@@ -390,6 +395,27 @@ impl BsChannelScheduler {
     }
 
     pub fn set_cipher(&mut self, cipher: Option<std::sync::Arc<crate::aie::cipher::CellCipher>>) {
+        self.cipher = cipher;
+    }
+
+    /// From downlink slot `at` on, broadcast `precomps` and encrypt with `cipher` (a security
+    /// class or key change announced with D-CK CHANGE DEMAND; SYSINFO follows on the same slot,
+    /// EN 300 392-7 clause 4.5.5.6). `None` withdraws a planned change.
+    pub fn set_next_air(&mut self, next: Option<(TdmaTime, PrecomputedUmacPdus, Option<std::sync::Arc<crate::aie::cipher::CellCipher>>)>) {
+        self.next_air = next;
+    }
+
+    /// Take a planned security change once the downlink reaches its slot.
+    fn switch_air_at(&mut self, ts: TdmaTime) {
+        if !self.next_air.as_ref().is_some_and(|(at, _, _)| ts.diff(*at) >= 0) {
+            return;
+        }
+        let Some((_, precomps, cipher)) = self.next_air.take() else { return };
+        self.set_precomps(precomps);
+        if cipher.is_none() {
+            // Class 1 from here: no traffic channel is encrypted any more.
+            self.tch_encrypted = [false; 4];
+        }
         self.cipher = cipher;
     }
 
@@ -419,6 +445,11 @@ impl BsChannelScheduler {
 
     pub fn set_tch_speaker(&mut self, ts: u8, issi: Option<u32>) {
         if (1..=4).contains(&ts) { self.tch_ul_issi[ts as usize - 1] = issi; }
+    }
+
+    /// The radio transmitting on traffic timeslot `ts`, if a local one is.
+    pub fn tch_speaker(&self, ts: u8) -> Option<u32> {
+        if (1..=4).contains(&ts) { self.tch_ul_issi[ts as usize - 1] } else { None }
     }
 
     pub fn tch_is_encrypted(&self, ts: u8) -> bool {
@@ -601,6 +632,26 @@ impl BsChannelScheduler {
         !self.has_pending_stealing(ts)
     }
 
+    /// The assigned channel on `ts` is in signalling mode: its call is in hangtime (TS 100 392-2
+    /// clause 19.4.4).
+    pub fn in_signalling_mode(&self, ts: u8) -> bool {
+        (1..=4).contains(&ts) && self.hangtime[ts as usize - 1]
+    }
+
+    /// A MAC-RESOURCE, or the rest of a fragmented one, is still queued for `ts`.
+    pub fn has_pending_signalling(&self, ts: u8) -> bool {
+        self.dltx_queues
+            .get(ts as usize - 1)
+            .map(|q| q.iter().any(|e| matches!(e, DlSchedElem::Resource(..) | DlSchedElem::FragBuf(..))))
+            .unwrap_or(false)
+    }
+
+    /// Queues signalling for the radios on the assigned channel `ts` while it is in signalling
+    /// mode.
+    pub fn dl_enqueue_tma_on_assigned_channel(&mut self, ts: u8, pdu: MacResource, sdu: BitBuffer, tx_reporter: Option<TxReporter>) {
+        self.dl_enqueue_tma_on_timeslots([ts, 0, 0, 0], pdu, sdu, tx_reporter);
+    }
+
     pub fn has_pending_stealing(&self, ts: u8) -> bool {
         let slot = ts as usize - 1;
         self.dltx_queues
@@ -629,15 +680,20 @@ impl BsChannelScheduler {
         buf
     }
 
-    // pub fn set_scrambling_code(&mut self, scrambling_code: u32) {
-    //     self.scrambling_code = scrambling_code;
-    //     unimplemented!("need to refresh some msgs possibly");
-    // }
+    /// New scrambling code after a live change of colour code or MCC/MNC. The SYNC/SYSINFO PDUs
+    /// that carry them come from [`Self::set_precomps`].
+    pub fn set_scrambling_code(&mut self, scrambling_code: u32) {
+        self.scrambling_code = scrambling_code;
+    }
 
-    // pub fn set_precomputed_msgs(&mut self, precomps: PrecomputedUmacPdus) {
-    //     self.precomps = precomps;
-    //     unimplemented!("need to refresh some msgs possibly");
-    // }
+    /// Replace the precomputed SYNC/SYSINFO PDUs after a live config reload. The time, hyperframe
+    /// and key id fields are rewritten every tick; the system-wide-services flag is kept.
+    pub fn set_precomps(&mut self, mut precomps: PrecomputedUmacPdus) {
+        precomps.mle_sysinfo.bs_service_details.system_wide_services =
+            self.precomps.mle_sysinfo.bs_service_details.system_wide_services;
+        precomps.mac_sync.time = self.precomps.mac_sync.time;
+        self.precomps = precomps;
+    }
 
     /// Update the System Wide Services flag in the broadcast SYSINFO.
     pub fn set_system_wide_services_state(&mut self, enabled: bool) {
@@ -989,11 +1045,12 @@ impl BsChannelScheduler {
         self.dltx_queues[ts as usize - 1].push(elem);
     }
 
-    /// Acknowledges a random access on an assigned channel together with the grant that answers
-    /// it. Enqueue it after `dl_enqueue_grant` for the same address and timeslot.
+    /// Acknowledges a random access on an assigned channel, together with the grant that answers
+    /// it (enqueue it after `dl_enqueue_grant` for the same address and timeslot) or on its own
+    /// when the access carried no capacity request.
     pub fn dl_enqueue_grant_random_access_ack(&mut self, ts: u8, addr: TetraAddress) {
         tracing::debug!(
-            "dl_enqueue_grant_random_access_ack: ts {} acknowledging random access of {} with its grant",
+            "dl_enqueue_grant_random_access_ack: ts {} acknowledging random access of {} on the assigned channel",
             ts,
             addr
         );
@@ -1829,6 +1886,7 @@ impl BsChannelScheduler {
 
         // We finalize a FUTURE slot: cur_ts plus some number of timeslots
         let ts = self.cur_dltime.add_timeslots(MACSCHED_TX_AHEAD as i32);
+        self.switch_air_at(ts);
         self.dl_built_this_tick = true;
         let carrier_num = self.carrier_num;
         self.precomps.mac_sync.time = ts;
@@ -2481,6 +2539,31 @@ mod tests {
         assert_eq!(sysinfo_key_field(None, t(4)), (Some(77), None), "clear cell: always the hyperframe");
         assert_eq!(sysinfo_key_field(Some(&cipher), t(3)), (Some(77), None));
         assert_eq!(sysinfo_key_field(Some(&cipher), t(4)), (None, Some(0x1234)));
+    }
+
+    /// A security class change saved at run time: SYSINFO and the cipher switch on the downlink
+    /// slot named in D-CK CHANGE DEMAND, not before (EN 300 392-7 clause 4.5.5.6).
+    #[test]
+    fn a_planned_security_change_switches_broadcast_and_cipher_on_its_slot() {
+        use tetra_config::bluestation::{CfgAie, CipherKey};
+        let aie = CfgAie { enabled: true, ksg: 1, sck: CipherKey([7; 10]), sckn: 3, sck_vn: 9, clear_groups: vec![], class3: None };
+        let mut sched = get_testing_slotter();
+        sched.precomps.mac_sysinfo2.ext_services = Some(crate::aie::sysinfo_security(None).1);
+        let mut next = sched.precomps.clone();
+        next.mac_sysinfo2.ext_services = Some(crate::aie::sysinfo_security(Some(&aie)).1);
+        let cipher = std::sync::Arc::new(crate::aie::cipher::CellCipher::new(&aie, &[sched.carrier_num()], 1, 1));
+        let at = TdmaTime { t: 1, f: 1, m: 8, h: 5 };
+        sched.set_next_air(Some((at, next, Some(cipher))));
+        let built = |sched: &mut BsChannelScheduler, dl: TdmaTime| {
+            sched.set_dl_time(dl);
+            let _ = sched.finalize_ts_for_tick();
+            (sched.precomps.mac_sysinfo2.ext_services.as_ref().unwrap().class2_supported, sched.cipher.is_some())
+        };
+        // The slot built at dl time t is t + MACSCHED_TX_AHEAD.
+        let ahead = MACSCHED_TX_AHEAD as i32;
+        assert_eq!(built(&mut sched, at.add_timeslots(-1 - ahead)), (false, false), "class 1 up to the slot before");
+        assert_eq!(built(&mut sched, at.add_timeslots(-ahead)), (true, true), "class 2 from the announced slot");
+        assert!(sched.next_air.is_none());
     }
 
     #[test]

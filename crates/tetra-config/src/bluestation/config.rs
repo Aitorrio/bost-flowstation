@@ -48,8 +48,34 @@ impl std::fmt::Display for SecretField {
 
 impl std::fmt::Debug for SecretField {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if secrets_revealed() {
+            return f.debug_struct("SecretField").field("val", &self.val).finish();
+        }
         f.debug_struct("SecretField").field("val", &"********").finish()
     }
+}
+
+thread_local! {
+    static REVEAL_SECRETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True only inside [`debug_with_secrets`] on this thread: the redacting `Debug` impls
+/// ([`SecretField`], `CipherKey`) then print their value.
+pub fn secrets_revealed() -> bool {
+    REVEAL_SECRETS.with(|r| r.get())
+}
+
+/// `format!("{v:?}")` with secrets included, for change detection only (a live reload must notice
+/// a changed password or key, which the redacted form hides). Never log the result.
+pub fn debug_with_secrets<T: std::fmt::Debug + ?Sized>(v: &T) -> String {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REVEAL_SECRETS.with(|r| r.set(self.0));
+        }
+    }
+    let _reset = Reset(REVEAL_SECRETS.with(|r| r.replace(true)));
+    format!("{v:?}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -88,6 +114,10 @@ pub struct StackConfig {
     /// Additional cells from `[[cells]]` (multi-cell: one SDR each). Empty for single-cell
     /// configs. The primary cell (id 0) is always `cell` + `phy_io.soapysdr`.
     pub extra_cells: Vec<CfgExtraCell>,
+
+    /// `[[cells]]` entries switched off (`enabled = false`): off the air, SDR closed, settings
+    /// kept for when they are switched on again. Empty on a derived per-cell config.
+    pub disabled_cells: Vec<super::CfgDisabledCell>,
 
     /// Set on an additional cell's derived config when its network traffic goes through the
     /// site switch (see [`StackConfig::is_site_linked`]). Always false in parsed configs.
@@ -200,7 +230,17 @@ pub fn carrier_band_plan(cell: &CfgCellInfo) -> Option<u16> {
 /// cells, so an SC3 cell cannot share its network with another cell (or roam between stations).
 pub const SC3_SINGLE_CELL: &str = "security class 3 (SC3) runs on a cell that is alone in its network: put it on its own network ([networks]) or choose security class 1 or 2";
 
+/// See [`StackConfig::cell_identity`].
+pub type CellIdentity = (u8, u16, u16, u16, Option<u16>);
+
 impl StackConfig {
+    /// The cell's identity on air: colour code, MCC and MNC (together the extended colour code
+    /// of the scrambling, TS 100 392-2 clauses 8.2.5.2 and 23.2.1) and its carriers (main,
+    /// secondary). Radios that camp on the cell lose it when any of these changes.
+    pub fn cell_identity(&self) -> CellIdentity {
+        (self.cell.colour_code, self.net.mcc, self.net.mnc, self.cell.main_carrier, self.cell.secondary_carrier)
+    }
+
     /// Return BS phase-modulated carrier numbers and their DL/UL frequencies.
     pub fn bs_phase_mod_carriers(&self) -> Result<Vec<(u16, u32, u32)>, String> {
         Self::cell_phase_mod_carriers(&self.cell)
@@ -265,6 +305,7 @@ impl StackConfig {
             self.cells().iter().filter(|(cid, _, _)| same_net.contains(cid)).map(|(_, c, _)| c.main_carrier).collect();
         cfg.cell_id = id;
         cfg.extra_cells = Vec::new();
+        cfg.disabled_cells = Vec::new();
         // The cell serves its own network: its identity on air and its core (or none).
         cfg.network = network.name.clone();
         cfg.net = network.net.clone();
@@ -444,9 +485,18 @@ impl StackConfig {
     /// cell, and either a core to share or an explicit `[networks]` section (a local network of
     /// several cells is switched inside the station). A classic station without `[networks]`
     /// keeps its cells independent unless Brew or LST is configured, as before.
+    ///
+    /// Switched-off cells of the primary's network count: switching a cell off or on (live, see
+    /// `config_reload`) then never changes how the primary is wired to its core, so the primary
+    /// keeps its site switch, with no cell behind it while the others are off.
     pub fn network_is_linked(&self, name: &str) -> bool {
         let cells = self.network_cells(name);
-        if cells.len() < 2 {
+        let parked = if name == self.network && self.cell_id.is_primary() {
+            self.disabled_cells.iter().filter(|c| c.network.as_deref().is_none_or(|n| n == name)).count()
+        } else {
+            0
+        };
+        if cells.len() + parked < 2 {
             return false;
         }
         let has_brew = match self.network(name) {
@@ -814,10 +864,27 @@ pub(crate) fn validate_neighbours(cell_info: &CfgCellInfo) -> Result<(), &'stati
 /// Global shared configuration: immutable config + mutable state.
 #[derive(Clone)]
 pub struct SharedConfig {
-    /// Read-only configuration (immutable after construction).
-    cfg: Arc<StackConfig>,
+    /// Configuration. Each reader gets an immutable snapshot from [`Self::config`]; a live reload
+    /// ([`Self::replace_config`]) swaps the snapshot for every clone of this `SharedConfig`.
+    cfg: Arc<RwLock<Arc<StackConfig>>>,
+    /// Counts live reloads. Entities that cache values derived from the config compare it with
+    /// the generation they last saw and rebuild on a change.
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Set when the cell is being taken off the air by a live reload ([`Self::retire`]).
+    retired: Arc<std::sync::atomic::AtomicU8>,
     /// Mutable state guarded with RwLock (write by the stack, read by others).
     state: Arc<RwLock<StackState>>,
+}
+
+/// How a cell that a live reload removes leaves the air ([`SharedConfig::retire`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retirement {
+    /// Another cell of the same network serves the cell's location area: its radios reselect
+    /// to it without registering (TS 100 392-2 clause 16.4.1.0), so their registrations stay.
+    KeepRegistrations,
+    /// No other cell serves the location area: the radios register anew wherever they go, so
+    /// the cell drops its registrations first.
+    DropRegistrations,
 }
 
 impl SharedConfig {
@@ -837,7 +904,9 @@ impl SharedConfig {
         state.fleet_control.enabled = cfg.control.as_ref().is_some_and(|c| c.fleet_control);
 
         Ok(Self {
-            cfg: Arc::new(cfg),
+            cfg: Arc::new(RwLock::new(Arc::new(cfg))),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            retired: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             state: Arc::new(RwLock::new(state)),
         })
     }
@@ -851,7 +920,61 @@ impl SharedConfig {
 
     /// Access immutable config.
     pub fn config(&self) -> Arc<StackConfig> {
-        Arc::clone(&self.cfg)
+        Arc::clone(&self.cfg.read().expect("StackConfig RwLock blocked"))
+    }
+
+    /// Swap in a new configuration without restarting (live reload). Validates it, recomputes
+    /// the carriers and returns the previous snapshot. Callers decide which changes are safe;
+    /// see `tetra_config::bluestation::reload`.
+    pub fn replace_config(&self, new: StackConfig) -> Result<Arc<StackConfig>, String> {
+        new.validate()?;
+        let carriers = new
+            .bs_phase_mod_carriers()?
+            .into_iter()
+            .map(|(carrier_num, _, _)| carrier_num)
+            .collect::<Vec<_>>();
+        {
+            let mut state = self.state_write();
+            state.timeslot_alloc.configure_carriers(&carriers);
+            state.fleet_control.enabled = new.control.as_ref().is_some_and(|c| c.fleet_control);
+        }
+        let mut slot = self.cfg.write().expect("StackConfig RwLock blocked");
+        let old = std::mem::replace(&mut *slot, Arc::new(new));
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(old)
+    }
+
+    /// Number of live reloads so far (0 = the configuration the station started with).
+    pub fn config_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Take the cell off the air (a live reload removed it): its entities release their calls
+    /// and, per `how`, drop their registrations on the next tick, before the cell stops.
+    pub fn retire(&self, how: Retirement) {
+        let v = match how {
+            Retirement::KeepRegistrations => 1,
+            Retirement::DropRegistrations => 2,
+        };
+        self.retired.store(v, std::sync::atomic::Ordering::Release);
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// See [`Self::retire`]; `None` while the cell is in service.
+    pub fn retirement(&self) -> Option<Retirement> {
+        match self.retired.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Some(Retirement::KeepRegistrations),
+            2 => Some(Retirement::DropRegistrations),
+            _ => None,
+        }
+    }
+
+    /// The cell's identity on air ([`StackConfig::cell_identity`]), `None` once it is retired.
+    pub fn live_identity(&self) -> Option<CellIdentity> {
+        if self.retirement().is_some() {
+            return None;
+        }
+        Some(self.config().cell_identity())
     }
 
     /// Read guard for mutable state.
@@ -868,7 +991,7 @@ impl SharedConfig {
     /// otherwise the config file values. Returns an owned CfgWxService so callers don't
     /// hold the state lock.
     pub fn effective_wx_service(&self) -> crate::bluestation::CfgWxService {
-        let base = self.cfg.wx_service.clone();
+        let base = self.config().wx_service.clone();
         if let Some(o) = self.state_read().wx_override.as_ref() {
             crate::bluestation::CfgWxService {
                 enabled: o.enabled,
@@ -900,7 +1023,7 @@ impl SharedConfig {
                 periodic_interval_secs: o.periodic_interval_secs,
             }
         } else {
-            self.cfg.aprs_wx.clone()
+            self.config().aprs_wx.clone()
         }
     }
 
@@ -909,7 +1032,7 @@ impl SharedConfig {
     /// an owned [`CfgTelegram`] so callers don't hold the state lock. The alerter and the
     /// dashboard both read through this so a live edit applies without a restart.
     pub fn effective_telegram(&self) -> crate::bluestation::CfgTelegram {
-        let base = self.cfg.telegram.clone().unwrap_or_default();
+        let base = self.config().telegram.clone().unwrap_or_default();
         if let Some(o) = self.state_read().telegram_override.as_ref() {
             crate::bluestation::CfgTelegram {
                 enabled: o.enabled,
@@ -921,6 +1044,7 @@ impl SharedConfig {
                 alert_lip: o.alert_lip,
                 alert_backhaul: o.alert_backhaul,
                 alert_critical_logs: o.alert_critical_logs,
+                alert_system_ip: o.alert_system_ip,
                 // Health alerts aren't part of the dashboard live-edit override yet — take the
                 // base config value so the field is always populated.
                 alert_health: base.alert_health,
@@ -933,7 +1057,7 @@ impl SharedConfig {
     /// Effective DAPNET settings: the dashboard runtime override if present, otherwise the config
     /// file values. Returns an owned [`CfgDapnet`] so callers don't hold the state lock.
     pub fn effective_dapnet(&self) -> crate::bluestation::CfgDapnet {
-        let base = self.cfg.dapnet.clone();
+        let base = self.config().dapnet.clone();
         if let Some(o) = self.state_read().dapnet_override.as_ref() {
             crate::bluestation::CfgDapnet {
                 enabled: o.enabled,
@@ -974,7 +1098,7 @@ impl SharedConfig {
     /// Effective GeoAlarm settings: the dashboard runtime override if present, otherwise the
     /// config file values. Returns an owned [`CfgGeoalarm`] so callers don't hold the state lock.
     pub fn effective_geoalarm(&self) -> crate::bluestation::CfgGeoalarm {
-        let base = self.cfg.geoalarm.clone();
+        let base = self.config().geoalarm.clone();
         if let Some(o) = self.state_read().geoalarm_override.as_ref() {
             crate::bluestation::CfgGeoalarm {
                 enabled: o.enabled,
@@ -1016,7 +1140,7 @@ impl SharedConfig {
     /// the config file values. Returns an owned [`CfgSnomNotify`] so callers don't hold the
     /// state lock while sending AMI requests.
     pub fn effective_snom_notify(&self) -> crate::bluestation::CfgSnomNotify {
-        let base = self.cfg.snom_notify.clone();
+        let base = self.config().snom_notify.clone();
         if let Some(o) = self.state_read().snom_notify_override.as_ref() {
             crate::bluestation::CfgSnomNotify {
                 enabled: o.enabled,
@@ -1055,6 +1179,6 @@ impl SharedConfig {
                 commands: o.commands.clone(),
             });
         }
-        self.cfg.cell.sds_command_control.clone()
+        self.config().cell.sds_command_control.clone()
     }
 }

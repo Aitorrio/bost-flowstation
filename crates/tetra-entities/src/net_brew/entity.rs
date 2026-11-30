@@ -64,6 +64,9 @@ const MAX_PENDING_INBOUND: usize = 4;
 /// talking — the entry (and the CMCE circuit behind it) would then live forever. Mirrors
 /// the 30s stale `pending_sds` reaper in the worker.
 const INBOUND_CALL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// One jitter / dropout warning (and so one station alert) per network talker in this time; the
+/// lines in between are logged at INFO. A bad link usually stays bad for the whole conversation.
+const JITTER_WARN_PER_TALKER: Duration = Duration::from_secs(600);
 
 // ─── Active call tracking ─────────────────────────────────────────
 
@@ -226,6 +229,8 @@ pub struct BrewEntity {
     dl_jitter: HashMap<Uuid, VoiceJitterBuffer>,
     /// Pending tails after GROUP_IDLE — media first, then NetworkCallEnd / hangtime.
     pending_tails: HashMap<Uuid, PendingTail>,
+    /// Network talkers with a jitter / dropout warning, and when (see `JITTER_WARN_PER_TALKER`).
+    jitter_warned: HashMap<u32, Instant>,
 
     /// Inbound GROUP_TX held until the first local MS affiliates (keyed by GSSI).
     pending_inbound: HashMap<u32, PendingInbound>,
@@ -282,6 +287,9 @@ pub struct BrewEntity {
 
     /// Worker thread handle for graceful shutdown
     worker_handle: Option<thread::JoinHandle<()>>,
+
+    /// Config generation `brew_config` was copied from (live reload).
+    config_generation: u64,
 }
 
 impl BrewEntity {
@@ -290,6 +298,20 @@ impl BrewEntity {
     /// The transport is moved into a worker thread. Any [`NetworkTransport`]
     /// implementation can be used (WebSocket, QUIC, TCP, …).
     pub fn new<T: NetworkTransport + 'static>(config: SharedConfig, transport: T) -> Self {
+        Self::build(config, transport, None)
+    }
+
+    /// Like [`Self::new`], but the link follows the `[brew]` section at run time: `rebuild` makes
+    /// the transport for a changed section and the worker reconnects with it.
+    pub fn new_following_config<T: NetworkTransport + 'static>(
+        config: SharedConfig,
+        transport: T,
+        rebuild: impl Fn(&CfgBrew) -> T + Send + 'static,
+    ) -> Self {
+        Self::build(config, transport, Some(Box::new(rebuild)))
+    }
+
+    fn build<T: NetworkTransport + 'static>(config: SharedConfig, transport: T, rebuild: Option<Box<dyn Fn(&CfgBrew) -> T + Send>>) -> Self {
         // Create channels. The worker→entity direction is BOUNDED (see
         // BREW_EVENT_CHANNEL_CAPACITY): it is fed by the remote core, so it is the one an
         // attacker controls. The entity→worker direction is driven by our own tick, so it
@@ -303,7 +325,17 @@ impl BrewEntity {
         let handle = thread::Builder::new()
             .name("brew-worker".to_string())
             .spawn(move || {
+                let live = rebuild.map(|build| {
+                    crate::live_link::LiveLink::new(
+                        worker_config.clone(),
+                        |c| tetra_config::bluestation::debug_with_secrets(&c.brew),
+                        Box::new(move |c| c.brew.as_ref().map(&build)),
+                    )
+                });
                 let mut worker = BrewWorker::new(worker_config, event_sender, command_receiver, transport);
+                if let Some(live) = live {
+                    worker = worker.with_live(live);
+                }
                 worker.run();
             })
             .expect("failed to spawn BrewWorker thread");
@@ -316,12 +348,14 @@ impl BrewEntity {
         Self {
             config,
             brew_config,
+            config_generation: 0,
             dltime: TdmaTime::default(),
             event_receiver,
             command_sender,
             active_calls: HashMap::new(),
             dl_jitter: HashMap::new(),
             pending_tails: HashMap::new(),
+            jitter_warned: HashMap::new(),
             pending_inbound: HashMap::new(),
             hanging_calls: HashMap::new(),
             ul_forwarded: HashMap::new(),
@@ -369,6 +403,17 @@ impl BrewEntity {
                 .site_directory
                 .as_ref()
                 .is_some_and(|d| d.read().expect("site directory").location(issi).is_some())
+    }
+
+    /// True if `gssi` is a talkgroup with members on this stack or, in a multi-cell site, on any
+    /// of its cells, and network traffic for it is admitted here (not a local-only range).
+    fn has_group_members_on_site(&self, gssi: u32) -> bool {
+        super::is_brew_inbound_allowed(&self.config, gssi)
+            && (self.config.state_read().subscribers.has_group_members(gssi)
+                || self
+                    .site_directory
+                    .as_ref()
+                    .is_some_and(|d| !d.read().expect("site directory").group_cells(gssi).is_empty()))
     }
 
     /// Process pending events from the worker thread, at most MAX_EVENTS_PER_TICK of them.
@@ -779,7 +824,9 @@ impl BrewEntity {
     }
 
     /// Handle RSSI update from MM. Forwards to Brew server if feature_rssi_export is enabled,
-    /// applying rate limiting (one update per MS every 5 seconds) to avoid flooding the server.
+    /// applying rate limiting (one update per MS every 2 seconds) to avoid flooding the server.
+    /// A talking radio is measured once a second (UMAC `note_talker_rssi`), so a call's first
+    /// 10 s, which the server averages for its call log, carry about five readings.
     fn handle_rssi_update(&mut self, issi: u32, rssi_dbfs: f32) {
         let brew_cfg = self.config.config();
         let Some(ref brew) = brew_cfg.brew else {
@@ -792,7 +839,7 @@ impl BrewEntity {
             return;
         }
 
-        const RSSI_EXPORT_INTERVAL: Duration = Duration::from_secs(5);
+        const RSSI_EXPORT_INTERVAL: Duration = Duration::from_secs(2);
 
         let now = Instant::now();
         let should_send = match self.rssi_last_sent.get(&issi) {
@@ -1505,7 +1552,11 @@ impl BrewEntity {
             let Some(jitter) = self.dl_jitter.get_mut(uuid) else {
                 continue;
             };
-            jitter.maybe_warn_unhealthy(*uuid);
+            let now = Instant::now();
+            let may_warn = talker_may_warn(&self.jitter_warned, call.source_issi, now);
+            if jitter.maybe_warn_unhealthy(*uuid, call.source_issi, call.dest_gssi, may_warn) {
+                note_talker_warned(&mut self.jitter_warned, call.source_issi, now);
+            }
             if let Some(frame) = jitter.pop_ready() {
                 to_send.push((carrier_num, ts, *uuid, jitter.target_frames(), frame));
             }
@@ -1880,6 +1931,13 @@ impl TetraEntityTrait for BrewEntity {
 
     fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
         self.dltime = ts;
+        let generation = self.config.config_generation();
+        if generation != self.config_generation {
+            self.config_generation = generation;
+            if let Some(brew) = self.config.config().brew.clone() {
+                self.brew_config = brew;
+            }
+        }
         // Process all pending events from the worker thread
         self.process_events(queue);
         self.apply_pending_sysinfo_disconnect();
@@ -2863,10 +2921,11 @@ impl BrewEntity {
             data.len()
         );
 
-        // Only forward and acknowledge if destination ISSI is locally registered
-        if !self.is_registered_on_site(destination) {
+        // Only forward and acknowledge if the destination is a radio registered here or a
+        // talkgroup with members here (CMCE delivers both, see `rx_sds_from_brew`).
+        if !self.is_registered_on_site(destination) && !self.has_group_members_on_site(destination) {
             tracing::warn!(
-                "BrewEntity: SDS dest ISSI {} not registered, dropping (no report sent) uuid={}",
+                "BrewEntity: SDS dest SSI {} is neither a registered ISSI nor a group with members, dropping (no report sent) uuid={}",
                 destination,
                 uuid
             );
@@ -2961,6 +3020,35 @@ fn ms_cell(directory: Option<&SharedDirectory>, issi: u32, own: CellId) -> CellI
     directory
         .and_then(|d| d.read().expect("site directory").location(issi))
         .unwrap_or(own)
+}
+
+/// Whether a network talker may get a jitter / dropout warning now (one per `JITTER_WARN_PER_TALKER`).
+fn talker_may_warn(warned: &HashMap<u32, Instant>, issi: u32, now: Instant) -> bool {
+    warned.get(&issi).is_none_or(|at| now.duration_since(*at) >= JITTER_WARN_PER_TALKER)
+}
+
+/// Remember a talker's jitter / dropout warning; forget the ones that have lapsed.
+fn note_talker_warned(warned: &mut HashMap<u32, Instant>, issi: u32, now: Instant) {
+    warned.retain(|_, at| now.duration_since(*at) < JITTER_WARN_PER_TALKER);
+    warned.insert(issi, now);
+}
+
+#[cfg(test)]
+mod jitter_warn_tests {
+    use super::*;
+
+    #[test]
+    fn one_jitter_warning_per_talker_in_the_window() {
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        assert!(talker_may_warn(&warned, 2140344, t0));
+        note_talker_warned(&mut warned, 2140344, t0);
+        assert!(!talker_may_warn(&warned, 2140344, t0 + Duration::from_secs(12)), "same talker, same conversation");
+        assert!(talker_may_warn(&warned, 2320972, t0 + Duration::from_secs(12)), "another talker");
+        assert!(talker_may_warn(&warned, 2140344, t0 + JITTER_WARN_PER_TALKER), "window over");
+        note_talker_warned(&mut warned, 2320972, t0 + JITTER_WARN_PER_TALKER);
+        assert!(!warned.contains_key(&2140344), "lapsed entries are dropped");
+    }
 }
 
 #[cfg(test)]

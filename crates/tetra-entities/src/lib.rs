@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 
 pub mod aie;
+pub mod live_link;
+pub mod config_reload;
+pub mod network_swap;
+pub mod live_cells;
 pub mod cmce;
 pub mod entity_trait;
 pub mod llc;
@@ -36,10 +40,11 @@ pub mod host_network;
 pub mod rf_status;
 pub mod service_control;
 pub mod sys_telemetry;
+pub mod system_ip;
 pub mod tpg2200;
 pub mod wifi;
 pub mod wireguard;
 
 // Re-export commonly used items from router
 pub use entity_trait::TetraEntityTrait;
-pub use messagerouter::{MessagePrio, MessageQueue, MessageRouter};
+pub use messagerouter::{MessagePrio, MessageQueue, MessageRouter, RouterCommand, RouterMailbox};

@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -149,6 +150,47 @@ pub struct SitePorts {
     to_cells: HashMap<CellId, Sender<LinkMsg>>,
     from_cells: Receiver<(CellId, SapMsg)>,
     from_cells_asterisk: Option<Receiver<(CellId, SapMsg)>>,
+    handle: SiteHandle,
+}
+
+/// A cell joining or leaving the switch at run time (live reload).
+enum SiteChange {
+    Add(CellId, SharedConfig, Sender<LinkMsg>),
+    Remove(CellId),
+}
+
+/// Adds and removes cells of a running switch (live reload): links a new cell to the switch,
+/// or detaches a stopped one. The switch takes the change at the start of its next tick.
+#[derive(Clone)]
+pub struct SiteHandle {
+    to_switch: Sender<(CellId, SapMsg)>,
+    to_asterisk: Sender<(CellId, SapMsg)>,
+    changes: Arc<Mutex<Vec<SiteChange>>>,
+}
+
+impl SiteHandle {
+    /// Join cell `id` to the switch; the returned link goes into the cell's Brew slot.
+    pub fn add_cell(&self, id: CellId, cfg: SharedConfig) -> CellLink {
+        let (tx, rx) = unbounded();
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).push(SiteChange::Add(id, cfg, tx));
+        CellLink {
+            id,
+            slot: TetraEntity::Brew,
+            to_switch: self.to_switch.clone(),
+            to_asterisk: self.to_asterisk.clone(),
+            from_switch: Some(rx),
+            playout: VoicePlayout::default(),
+        }
+    }
+
+    /// Detach cell `id` (its stack has stopped).
+    pub fn remove_cell(&self, id: CellId) {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).push(SiteChange::Remove(id));
+    }
+
+    fn take(&self) -> Vec<SiteChange> {
+        std::mem::take(&mut *self.changes.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 /// Asterisk relay's ends: what the cells' Asterisk-slot links send, and the way back to them.
@@ -164,6 +206,11 @@ impl SitePorts {
             to_cells: self.to_cells.clone(),
             from_cells: self.from_cells_asterisk.take()?,
         })
+    }
+
+    /// The handle to add or remove cells while the switch runs.
+    pub fn handle(&self) -> SiteHandle {
+        self.handle.clone()
     }
 }
 
@@ -192,6 +239,11 @@ pub fn site_links(extra_cells: &[CellId]) -> (SitePorts, HashMap<CellId, CellLin
         to_cells,
         from_cells,
         from_cells_asterisk: Some(from_cells_asterisk),
+        handle: SiteHandle {
+            to_switch,
+            to_asterisk,
+            changes: Arc::default(),
+        },
     };
     (ports, links)
 }
@@ -405,6 +457,8 @@ pub struct SiteSwitch {
     extra: Vec<(CellId, SharedConfig)>,
     all_cells: Vec<CellId>,
     carrier_cell: HashMap<u16, CellId>,
+    /// Config generations `carrier_cell` was built from (primary, then `extra`).
+    carrier_generations: Vec<u64>,
     ports: SitePorts,
     directory: SharedDirectory,
     sessions: HashMap<Uuid, GroupSession>,
@@ -453,6 +507,7 @@ impl SiteSwitch {
     ) -> Self {
         let host = primary.config().cell_id;
         let carrier_cell = carrier_map(&primary, &extra);
+        let carrier_generations = config_generations(&primary, &extra);
         let mut all_cells = vec![host];
         all_cells.extend(extra.iter().map(|(id, _)| *id));
         Self {
@@ -462,6 +517,7 @@ impl SiteSwitch {
             extra,
             all_cells,
             carrier_cell,
+            carrier_generations,
             ports,
             directory,
             sessions: HashMap::new(),
@@ -480,6 +536,52 @@ impl SiteSwitch {
             station_forwards: HashMap::new(),
             area_sent: HashMap::new(),
             sibling_handoffs: HashMap::new(),
+        }
+    }
+
+    // ── Cells joining and leaving (live reload) ─────────────────────────────────────────────
+
+    fn apply_site_changes(&mut self, queue: &mut MessageQueue) {
+        for change in self.ports.handle.take() {
+            match change {
+                SiteChange::Add(id, cfg, tx) => {
+                    tracing::info!("Site switch: {id} joins");
+                    self.ports.to_cells.insert(id, tx);
+                    self.extra.retain(|(c, _)| *c != id);
+                    self.extra.push((id, cfg));
+                    if !self.all_cells.contains(&id) {
+                        self.all_cells.push(id);
+                    }
+                }
+                SiteChange::Remove(id) => self.remove_cell(queue, id),
+            }
+            self.carrier_generations = config_generations(&self.primary, &self.extra);
+            self.carrier_cell = carrier_map(&self.primary, &self.extra);
+        }
+    }
+
+    /// A cell left: its radios move to a cell of the same location area (they reselect there
+    /// without registering, TS 100 392-2 clause 16.4.1.0), else the switch forgets them (the
+    /// cell deregistered them towards the network before it stopped).
+    fn remove_cell(&mut self, queue: &mut MessageQueue, id: CellId) {
+        let sibling = self.area_siblings(id).into_iter().next();
+        self.ports.to_cells.remove(&id);
+        self.extra.retain(|(c, _)| *c != id);
+        self.all_cells.retain(|c| *c != id);
+        let moved = self.directory.write().expect("site directory").rehome(id, sibling);
+        tracing::info!("Site switch: {id} left; {} radio(s) {}", moved.len(), match sibling {
+            Some(s) => format!("now counted on {s}"),
+            None => "forgotten".to_string(),
+        });
+        self.handovers.retain(|(_, c, _)| *c != id);
+        self.forwards.retain(|_, c| *c != id);
+        self.station_asks.retain(|_, (c, _)| *c != id);
+        self.station_forwards.retain(|_, (c, _)| *c != id);
+        self.area_sent.retain(|(c, _), _| *c != id);
+        self.sibling_handoffs.retain(|(c, _), (a, _, _)| *c != id && *a != id);
+        self.restore_requests.retain(|_, c| *c != id);
+        for issi in moved {
+            self.refresh_area_members_moved(queue, issi);
         }
     }
 
@@ -529,12 +631,27 @@ impl SiteSwitch {
     /// of its registered cell's location area count it as a listener of its groups and accept
     /// its individual calls.
     fn refresh_area_members(&mut self, queue: &mut MessageQueue, issi: u32) {
-        let (siblings, groups) = match self.location(issi) {
+        self.refresh_area_members_with(queue, issi, false);
+    }
+
+    /// [`Self::refresh_area_members`] for a radio whose cell left the site (switched off): it is
+    /// now counted on a cell of its location area whose MM never registered it (TS 100 392-2
+    /// clause 16.4.1.0: it reselects there without registering). That cell keeps listening for
+    /// the radio's groups as it did for an area member, so its calls go on for the radio, until
+    /// the radio registers somewhere.
+    fn refresh_area_members_moved(&mut self, queue: &mut MessageQueue, issi: u32) {
+        self.refresh_area_members_with(queue, issi, true);
+    }
+
+    fn refresh_area_members_with(&mut self, queue: &mut MessageQueue, issi: u32, keep_home: bool) {
+        let home = self.location(issi);
+        let (siblings, groups) = match home {
             Some(home) => (self.area_siblings(home), self.groups_of(home, issi)),
             None => (Vec::new(), Vec::new()),
         };
         for cell in self.all_cells.clone() {
-            let want = siblings.contains(&cell).then(|| groups.clone());
+            let listens = siblings.contains(&cell) || (keep_home && home == Some(cell));
+            let want = listens.then(|| groups.clone());
             let had = self.area_sent.get(&(cell, issi)).cloned();
             if want == had {
                 continue;
@@ -693,9 +810,15 @@ impl SiteSwitch {
                     let copy = SapMsg::new(message.sap, TetraEntity::Cmce, TetraEntity::Cmce, message.msg.clone());
                     self.deliver_all(queue, others, &copy);
                 }
-                // The single-cell rule, site-wide: only an SDS for nobody on site goes to the
-                // network, and only with Brew's SDS feature on.
-                self.location(dest).is_none() && members.is_empty() && net_brew::feature_sds_enabled(&self.primary)
+                // The single-cell rule, site-wide: an SDS for nobody on site goes to the network
+                // with Brew's SDS feature on, and so does a group SDS (members on site) towards a
+                // server that offered `group-sds`.
+                let on_site = self.location(dest).is_some() || !members.is_empty();
+                if on_site {
+                    self.location(dest).is_none() && net_brew::group_sds_to_network(&self.primary, dest)
+                } else {
+                    net_brew::feature_sds_enabled(&self.primary)
+                }
             }
             SapMsgInner::TmdCircuitDataInd(ind) => {
                 self.copy_uplink_voice(cell, ind.carrier_num, ind.ts, &ind.data);
@@ -1673,6 +1796,13 @@ impl TetraEntityTrait for SiteSwitch {
     }
 
     fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
+        self.apply_site_changes(queue);
+        // A live reload may move a cell to another carrier: route by the new numbers.
+        let generations = config_generations(&self.primary, &self.extra);
+        if generations != self.carrier_generations {
+            self.carrier_generations = generations;
+            self.carrier_cell = carrier_map(&self.primary, &self.extra);
+        }
         self.mirror_link_state();
         self.purge_idle();
         self.expire_handovers(queue);
@@ -1694,6 +1824,10 @@ impl TetraEntityTrait for SiteSwitch {
 }
 
 /// Carrier number → cell, for every cell (carriers are unique per cell).
+fn config_generations(primary: &SharedConfig, extra: &[(CellId, SharedConfig)]) -> Vec<u64> {
+    std::iter::once(primary).chain(extra.iter().map(|(_, c)| c)).map(|c| c.config_generation()).collect()
+}
+
 pub(super) fn carrier_map(primary: &SharedConfig, extra: &[(CellId, SharedConfig)]) -> HashMap<u16, CellId> {
     let cells = std::iter::once((primary.config().cell_id, primary)).chain(extra.iter().map(|(id, c)| (*id, c)));
     let mut map = HashMap::new();
@@ -1944,6 +2078,105 @@ main_carrier = 1525
         SapMsgInner::CmceCallControl(c)
     }
 
+    #[test]
+    fn a_live_carrier_change_moves_the_routing_to_the_new_carrier() {
+        let mut site = Site::new();
+        let old = site.cell1.config().cell.main_carrier;
+        assert_eq!(site.switch.cell_of_carrier(old), CellId(1));
+        let mut moved = (*site.cell1.config()).clone();
+        moved.cell.main_carrier = old + 40;
+        site.cell1.replace_config(moved).unwrap();
+        site.tick();
+        assert_eq!(site.switch.cell_of_carrier(old + 40), CellId(1), "the new carrier is cell 1");
+        assert_eq!(site.switch.cell_of_carrier(old), site.switch.host, "the old one is no longer known");
+    }
+
+    #[test]
+    fn cells_join_and_leave_a_running_switch() {
+        let mut site = Site::new();
+        let handle = site.switch.ports.handle();
+        site.from_cell(1, register(100));
+        site.tick();
+        assert_eq!(site.switch.location(100), Some(CellId(1)));
+
+        // Cell 1 leaves: the primary serves the same location area, so the radio counts there.
+        handle.remove_cell(CellId(1));
+        site.tick();
+        assert_eq!(site.switch.location(100), Some(CellId(0)), "moved to the area sibling");
+        assert_eq!(site.switch.cell_of_carrier(1525), site.switch.host, "cell 1's carrier is gone");
+        assert!(!site.switch.ports.to_cells.contains_key(&CellId(1)));
+        assert_eq!(site.switch.all_cells, vec![CellId(0)]);
+
+        // Cell 2 joins on another carrier and is routed like a cell from boot.
+        let mut cfg2 = (*site.cell1.config()).clone();
+        cfg2.cell_id = CellId(2);
+        cfg2.cell.main_carrier = 1530;
+        let mut link2 = handle.add_cell(CellId(2), SharedConfig::from_parts(cfg2, None));
+        site.tick();
+        assert_eq!(site.switch.cell_of_carrier(1530), CellId(2));
+        let mut q2 = MessageQueue::new();
+        link2.rx_prim(&mut q2, SapMsg::new(Sap::Control, TetraEntity::Cmce, TetraEntity::Brew, register(200)));
+        site.tick();
+        assert_eq!(site.switch.location(200), Some(CellId(2)));
+    }
+
+    #[test]
+    fn a_switch_whose_only_other_cell_is_switched_off_passes_everything_through_until_it_is_back() {
+        let mut site = Site::new();
+        let handle = site.switch.ports.handle();
+        // Cell 1 switched off: the primary alone behind its switch.
+        handle.remove_cell(CellId(1));
+        site.tick();
+        site.member(0, 100, 91);
+        site.from_cell(0, register(100));
+        site.tick();
+        assert!(site.net_got().iter().any(|m| matches!(m, SapMsgInner::MmSubscriberUpdate(u) if u.issi == 100)), "registrations reach the network");
+        let uuid = Uuid::from_u128(5);
+        site.from_net(cc(CallControl::NetworkCallStart { brew_uuid: uuid, source_issi: 9000, dest_gssi: 91, priority: 0 }));
+        let (c0, _) = site.tick();
+        assert!(start_uuid(&c0).is_some(), "a network call reaches the primary");
+        site.from_cell(0, cc(CallControl::NetworkCallReady { brew_uuid: uuid, call_id: 3, carrier_num: C0, ts: 2, usage: 4 }));
+        site.tick();
+        assert!(site.net_got().iter().any(|m| matches!(m, SapMsgInner::CmceCallControl(CallControl::NetworkCallReady { carrier_num: C0, .. }))));
+        site.from_net(cc(CallControl::NetworkCallEnd { brew_uuid: uuid }));
+        let (c0, _) = site.tick();
+        assert!(has_end(&c0));
+
+        // Switched on again: the cell rejoins with the same id and carrier and calls fan out to it.
+        let mut link = handle.add_cell(CellId(1), site.cell1.clone());
+        site.tick();
+        assert_eq!(site.switch.cell_of_carrier(C1), CellId(1));
+        let mut q1 = MessageQueue::new();
+        link.rx_prim(
+            &mut q1,
+            SapMsg::new(
+                Sap::Control,
+                TetraEntity::Cmce,
+                TetraEntity::Brew,
+                SapMsgInner::MmSubscriberUpdate(MmSubscriberUpdate { issi: 200, groups: vec![91], action: BrewSubscriberAction::Affiliate }),
+            ),
+        );
+        site.tick();
+        site.net_got();
+        let uuid = Uuid::from_u128(6);
+        site.from_net(cc(CallControl::NetworkCallStart { brew_uuid: uuid, source_issi: 9000, dest_gssi: 91, priority: 0 }));
+        site.tick();
+        link.tick_start(&mut q1, TdmaTime { h: 0, m: 1, f: 1, t: 2 });
+        let c1: Vec<SapMsgInner> = std::iter::from_fn(|| q1.pop_front()).map(|m| m.msg).collect();
+        assert!(start_uuid(&c1).is_some(), "the cell switched on again gets the call");
+    }
+
+    #[test]
+    fn a_leaving_cell_alone_in_its_location_area_forgets_its_radios() {
+        let mut site = Site::own_location_areas();
+        let handle = site.switch.ports.handle();
+        site.from_cell(1, register(100));
+        site.tick();
+        handle.remove_cell(CellId(1));
+        site.tick();
+        assert_eq!(site.switch.location(100), None);
+    }
+
     fn start_uuid(msgs: &[SapMsgInner]) -> Option<Uuid> {
         msgs.iter().find_map(|m| match m {
             SapMsgInner::CmceCallControl(CallControl::NetworkCallStart { brew_uuid, .. }) => Some(*brew_uuid),
@@ -1976,6 +2209,7 @@ main_carrier = 1525
             carrier_num,
             ts: 2,
             data: vec![9; 4],
+            rssi_dbfs: f32::NEG_INFINITY,
         })
     }
 
@@ -2652,6 +2886,43 @@ main_carrier = 1529
         let (_, c1) = site.tick();
         assert!(c1.iter().any(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 91)));
         assert!(site.net_got().is_empty(), "the group has members on site");
+    }
+
+    /// Towards a server that offered `group-sds` the group SDS also goes to the network, once,
+    /// for the members on other stations; a local-only group and an SDS to a radio on site stay.
+    #[test]
+    fn group_sds_also_goes_to_a_server_offering_group_sds() {
+        let mut site = Site::new();
+        site.primary.state_write().brew_server_extensions = vec!["group-sds".into()];
+        site.member(0, 100, 91);
+        site.member(1, 200, 91);
+        site.member(1, 200, 5001);
+        site.from_cell(0, sds(100, 91));
+        let (_, c1) = site.tick();
+        assert_eq!(c1.iter().filter(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 91)).count(), 1);
+        let net = site.net_got();
+        assert_eq!(net.iter().filter(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 91)).count(), 1);
+
+        site.from_cell(0, sds(100, 5001));
+        let (_, c1) = site.tick();
+        assert!(c1.iter().any(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 5001)));
+        assert!(site.net_got().is_empty(), "5001 is in a local-only range");
+
+        site.from_cell(0, sds(100, 200));
+        site.tick();
+        assert!(site.net_got().is_empty(), "radio 200 is on this site");
+    }
+
+    /// A group SDS from the network is copied to the cells, never sent back to the network.
+    #[test]
+    fn group_sds_from_the_network_is_not_sent_back() {
+        let mut site = Site::new();
+        site.primary.state_write().brew_server_extensions = vec!["group-sds".into()];
+        site.member(1, 200, 91);
+        site.from_net(sds(777_777, 91));
+        let (_, c1) = site.tick();
+        assert!(c1.iter().any(|m| matches!(m, SapMsgInner::CmceSdsData(s) if s.dest_issi == 91)));
+        assert!(site.net_got().is_empty());
     }
 
     #[test]

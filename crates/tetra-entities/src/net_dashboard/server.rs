@@ -380,6 +380,21 @@ type SharedSessionStore = Arc<Mutex<SessionStore>>;
 /// without restarting the service.
 type SharedAuth = Arc<RwLock<Option<(String, String)>>>;
 
+/// The running dashboard's credentials, so a live configuration reload can change the login.
+static LIVE_AUTH: OnceLock<SharedAuth> = OnceLock::new();
+
+/// Apply `[dashboard]` username/password from a reloaded configuration to the running dashboard.
+/// Existing sessions stay valid until they expire (a password change in the System tab behaves the
+/// same way).
+pub fn apply_live_credentials(dashboard: Option<&tetra_config::bluestation::CfgDashboard>) {
+    let Some(auth) = LIVE_AUTH.get() else { return };
+    let creds = dashboard.and_then(|d| match (&d.username, &d.password) {
+        (Some(u), Some(p)) => Some((u.clone(), p.clone())),
+        _ => None,
+    });
+    *auth.write().unwrap_or_else(|e| e.into_inner()) = creds;
+}
+
 /// Only the socket's direct peer participates in private HTTP admission. Forwarded headers are
 /// intentionally irrelevant: the operator explicitly trusts these source networks, not a proxy.
 fn private_http_configured(shared_config: &Option<tetra_config::bluestation::SharedConfig>) -> bool {
@@ -2226,6 +2241,7 @@ impl DashboardServer {
         let update_state = Arc::clone(&self.update_state);
         let source_dir_override = self.source_dir_override.clone();
         let auth: SharedAuth = Arc::clone(&self.auth);
+        let _ = LIVE_AUTH.set(Arc::clone(&self.auth));
         let public_overview = self.public_overview;
         let shared_config = self.shared_config.clone();
         let sessions = Arc::clone(&self.sessions);
@@ -3045,7 +3061,8 @@ fn serve_security_get(stream: PrefixedConn, shared_config: &Option<tetra_config:
     http_json_response(stream, 200, &security::page_json(&running, security::load_saved(config_path), security::runtime_json(shared_config)));
 }
 
-/// POST /api/security — validate and write the settings; they apply on the next restart.
+/// POST /api/security — validate and write the settings; the page then applies them (live
+/// reload, a class or key change announced to the radios first) or restarts.
 fn serve_security_post(stream: PrefixedConn, shared_config: &Option<tetra_config::bluestation::SharedConfig>, config_path: &str, body: &str) {
     use crate::net_dashboard::security;
     let current = match security::load_saved(config_path) {
@@ -3071,7 +3088,7 @@ fn serve_security_post(stream: PrefixedConn, shared_config: &Option<tetra_config
         return;
     }
     tracing::info!(
-        "Dashboard: security settings saved (authentication {:?}, {} subscriber key(s), encryption {}) — restart to apply",
+        "Dashboard: security settings saved (authentication {:?}, {} subscriber key(s), encryption {}) — apply from the Security page",
         edit.authentication,
         edit.subscribers.len(),
         edit.aie.as_ref().map(|a| match &a.class3 {
@@ -3434,6 +3451,12 @@ fn handle_connection(
     // permanently occupy a DASH_MAX_CONN slot (that starved polls and wedged the Pi UI).
     mut conn_guard: Option<DashConnGuard>,
 ) {
+    // The public overview follows the configuration (live reload); the value the listener was
+    // started with applies when no configuration is attached.
+    let public_overview = shared_config
+        .as_ref()
+        .and_then(|c| c.config().dashboard.as_ref().map(|d| d.public_overview))
+        .unwrap_or(public_overview);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
     // Captured before the stream is wrapped — the login throttle keys on it.
     let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
@@ -4082,6 +4105,13 @@ fn handle_connection(
         };
         // Always 200 — the validation verdict is in the body, not the HTTP status.
         http_json_response(inner, 200, &json)
+    } else if req_line.contains("POST /api/config/reload") {
+        // Apply the saved config.toml to the running station without a restart. Answers
+        // {"applied":true,"cells":n} or {"applied":false,"restart":[reasons]} (nothing applied).
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        let json = reload_saved_config(&config_path, &shared_config);
+        http_json_response(s, 200, &json.to_string());
     } else if req_line.contains("POST /api/config") {
         let mut buf = BufReader::new(stream);
         let mut content_length = 0usize;
@@ -4509,7 +4539,7 @@ fn handle_connection(
         }
     } else if req_line.contains("POST /api/roaming") {
         let (inner, body_str) = read_post_body(stream);
-        serve_roaming_save(inner, &config_path, &body_str);
+        serve_roaming_save(inner, &config_path, &shared_config, &body_str);
     } else if is_fleet_banner_request(&req_line) {
         let mut s = stream;
         drain_http_headers(&mut s);
@@ -4562,16 +4592,19 @@ fn handle_connection(
         }
     } else if req_line.contains("POST /api/sdrs") {
         let (inner, body_str) = read_post_body(stream);
-        serve_sdrs_save(inner, &config_path, &body_str);
+        serve_sdrs_save(inner, &config_path, &shared_config, &body_str);
     } else if req_line.contains("POST /api/cells/add") {
         let (inner, body_str) = read_post_body(stream);
-        serve_cells_add(inner, &config_path, &body_str);
+        serve_cells_add(inner, &config_path, &shared_config, &body_str);
     } else if req_line.contains("POST /api/cells/update") {
         let (inner, body_str) = read_post_body(stream);
-        serve_cells_update(inner, &config_path, &body_str);
+        serve_cells_update(inner, &config_path, &shared_config, &body_str);
+    } else if req_line.contains("POST /api/cells/enable") {
+        let (inner, body_str) = read_post_body(stream);
+        serve_cells_enable(inner, &config_path, &shared_config, &body_str);
     } else if req_line.contains("POST /api/cells/remove") {
         let (inner, body_str) = read_post_body(stream);
-        serve_cells_remove(inner, &config_path, &body_str);
+        serve_cells_remove(inner, &config_path, &shared_config, &body_str);
     } else if req_line.contains("GET /api/dualcarrier") {
         let mut s = stream;
         drain_http_headers(&mut s);
@@ -6232,11 +6265,23 @@ fn serve_bts_info(mut stream: PrefixedConn, shared_config: &Option<tetra_config:
 }
 
 /// Write a config produced by the cells editor and restart to apply it.
-fn apply_cells_config(stream: PrefixedConn, config_path: &str, text: &str, what: String) {
+fn apply_cells_config(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, text: &str, what: String) {
     let backup = format!("{config_path}.cells.bak");
     let _ = std::fs::copy(config_path, &backup);
     if let Err(e) = atomic_write(config_path, text) {
         return http_response(stream, 500, &format!("failed to write config: {e}"));
+    }
+    // Live configuration: only what cannot change at run time restarts the station.
+    if shared.is_some() {
+        let result = reload_saved_config(config_path, shared);
+        if result["applied"] == true {
+            tracing::info!("Dashboard: {what}; applied live");
+            return http_response(stream, 200, &format!("{what}; applied without a restart."));
+        }
+        if let Some(reasons) = result["restart"].as_array() {
+            let reasons: Vec<&str> = reasons.iter().filter_map(|r| r.as_str()).collect();
+            tracing::info!("Dashboard: {what}; needs a restart: {}", reasons.join(", "));
+        }
     }
     tracing::info!("Dashboard: {what}; scheduling restart");
     crate::service_control::schedule_service_action(
@@ -6282,7 +6327,7 @@ fn serve_fleet_control(stream: PrefixedConn, config_path: &str, shared: Option<&
 }
 
 /// POST /api/roaming — see `roaming::apply_roaming`; writes the config and restarts.
-fn serve_roaming_save(stream: PrefixedConn, config_path: &str, body: &str) {
+fn serve_roaming_save(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
     let req: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return http_response(stream, 400, &format!("invalid JSON: {e}")),
@@ -6292,13 +6337,13 @@ fn serve_roaming_save(stream: PrefixedConn, config_path: &str, body: &str) {
         Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
     };
     match crate::net_dashboard::roaming::apply_roaming(&original, &req) {
-        Ok(text) => apply_cells_config(stream, config_path, &text, "Infrastructure settings saved".to_string()),
+        Ok(text) => apply_cells_config(stream, config_path, shared, &text, "Infrastructure settings saved".to_string()),
         Err(e) => http_response(stream, 400, &e),
     }
 }
 
 /// POST /api/sdrs — the Cells page (`sdrs::apply_sdrs`); writes the config and restarts.
-fn serve_sdrs_save(stream: PrefixedConn, config_path: &str, body: &str) {
+fn serve_sdrs_save(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
     let req: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return http_response(stream, 400, &format!("invalid JSON: {e}")),
@@ -6308,13 +6353,13 @@ fn serve_sdrs_save(stream: PrefixedConn, config_path: &str, body: &str) {
         Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
     };
     match crate::net_dashboard::sdrs::apply_sdrs(&original, &req) {
-        Ok(text) => apply_cells_config(stream, config_path, &text, "SDRs and cells saved".to_string()),
+        Ok(text) => apply_cells_config(stream, config_path, shared, &text, "SDRs and cells saved".to_string()),
         Err(e) => http_response(stream, 400, &e),
     }
 }
 
 /// POST /api/cells/add — `{"device": "...", "main_carrier": N, "colour_code": N?, "location_area": N?}`.
-fn serve_cells_add(stream: PrefixedConn, config_path: &str, body: &str) {
+fn serve_cells_add(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
     let req: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return http_response(stream, 400, &format!("invalid JSON: {e}")),
@@ -6336,13 +6381,13 @@ fn serve_cells_add(stream: PrefixedConn, config_path: &str, body: &str) {
         Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
     };
     match crate::net_dashboard::cells::add_cell_toml(&original, device, main_carrier as u16, colour_code, location_area) {
-        Ok((text, id)) => apply_cells_config(stream, config_path, &text, format!("cell {id} added (carrier {main_carrier})")),
+        Ok((text, id)) => apply_cells_config(stream, config_path, shared, &text, format!("cell {id} added (carrier {main_carrier})")),
         Err(e) => http_response(stream, 400, &e),
     }
 }
 
 /// POST /api/cells/update — a cell's settings and security (`cells::update_cell_toml`).
-fn serve_cells_update(stream: PrefixedConn, config_path: &str, body: &str) {
+fn serve_cells_update(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
     let req: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return http_response(stream, 400, &format!("invalid JSON: {e}")),
@@ -6354,14 +6399,51 @@ fn serve_cells_update(stream: PrefixedConn, config_path: &str, body: &str) {
     match crate::net_dashboard::cells::update_cell_toml(&original, &req) {
         Ok(text) => {
             let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-            apply_cells_config(stream, config_path, &text, format!("cell {id} settings saved"))
+            apply_cells_config(stream, config_path, shared, &text, format!("cell {id} settings saved"))
         }
         Err(e) => http_response(stream, 400, &e),
     }
 }
 
+/// POST /api/cells/enable — `{"ids": [N, ...], "enabled": bool, "allow_restart": bool}`: switch
+/// additional cells (the cells of one SDR) off or on again. Applied live when it can be: only the
+/// SDR of those cells closes or opens, the station and its other cells keep running. When it
+/// cannot (and `allow_restart` is not set) nothing is written and the answer is 409 with the
+/// reasons, so the page can ask first.
+fn serve_cells_enable(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
+    let req: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return http_response(stream, 400, &format!("invalid JSON: {e}")),
+    };
+    let ids: Vec<u8> = req.get("ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|i| i.as_u64().and_then(|i| u8::try_from(i).ok())).collect()).unwrap_or_default();
+    let Some(enabled) = req.get("enabled").and_then(|v| v.as_bool()) else {
+        return http_response(stream, 400, "enabled (true/false) is required");
+    };
+    let allow_restart = req.get("allow_restart").and_then(|v| v.as_bool()).unwrap_or(false);
+    let original = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
+    };
+    let text = match crate::net_dashboard::cells::set_cells_enabled_toml(&original, &ids, enabled) {
+        Ok(t) => t,
+        Err(e) => return http_response(stream, 400, &e),
+    };
+    if !allow_restart && let Some(cfg) = shared {
+        match live_restart_reasons(&text, config_path, cfg) {
+            Ok(reasons) if !reasons.is_empty() => {
+                return http_json_response(stream, 409, &serde_json::json!({"ok": false, "restart": reasons}).to_string());
+            }
+            Ok(_) => {}
+            Err(e) => return http_response(stream, 400, &e),
+        }
+    }
+    let list = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let what = format!("cell(s) {list} switched {}", if enabled { "on" } else { "off" });
+    apply_cells_config(stream, config_path, shared, &text, what)
+}
+
 /// POST /api/cells/remove — `{"id": N}`.
-fn serve_cells_remove(stream: PrefixedConn, config_path: &str, body: &str) {
+fn serve_cells_remove(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
     let req: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return http_response(stream, 400, &format!("invalid JSON: {e}")),
@@ -6374,7 +6456,7 @@ fn serve_cells_remove(stream: PrefixedConn, config_path: &str, body: &str) {
         Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
     };
     match crate::net_dashboard::cells::remove_cell_toml(&original, id) {
-        Ok(text) => apply_cells_config(stream, config_path, &text, format!("cell {id} removed")),
+        Ok(text) => apply_cells_config(stream, config_path, shared, &text, format!("cell {id} removed")),
         Err(e) => http_response(stream, 400, &e),
     }
 }
@@ -7404,7 +7486,7 @@ fn serve_telegram_get(stream: PrefixedConn, shared_config: &Option<tetra_config:
     let token_set = !tg.bot_token.as_ref().trim().is_empty();
     let chat_ids = tg.chat_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
     let body = format!(
-        "{{\"enabled\":{},\"bot_token_masked\":\"{}\",\"token_set\":{},\"chat_ids\":[{}],\"alert_connect\":{},\"alert_disconnect\":{},\"alert_t351\":{},\"alert_lip\":{},\"alert_backhaul\":{},\"alert_critical_logs\":{}}}",
+        "{{\"enabled\":{},\"bot_token_masked\":\"{}\",\"token_set\":{},\"chat_ids\":[{}],\"alert_connect\":{},\"alert_disconnect\":{},\"alert_t351\":{},\"alert_lip\":{},\"alert_backhaul\":{},\"alert_critical_logs\":{},\"alert_system_ip\":{}}}",
         tg.enabled,
         crate::net_dashboard::telegram::json_escape(&masked),
         token_set,
@@ -7415,6 +7497,7 @@ fn serve_telegram_get(stream: PrefixedConn, shared_config: &Option<tetra_config:
         tg.alert_lip,
         tg.alert_backhaul,
         tg.alert_critical_logs,
+        tg.alert_system_ip,
     );
     http_json_response(stream, 200, &body);
 }
@@ -7459,6 +7542,7 @@ fn serve_telegram_post(stream: PrefixedConn, shared_config: &Option<tetra_config
         alert_lip: as_bool("alert_lip", cur.alert_lip),
         alert_backhaul: as_bool("alert_backhaul", cur.alert_backhaul),
         alert_critical_logs: as_bool("alert_critical_logs", cur.alert_critical_logs),
+        alert_system_ip: as_bool("alert_system_ip", cur.alert_system_ip),
     };
 
     {
@@ -8266,6 +8350,52 @@ fn write_config_validated(config_path: &str, body: &str) -> Result<(), (u16, Str
         tracing::warn!("Dashboard: failed to write config backup: {}", e);
     }
     atomic_write(config_path, body).map_err(|e| (500, e.to_string()))
+}
+
+/// The config text `text` as a live reload would apply it to the running station: parsed,
+/// validated and with its sibling neighbours (see [`reload_saved_config`]).
+fn prepared_config(text: &str, shared: &tetra_config::bluestation::SharedConfig) -> Result<tetra_config::bluestation::StackConfig, String> {
+    let mut new = tetra_config::bluestation::parsing::from_toml_str(text).map_err(|e| format!("config does not parse: {e}"))?;
+    new.validate().map_err(|e| format!("config is invalid: {e}"))?;
+    new.add_sibling_neighbours();
+    let class3_required = shared.state_read().security_class3_required;
+    if let Some(e) = sc3_reload_refusal(class3_required, &new) {
+        return Err(e);
+    }
+    Ok(new)
+}
+
+/// Why config text `text` would restart the running station instead of applying live (empty =
+/// it applies live). Nothing is written.
+fn live_restart_reasons(text: &str, _config_path: &str, shared: &tetra_config::bluestation::SharedConfig) -> Result<Vec<String>, String> {
+    let new = prepared_config(text, shared)?;
+    Ok(crate::config_reload::restart_reasons(&shared.config(), &new))
+}
+
+/// Parse the saved config file and swap it into the running cells (`POST /api/config/reload`).
+pub(crate) fn reload_saved_config(config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>) -> serde_json::Value {
+    let Some(shared) = shared else {
+        return serde_json::json!({"applied": false, "restart": ["configuration not available to the dashboard"]});
+    };
+    let text = match std::fs::read_to_string(config_path) {
+        Ok(t) => t,
+        Err(e) => return serde_json::json!({"applied": false, "error": format!("config does not parse: {e}")}),
+    };
+    let new = match prepared_config(&text, shared) {
+        Ok(v) => v,
+        Err(e) => return serde_json::json!({"applied": false, "error": e}),
+    };
+    match crate::config_reload::reload(shared, &crate::net_site::extra_cells(), new) {
+        Ok(r) if r.restart.is_empty() => serde_json::json!({"applied": true, "cells": r.cells}),
+        Ok(r) => serde_json::json!({"applied": false, "restart": r.restart}),
+        Err(e) => serde_json::json!({"applied": false, "error": e}),
+    }
+}
+
+/// A station started with `--require-sc3` runs class 3 only; a reload must not take it below.
+fn sc3_reload_refusal(class3_required: bool, new: &tetra_config::bluestation::StackConfig) -> Option<String> {
+    let class = new.security.aie.as_ref().map_or(1, |a| a.security_class());
+    (class3_required && class != 3).then(|| format!("this station runs with --require-sc3; the new configuration is security class {class}"))
 }
 
 /// Dry-run validation of a posted `config.toml`: unmask any still-masked secrets against the live
@@ -11309,5 +11439,27 @@ enabled = true
         let resolved = unmask_config_secrets(posted, stored);
         assert!(resolved.contains("password = \"brandNewPw\""), "new password overwrites old");
         assert!(!resolved.contains("old-pw"), "old password gone once retyped");
+    }
+}
+
+#[cfg(test)]
+mod reload_sc3_tests {
+    use super::sc3_reload_refusal;
+
+    #[test]
+    fn require_sc3_refuses_a_lower_class() {
+        let mut cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../example_config/config.toml")).unwrap();
+        assert!(sc3_reload_refusal(true, &cfg).is_some());
+        assert!(sc3_reload_refusal(false, &cfg).is_none());
+        cfg.security.aie = Some(tetra_config::bluestation::CfgAie {
+            class3: Some(tetra_config::bluestation::CfgClass3 { cck: tetra_config::bluestation::CipherKey([1; 10]), cck_id: 1 }),
+            enabled: true,
+            ksg: 1,
+            sckn: 0,
+            sck: tetra_config::bluestation::CipherKey([1; 10]),
+            sck_vn: 1,
+            clear_groups: Vec::new(),
+        });
+        assert!(sc3_reload_refusal(true, &cfg).is_none());
     }
 }

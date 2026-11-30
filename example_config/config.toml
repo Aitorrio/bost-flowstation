@@ -223,13 +223,16 @@ voice_service = true
 # remains registered throughout the response grace; unanswered checks mark it
 # unavailable in the dashboard/Brew while retaining its affiliations for return.
 # Explicit U-ITSI-DETACH is processed immediately, independently of these timers.
-# 0 disables the additional check and preserves T351-only behaviour.
-# Default: 30; non-zero range: 5–3600 seconds.
-# presence_check_secs = 30
+# Off by default (0, T351-only behaviour); non-zero range: 5–3600 seconds.
+# It can cause problems: at every check some radios show a short loss of signal or
+# register anew (reported with Hytera Z1p and Motorola MTP3350). Leave it off if
+# radios behave like that. Also on the dashboard: Config (cell timers) and Infrastructure.
+# presence_check_secs = 0
 # Response grace after MAC transmits a check. Default: 30; range: 10–300 seconds.
 # presence_response_secs = 30
 # Example for a controlled small-cell test: presence_check_secs = 30 and
 # presence_response_secs = 30 (~60 seconds plus scheduling, not instant RF-loss detection).
+# The response grace only counts while presence_check_secs is not 0.
 # Short intervals increase MCCH traffic and terminal battery use. Test the fleet first.
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -483,6 +486,11 @@ voice_service = true
 # issi = 2260571
 # k = "00112233445566778899aabbccddeeff"
 #
+# A security class or cipher key change saved while the station runs is announced to every
+# registered radio with D-CK CHANGE DEMAND this many seconds ahead (5-300, default 30) and then
+# takes effect live at the start of a multiframe (clauses 4.5.5.6, 4.5.6). Station-wide.
+# change_lead_secs = 30
+#
 # Air-interface encryption (class 2, clause 6): one static cipher key shared by the encrypted
 # radios; radios without AIE still register in clear and use only the clear_groups. NOT permitted
 # under amateur licences — licensed private networks only. With class = 1 and a key the key is
@@ -653,7 +661,7 @@ voice_service = true
 #      or use https://api.telegram.org/bot<TOKEN>/getUpdates and read message.chat.id).
 #
 # chat_ids: positive = a private chat; negative = a group/channel. Each receives every
-# enabled alert. The per-category flags below default to true.
+# enabled alert. The per-category flags below default to true, except alert_system_ip.
 #
 # [telegram_alerts]
 # enabled = true
@@ -665,6 +673,10 @@ voice_service = true
 # alert_lip = true                # LIP/APRS position beacon
 # alert_backhaul = true           # Brew backhaul up/down
 # alert_critical_logs = true      # forward the stack's WARN/ERROR log lines
+# alert_system_ip = false         # "System IP info": host name, LAN address and interface,
+#                                 # WAN address and Wi-Fi network once online after a start
+#                                 # and whenever one changes (default false; the WAN address
+#                                 # is looked up at ifconfig.me / api.ipify.org only while on)
 
 ###############################################################################
 

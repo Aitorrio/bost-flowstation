@@ -63,6 +63,9 @@ pub struct UmacBs {
     /// Timestamp of last received UL voice frame per carrier/timeslot.
     /// Used to detect UL inactivity when a radio disappears mid-transmission.
     last_ul_voice: HashMap<(u16, u8), TdmaTime>,
+    /// Level of the radio talking on a traffic timeslot, summed up to the next report:
+    /// (ISSI, sum in dBFS, frames). See `note_talker_rssi`.
+    talker_rssi: HashMap<(u16, u8), (u32, f64, u32)>,
     /// After FloorReleased (e.g. network hard-preempt), report UL presence to CMCE until
     /// RemoteFloorGranted / FloorGranted / CallEnded clears the watch.
     hangtime_ul_watch: HashMap<(u16, u8), HangtimeUlWatch>,
@@ -75,8 +78,13 @@ pub struct UmacBs {
     telemetry: Option<TelemetrySink>,
     /// Air interface encryption (class 2), shared with the schedulers; `None` = clear cell.
     cipher: Option<std::sync::Arc<crate::aie::cipher::CellCipher>>,
+    /// A planned security change (`StackState::air_change`): its downlink slot and the cipher from
+    /// then on. The schedulers switch on that slot; the uplink two slots later.
+    next_air: Option<(TdmaTime, Option<std::sync::Arc<crate::aie::cipher::CellCipher>>)>,
     /// Radios already reported to telemetry as encrypting (first encrypted uplink PDU seen).
     encrypting_reported: std::collections::HashSet<u32>,
+    /// Config generation the cached broadcast PDUs and cipher were built from.
+    config_generation: u64,
 }
 
 /// Watch UL while hangtime is held so CMCE can defer network talk-permit.
@@ -90,11 +98,20 @@ struct HangtimeUlWatch {
 /// Slots without UL voice after seen voice before declaring quiet (~400 ms).
 const HANGTIME_UL_QUIET_TS: i32 = 28;
 
+/// Speech frames averaged into one level report of the talking radio: 17 of the 18 frames of a
+/// multiframe carry speech, so this is one report a second (1.02 s).
+const TALKER_RSSI_FRAMES: u32 = 17;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct PendingCircuitClose {
     dl: bool,
     ul: bool,
+    /// Timeslots this close has waited for signalling queued on the channel to go out.
+    waited: u8,
 }
+
+/// Longest a deferred circuit close waits for signalling queued on the channel: four TDMA frames.
+const CIRCUIT_CLOSE_MAX_WAIT_TIMESLOTS: u8 = 16;
 
 struct PendingStch {
     addr: TetraAddress,
@@ -106,6 +123,7 @@ struct PendingStch {
 
 impl UmacBs {
     pub fn new(config: SharedConfig, telemetry: Option<TelemetrySink>) -> Self {
+        let config_generation = config.config_generation();
         let c = config.config();
         let scrambling_code = scrambler::tetra_scramb_get_init(c.net.mcc, c.net.mnc, c.cell.colour_code);
         let system_wide_services = Self::get_system_wide_services_state(&config);
@@ -137,12 +155,15 @@ impl UmacBs {
             channel_scheduler,
             secondary_channel_schedulers,
             cipher,
+            next_air: None,
             last_ul_voice: HashMap::new(),
+            talker_rssi: HashMap::new(),
             hangtime_ul_watch: HashMap::new(),
             ul_signal_owner: HashMap::new(),
             pending_circuit_closes: HashMap::new(),
             telemetry,
             encrypting_reported: std::collections::HashSet::new(),
+            config_generation,
         }
     }
 
@@ -154,6 +175,99 @@ impl UmacBs {
             sched.set_cipher(cipher.clone());
         }
         self.cipher = cipher;
+    }
+
+    /// Rebuild what was derived from the configuration at start-up (broadcast PDUs, scrambling
+    /// code, cipher, the secondary carrier's number) after a live reload. The PHY retunes the SDR
+    /// for a carrier change.
+    fn refresh_config(&mut self) {
+        let generation = self.config.config_generation();
+        if generation == self.config_generation {
+            return;
+        }
+        self.config_generation = generation;
+        let precomps = Self::generate_precomps(&self.config);
+        let c = self.config.config();
+        let scrambling_code = scrambler::tetra_scramb_get_init(c.net.mcc, c.net.mnc, c.cell.colour_code);
+        self.channel_scheduler.set_precomps(precomps.clone());
+        self.channel_scheduler.set_scrambling_code(scrambling_code);
+        for sched in &mut self.secondary_channel_schedulers {
+            sched.set_precomps(precomps.clone());
+            sched.set_scrambling_code(scrambling_code);
+            // A live carrier change keeps whether there is a secondary carrier (the reload restarts
+            // otherwise), only its number may move.
+            if let Some(secondary) = c.cell.secondary_carrier {
+                sched.set_carrier_num(secondary);
+            }
+        }
+        let cipher = crate::aie::effective(&c).map(|aie| {
+            let carriers: Vec<u16> = [Some(c.cell.main_carrier), c.cell.secondary_carrier].into_iter().flatten().collect();
+            std::sync::Arc::new(
+                crate::aie::cipher::CellCipher::new(aie, &carriers, c.cell.location_area, c.cell.colour_code).with_config(self.config.clone()),
+            )
+        });
+        self.set_cipher(cipher);
+        self.set_next_air(None);
+        tracing::info!("UMAC: configuration reloaded (generation {generation})");
+    }
+
+    fn cell_cipher_for(&self, c: &tetra_config::bluestation::StackConfig) -> Option<std::sync::Arc<crate::aie::cipher::CellCipher>> {
+        crate::aie::effective(c).map(|aie| {
+            let carriers: Vec<u16> = [Some(c.cell.main_carrier), c.cell.secondary_carrier].into_iter().flatten().collect();
+            std::sync::Arc::new(
+                crate::aie::cipher::CellCipher::new(aie, &carriers, c.cell.location_area, c.cell.colour_code).with_config(self.config.clone()),
+            )
+        })
+    }
+
+    fn set_next_air(&mut self, next: Option<(TdmaTime, PrecomputedUmacPdus, Option<std::sync::Arc<crate::aie::cipher::CellCipher>>)>) {
+        self.next_air = next.as_ref().map(|(at, _, cipher)| (*at, cipher.clone()));
+        self.channel_scheduler.set_next_air(next.clone());
+        for sched in &mut self.secondary_channel_schedulers {
+            sched.set_next_air(next.clone());
+        }
+    }
+
+    /// A security change announced by MM (`StackState::air_change` with its slot): build the
+    /// broadcast PDUs and cipher of the new settings and hand them to the schedulers, which switch
+    /// on that downlink slot (EN 300 392-7 clause 4.5.5.6).
+    fn follow_air_change(&mut self) {
+        let planned = self.config.state_read().air_change.as_ref().and_then(|c| c.at.map(|at| (at, c.target.clone())));
+        match planned {
+            Some((at, target)) if self.next_air.as_ref().map(|(a, _)| *a) != Some(at) => {
+                let mut c = (*self.config.config()).clone();
+                c.security.aie = target;
+                let precomps = Self::generate_precomps_for(&self.config, &c);
+                let cipher = self.cell_cipher_for(&c);
+                tracing::info!("UMAC: security change prepared for {}/{}/{}/{}", at.h, at.m, at.f, at.t);
+                self.set_next_air(Some((at, precomps, cipher)));
+            }
+            None if self.next_air.is_some() => self.set_next_air(None),
+            _ => {}
+        }
+    }
+
+    /// The cipher of uplink slot `t`: after a planned security change the uplink keeps the old
+    /// settings for two slots after the downlink switched (EN 300 392-7 clause 4.5.5.4).
+    fn ul_cipher(&self, t: TdmaTime) -> Option<&std::sync::Arc<crate::aie::cipher::CellCipher>> {
+        match &self.next_air {
+            Some((at, cipher)) if t.diff(*at) >= crate::aie::cipher::UPLINK_OLD_KEY_SLOTS => cipher.as_ref(),
+            _ => self.cipher.as_ref(),
+        }
+    }
+
+    /// The downlink slot built next is past a planned security change.
+    fn dl_switched(&self) -> bool {
+        let t = self.dltime.add_timeslots(crate::umac::subcomp::bs_sched::MACSCHED_TX_AHEAD as i32);
+        self.next_air.as_ref().is_some_and(|(at, _)| t.diff(*at) >= 0)
+    }
+
+    /// The cipher of the downlink slot built next.
+    fn dl_cipher(&self) -> Option<&std::sync::Arc<crate::aie::cipher::CellCipher>> {
+        match &self.next_air {
+            Some((_, cipher)) if self.dl_switched() => cipher.as_ref(),
+            _ => self.cipher.as_ref(),
+        }
     }
 
     fn main_carrier(&self) -> u16 {
@@ -213,10 +327,15 @@ impl UmacBs {
     /// Precomputed PDUs are passed to scheduler
     /// Needs to be re-invoked if any network parameter changes
     pub fn generate_precomps(config: &SharedConfig) -> PrecomputedUmacPdus {
-        let c = config.config();
+        Self::generate_precomps_for(config, &config.config())
+    }
+
+    /// The broadcast PDUs of config `c` (the cell's config, or the one a planned security change
+    /// switches to); `config` gives the run-time state.
+    fn generate_precomps_for(config: &SharedConfig, c: &tetra_config::bluestation::StackConfig) -> PrecomputedUmacPdus {
 
         // Security part of the broadcast (AIE service bit, extended services element).
-        let (aie_service, mut ext_services) = crate::aie::sysinfo_security(crate::aie::effective(&c));
+        let (aie_service, mut ext_services) = crate::aie::sysinfo_security(crate::aie::effective(c));
         // Advertise the WAP-IP / data-priority service to Openwave terminals when the packet-data
         // gateway is enabled: the MSB of the extended-services section_data (spec §6.3). Driven by
         // the single WAP master switch so the advertisement always matches the running gateway.
@@ -937,11 +1056,11 @@ impl UmacBs {
             return;
         }
 
-        // Schedule random-access acknowledgement only on signalling slots. A MAC-ACCESS
-        // received on an already active traffic timeslot is ordinary in-call signalling
-        // (FACCH/STCH LLC ACKs, short control PDUs), not a fresh random-access attempt.
-        // Marking those as RA causes the next stolen downlink MAC-RESOURCE to carry
-        // random_access_flag=true, which some radios reject during call setup.
+        // The common random-access acknowledgement below is for signalling slots only. On an
+        // already active traffic timeslot it is never queued here: a queued acknowledgement that
+        // misses its slot is remembered and makes the next stolen downlink MAC-RESOURCE carry
+        // random_access_flag=true, which some radios reject during call setup. A random access on
+        // the assigned channel is acknowledged further down, in a way that cannot outlive its slot.
         let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago.
         // A secondary carrier has no MCCH, so it carries no common control. The two carriers are
         // adjacent (25 kHz apart) and a single uplink burst leaks into both demodulators, so a
@@ -964,7 +1083,7 @@ impl UmacBs {
             self.scheduler_for_mut(carrier_num).dl_enqueue_random_access_ack(msg_dltime.t, addr);
         } else {
             tracing::trace!(
-                "rx_mac_access: suppressing random-access ack on active DL traffic ts {} for {}",
+                "rx_mac_access: no common random-access ack on active DL traffic ts {} for {}",
                 msg_dltime.t,
                 addr
             );
@@ -995,14 +1114,18 @@ impl UmacBs {
             }
         }
 
-        // A capacity request in a subslot of an active traffic timeslot that was not reserved for
-        // this radio is a random access on the assigned channel (clause 23.5.1). The radio repeats
-        // it until a MAC-RESOURCE with the random access flag answers it (clause 23.5.1.4.8); a
-        // listener sending an SDS in a call otherwise retried until it gave up and left the call.
-        // The flag goes only into the MAC-RESOURCE that carries the grant (see above for why it
-        // must not land on later in-call signalling).
-        let ra_on_assigned_channel = pdu.reservation_req.is_some()
-            && self.scheduler_for(carrier_num).circuit_is_active(Direction::Dl, msg_dltime.t)
+        // A MAC-ACCESS in a subslot of an active traffic timeslot that was not reserved for this
+        // radio is a random access on the assigned channel (clauses 23.5.1.4.12 and 23.5.1). The
+        // radio repeats it until a MAC-RESOURCE with the random access flag answers it (clause
+        // 23.5.1.4.8); a listener sending an SDS in a call otherwise retried until it gave up and
+        // left the call. This holds with or without a capacity request: a listener that only
+        // acknowledges a downlink message (a stand-alone BL-ACK) repeated it five times. The flag
+        // goes only into the MAC-RESOURCE that carries the grant, or into its own MAC-RESOURCE
+        // when there is no grant, and is dropped with it (see above for why it must not land on
+        // later in-call signalling). Reserved access (clause 23.5.2) is not acknowledged.
+        // The radio may be continuing an access it began on the MCCH and whose acknowledgement it
+        // missed because a channel allocation sent it here first (clause 23.5.1.4.11).
+        let ra_on_assigned_channel = self.scheduler_for(carrier_num).circuit_is_active(Direction::Dl, msg_dltime.t)
             && self.scheduler_for(carrier_num).ul_get_slot_owner(msg_dltime, prim.block_num) != Some(addr.ssi);
 
         // Handle reservation if present
@@ -1020,6 +1143,14 @@ impl UmacBs {
             } else {
                 tracing::warn!("rx_mac_access: No grant for reservation request {:?}", res_req);
             }
+        } else if ra_on_assigned_channel && self.scheduler_for(carrier_num).is_hangtime(msg_dltime.t) {
+            // Without a grant the acknowledgement is a MAC-RESOURCE of its own, which only goes
+            // out while the downlink of the call is in signalling mode (hangtime). With downlink
+            // traffic it would wait in the queue and reach the radio out of context, so there it
+            // is left out: the radio does not count traffic slots for its waiting time WT (clause
+            // 23.5.1.4.8) and repeats the access once the channel is available for control.
+            self.scheduler_for_mut(carrier_num)
+                .dl_enqueue_grant_random_access_ack(msg_dltime.t, addr);
         };
 
         // tracing::debug!("rx_mac_access: {}", prim.pdu.dump_bin_full(true));
@@ -1097,7 +1228,8 @@ impl UmacBs {
         if !encrypted || !matches!(addr.ssi_type, SsiType::Ssi | SsiType::Issi | SsiType::Gssi) {
             return Some(addr);
         }
-        let Some(cipher) = &self.cipher else {
+        let t = self.dltime.add_timeslots(-2);
+        let Some(cipher) = self.ul_cipher(t) else {
             tracing::warn!("UMAC: encrypted uplink PDU from ESI {} but this cell runs no encryption; dropping", addr.ssi);
             return None;
         };
@@ -1109,15 +1241,21 @@ impl UmacBs {
     /// groups are encrypted unless configured as clear groups; the broadcast address stays clear
     /// because class 1 radios share the cell (TS 100 392-7 clause 4.2.3.1 note 3).
     fn dl_encryption_mode(&self, addr: TetraAddress) -> u8 {
-        if self.cipher.is_none() {
+        if self.dl_cipher().is_none() {
             return 0;
         }
         let encrypted = match addr.ssi_type {
             SsiType::Issi | SsiType::Ssi => self.config.state_read().subscribers.encrypted(addr.ssi).unwrap_or(false),
             SsiType::Gssi if addr.ssi == 0xFF_FFFF => false,
             SsiType::Gssi => {
-                let cfg = self.config.config();
-                crate::aie::effective(&cfg).is_some_and(|aie| !aie.is_clear_group(addr.ssi))
+                // The clear groups of the settings in use on the next downlink slot.
+                if self.dl_switched() {
+                    let st = self.config.state_read();
+                    crate::aie::running(st.air_change.as_ref().and_then(|c| c.target.as_ref())).is_some_and(|aie| !aie.is_clear_group(addr.ssi))
+                } else {
+                    let cfg = self.config.config();
+                    crate::aie::effective(&cfg).is_some_and(|aie| !aie.is_clear_group(addr.ssi))
+                }
             }
             _ => false,
         };
@@ -1130,7 +1268,7 @@ impl UmacBs {
     /// A channel allocation sent encrypted (or clear) makes the allocated traffic timeslots carry
     /// an encrypted (or clear) call: on a class 2 cell every party of a call is in the same mode.
     fn note_traffic_encryption(&mut self, address: TetraAddress, chan_alloc: &tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq, encrypted: bool) {
-        if self.cipher.is_none() {
+        if self.dl_cipher().is_none() {
             return;
         }
         let carrier = chan_alloc.carrier.unwrap_or_else(|| self.main_carrier());
@@ -1152,7 +1290,7 @@ impl UmacBs {
     /// Decrypts the rest of an uplink block (from its position to its end) with the uplink key
     /// stream of timeslot `t`. False when the cell has no cipher.
     fn ul_decrypt(&self, pdu: &mut BitBuffer, carrier_num: u16, t: TdmaTime, kss_offset: usize, issi: u32) -> bool {
-        let Some(cipher) = &self.cipher else {
+        let Some(cipher) = self.ul_cipher(t) else {
             tracing::warn!("UMAC: encrypted uplink PDU but this cell runs no encryption; dropping");
             return false;
         };
@@ -1783,6 +1921,38 @@ impl UmacBs {
             };
 
             if let Some(ts) = traffic_ts {
+                // A channel that is being released out of hangtime is in signalling mode (TS 100
+                // 392-2 clause 19.4.4): the D-TX CEASED switched it there and nothing switched it
+                // back. Stealing only exists in traffic mode (clause 19.4.3.2), so the PDU goes
+                // out on the assigned channel as ordinary signalling (SCH/F). Sending it stolen
+                // put one traffic mode frame on a channel whose radios were in signalling mode.
+                if !cell_change && self.releasing_in_signalling_mode(requested_carrier, ts) {
+                    let encryption_mode = prim.air_interface_encryption.map(|v| (v != 0) as u8).unwrap_or_else(|| self.dl_encryption_mode(prim.main_address));
+                    let mut pdu = MacResource {
+                        fill_bits: false,
+                        pos_of_grant: 0,
+                        encryption_mode,
+                        random_access_flag: false,
+                        length_ind: 0,
+                        addr: Some(prim.main_address),
+                        event_label: None,
+                        usage_marker: None,
+                        power_control_element: None,
+                        slot_granting_element: None,
+                        chan_alloc_element: self.release_to_common_control(requested_carrier, ts, prim.main_address),
+                    };
+                    sdu.seek(0);
+                    pdu.update_len_and_fill_ind(sdu.get_len());
+                    tracing::info!(
+                        "rx_ul_tma_unitdata_req: carrier={} ts {} is released in signalling mode, PDU for {} goes out as signalling",
+                        requested_carrier,
+                        ts,
+                        prim.main_address
+                    );
+                    self.scheduler_for_mut(requested_carrier)
+                        .dl_enqueue_tma_on_assigned_channel(ts, pdu, sdu, prim.tx_reporter);
+                    return;
+                }
                 if self.scheduler_for(requested_carrier).circuit_is_active(Direction::Dl, ts) {
                     let has_pending_ra = self
                         .scheduler_for_mut(requested_carrier)
@@ -1799,7 +1969,8 @@ impl UmacBs {
                                 return;
                             }
                         },
-                        None => (None, None),
+                        // The D-RELEASE of a group call released while somebody talks.
+                        None => (None, self.release_to_common_control(requested_carrier, ts, prim.main_address)),
                     };
                     let encryption_mode = prim.air_interface_encryption.map(|v| (v != 0) as u8).unwrap_or_else(|| self.dl_encryption_mode(prim.main_address));
                     let mac_pdu = MacResource {
@@ -1970,6 +2141,38 @@ impl UmacBs {
         return;
     }
 
+    /// A speech frame of the radio talking on `ts` decoded at `rssi_dbfs`. The level a radio is
+    /// received at was reported to MM only from its random access, that is at the PTT press;
+    /// while it talks there is none. The frames of about one second (`TALKER_RSSI_FRAMES`) are
+    /// averaged and reported like a random access reading.
+    fn note_talker_rssi(&mut self, queue: &mut MessageQueue, carrier_num: u16, ts: u8, rssi_dbfs: f32) {
+        let key = (carrier_num, ts);
+        let Some(issi) = self.scheduler_for(carrier_num).tch_speaker(ts) else {
+            self.talker_rssi.remove(&key);
+            return;
+        };
+        if !rssi_dbfs.is_finite() {
+            return;
+        }
+        let acc = self.talker_rssi.entry(key).or_insert((issi, 0.0, 0));
+        if acc.0 != issi {
+            *acc = (issi, 0.0, 0);
+        }
+        acc.1 += rssi_dbfs as f64;
+        acc.2 += 1;
+        if acc.2 < TALKER_RSSI_FRAMES {
+            return;
+        }
+        let mean = (acc.1 / acc.2 as f64) as f32;
+        self.talker_rssi.remove(&key);
+        queue.push_back(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Umac,
+            dest: TetraEntity::Mm,
+            msg: SapMsgInner::MsRssiUpdate { issi, rssi_dbfs: mean },
+        });
+    }
+
     fn rx_tmd_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         tracing::trace!("rx_tmd_prim");
 
@@ -1999,6 +2202,7 @@ impl UmacBs {
             SapMsgInner::TmdCircuitDataInd(prim) => {
                 let carrier_num = prim.carrier_num;
                 let ts = prim.ts;
+                self.note_talker_rssi(queue, carrier_num, ts, prim.rssi_dbfs);
                 let mut data = prim.data;
 
                 if self.scheduler_for(carrier_num).tch_is_encrypted(ts)
@@ -2063,6 +2267,7 @@ impl UmacBs {
                                 carrier_num,
                                 ts,
                                 data: data.clone(),
+                                rssi_dbfs: f32::NEG_INFINITY,
                             }),
                         };
                         queue.push_back(msg);
@@ -2085,6 +2290,7 @@ impl UmacBs {
                                 carrier_num,
                                 ts,
                                 data: data.clone(),
+                                rssi_dbfs: f32::NEG_INFINITY,
                             }),
                         };
                         queue.push_back(msg);
@@ -2232,16 +2438,27 @@ impl UmacBs {
             // A close deferred by the previous call on this timeslot must not reach the circuit
             // we are about to create: the tick would tear the new one down and every DL voice
             // frame after that is dropped as "inactive circuit" for the rest of the call.
-            self.cancel_pending_circuit_close(carrier_num, ts, d);
+            let close_was_deferred = self.cancel_pending_circuit_close(carrier_num, ts, d);
 
             // See if pre-existing circuit somehow needs to be closed
             if self.scheduler_for(carrier_num).circuit_is_active(d, ts) {
-                tracing::warn!(
-                    "rx_control_circuit_open: Circuit already exists for {:?} carrier={} ts={}, closing first",
-                    d,
-                    carrier_num,
-                    ts
-                );
+                if close_was_deferred {
+                    // The previous call on this timeslot ended and its close was still waiting for
+                    // queued FACCH/STCH to drain: the new call takes the slot over, as intended.
+                    tracing::debug!(
+                        "rx_control_circuit_open: replacing the ended call's circuit for {:?} carrier={} ts={}",
+                        d,
+                        carrier_num,
+                        ts
+                    );
+                } else {
+                    tracing::warn!(
+                        "rx_control_circuit_open: Circuit already exists for {:?} carrier={} ts={}, closing first",
+                        d,
+                        carrier_num,
+                        ts
+                    );
+                }
                 self.scheduler_for_mut(carrier_num).close_circuit(d, ts);
             }
 
@@ -2317,15 +2534,16 @@ impl UmacBs {
 
     /// Drop a deferred close queued for an earlier incarnation of this carrier/timeslot.
     /// Only the direction being reopened is cleared -- a close still pending for the other
-    /// direction refers to a circuit nobody recreated and must still run.
-    fn cancel_pending_circuit_close(&mut self, carrier_num: u16, ts: u8, dir: Direction) {
+    /// direction refers to a circuit nobody recreated and must still run. Returns whether a close
+    /// was pending for this direction.
+    fn cancel_pending_circuit_close(&mut self, carrier_num: u16, ts: u8, dir: Direction) -> bool {
         let Some(pending) = self.pending_circuit_closes.get_mut(&(carrier_num, ts)) else {
-            return;
+            return false;
         };
         let was_pending = match dir {
             Direction::Dl => std::mem::take(&mut pending.dl),
             Direction::Ul => std::mem::take(&mut pending.ul),
-            _ => return,
+            _ => return false,
         };
         let drained = !pending.dl && !pending.ul;
         if drained {
@@ -2339,6 +2557,7 @@ impl UmacBs {
                 ts
             );
         }
+        was_pending
     }
 
     fn close_circuit_now(&mut self, dir: Direction, carrier_num: u16, ts: u8) {
@@ -2384,10 +2603,55 @@ impl UmacBs {
         }
     }
 
+    /// The downlink of this traffic channel is waiting to be closed and is still in signalling
+    /// mode, i.e. the call is released out of its hangtime.
+    fn releasing_in_signalling_mode(&self, carrier_num: u16, ts: u8) -> bool {
+        (2..=4).contains(&ts)
+            && self.pending_circuit_closes.get(&(carrier_num, ts)).is_some_and(|pending| pending.dl)
+            && self.scheduler_for(carrier_num).in_signalling_mode(ts)
+    }
+
+    /// Channel allocation that goes with the D-RELEASE of a group call on its traffic channel:
+    /// "timeslot assigned" 0000 sends the radios to their common control channel (TS 100 392-2
+    /// clauses 21.5.2 and 23.5.4.3.2). The PDU carries a TM-SDU, so the MS-MAC asks the CC,
+    /// which accepts the change for a D-RELEASE (clauses 23.5.4.2.3 a) 2) and 14.5.2.3). A
+    /// Motorola MTP700 that got the D-RELEASE without it showed "no service" 10 s later. The
+    /// text gives no values for the other elements in this case: both directions, no monitoring
+    /// pattern.
+    ///
+    /// A group addressed PDU for a traffic channel whose close is pending is that D-RELEASE:
+    /// the CMCE closes the channel and sends nothing else on it.
+    fn release_to_common_control(&self, carrier_num: u16, ts: u8, addr: TetraAddress) -> Option<ChanAllocElement> {
+        let releasing = self.pending_circuit_closes.get(&(carrier_num, ts)).is_some_and(|pending| pending.dl);
+        (releasing && addr.ssi_type == SsiType::Gssi).then(|| ChanAllocElement {
+            alloc_type: ChanAllocType::Replace,
+            ts_assigned: [false; 4],
+            ul_dl_assigned: UlDlAssignment::Both,
+            clch_permission: false,
+            cell_change_flag: false,
+            carrier_num,
+            ext: None,
+            mon_pattern: 0,
+            frame18_mon_pattern: Some(0),
+        })
+    }
+
     fn process_pending_circuit_closes(&mut self) {
         for (carrier_num, ts) in self.pending_circuit_closes.keys().copied().collect::<Vec<_>>() {
             let pending = self.pending_circuit_closes[&(carrier_num, ts)];
             if !pending.dl && !pending.ul {
+                continue;
+            }
+
+            // Signalling queued for a channel released in signalling mode (the D-RELEASE) goes
+            // out before the channel is closed.
+            if self.scheduler_for(carrier_num).in_signalling_mode(ts)
+                && self.scheduler_for(carrier_num).has_pending_signalling(ts)
+                && pending.waited < CIRCUIT_CLOSE_MAX_WAIT_TIMESLOTS
+            {
+                if let Some(pending) = self.pending_circuit_closes.get_mut(&(carrier_num, ts)) {
+                    pending.waited += 1;
+                }
                 continue;
             }
 
@@ -2437,7 +2701,10 @@ impl UmacBs {
                     .is_some_and(|t| t.age(self.dltime) > ul_inactivity_timeslots);
 
                 if timed_out {
-                    tracing::warn!(
+                    // Not a warning here: a stray uplink frame decoded during a network talker's
+                    // over ends up here too, and CMCE ignores it. CMCE warns when a local talker
+                    // is really gone and it acts on it.
+                    tracing::debug!(
                         "UL inactivity timeout on carrier={} ts={}, sending notification to CMCE",
                         carrier_num,
                         ts
@@ -2578,7 +2845,13 @@ impl UmacBs {
                 self.hangtime_ul_watch.remove(&(carrier_num, ts));
             }
             CallControl::CallEnded { carrier_num, ts, .. } => {
-                self.scheduler_for_mut(carrier_num).set_hangtime(ts, false);
+                // A call released out of its hangtime keeps the channel in signalling mode until
+                // the deferred close has run: the D-RELEASE still has to go out on it, and a
+                // return to traffic mode needs a CC message (TS 100 392-2 clause 19.4.4). Closing
+                // the circuit ends the hangtime.
+                if !self.releasing_in_signalling_mode(carrier_num, ts) {
+                    self.scheduler_for_mut(carrier_num).set_hangtime(ts, false);
+                }
                 self.scheduler_for_mut(carrier_num).set_force_ul_traffic_decode(ts, false);
                 self.last_ul_voice.remove(&(carrier_num, ts));
                 self.ul_signal_owner.remove(&(carrier_num, ts));
@@ -2674,6 +2947,8 @@ impl TetraEntityTrait for UmacBs {
 
     fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
         self.dltime = ts;
+        self.refresh_config();
+        self.follow_air_change();
         self.refresh_system_wide_services();
 
         // Expire stale uplink reassembly contexts. Without this the defrag map only ever
@@ -2754,4 +3029,66 @@ fn pack_ul_acelp_bits(bits: &[u8]) -> Option<Vec<u8>> {
         out.push(byte);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod live_carrier_tests {
+    use super::*;
+
+    /// A live carrier change: the secondary carrier's scheduler sends on the new number, the main
+    /// carrier comes with the rebuilt broadcast PDUs.
+    #[test]
+    fn the_secondary_scheduler_follows_a_live_carrier_change() {
+        let mut cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../example_config/config.toml")).unwrap();
+        let dual = |cfg: &mut tetra_config::bluestation::StackConfig, main: u16| {
+            cfg.cell.main_carrier = main;
+            cfg.cell.secondary_carrier = Some(main + 1);
+            let carriers = cfg.bs_phase_mod_carriers().unwrap();
+            let s = cfg.phy_io.soapysdr.as_mut().unwrap();
+            s.fs = Some(1_000_000.0);
+            s.dl_freq = carriers[0].1 as f64;
+            s.ul_freq = carriers[0].2 as f64;
+            s.tx_center_freq = Some((carriers[0].1 as f64 + carriers[1].1 as f64) / 2.0);
+            s.rx_center_freq = Some((carriers[0].2 as f64 + carriers[1].2 as f64) / 2.0);
+        };
+        let main = cfg.cell.main_carrier;
+        dual(&mut cfg, main);
+        let shared = SharedConfig::from_parts(cfg.clone(), None);
+        let mut umac = UmacBs::new(shared.clone(), None);
+        dual(&mut cfg, main + 4);
+        shared.replace_config(cfg.clone()).unwrap();
+        umac.refresh_config();
+        assert_eq!(umac.secondary_channel_schedulers[0].carrier_num(), cfg.cell.main_carrier + 1);
+        assert_eq!(umac.main_carrier(), cfg.cell.main_carrier);
+    }
+
+    /// An announced security change: the downlink switches on its slot, the uplink two slots
+    /// later (EN 300 392-7 clause 4.5.5.4); the commit replaces the plan with the config.
+    #[test]
+    fn an_announced_security_change_switches_the_uplink_two_slots_after_the_downlink() {
+        let cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../example_config/config.toml")).unwrap();
+        assert!(crate::aie::effective(&cfg).is_none(), "example config runs class 1");
+        let shared = SharedConfig::from_parts(cfg.clone(), None);
+        let mut umac = UmacBs::new(shared.clone(), None);
+        let aie = tetra_config::bluestation::CfgAie {
+            class3: None, enabled: true, ksg: 1, sckn: 2, sck: tetra_config::bluestation::CipherKey([5; 10]), sck_vn: 6, clear_groups: Vec::new(),
+        };
+        let at = TdmaTime { t: 1, f: 1, m: 20, h: 3 };
+        shared.state_write().air_change = Some(tetra_config::bluestation::AirChange { target: Some(aie.clone()), lead_secs: 5, at: Some(at) });
+        umac.dltime = at.add_timeslots(-100);
+        umac.follow_air_change();
+        assert!(umac.ul_cipher(at.add_timeslots(1)).is_none(), "uplink still class 1 on the slot after the switch");
+        assert!(umac.ul_cipher(at.add_timeslots(2)).is_some(), "uplink class 2 two slots after");
+        assert!(umac.dl_cipher().is_none());
+        umac.dltime = at.add_timeslots(-(crate::umac::subcomp::bs_sched::MACSCHED_TX_AHEAD as i32));
+        assert!(umac.dl_cipher().is_some(), "the downlink slot built next is the announced one");
+
+        let mut committed = cfg;
+        committed.security.aie = Some(aie);
+        shared.state_write().air_change = None;
+        shared.replace_config(committed).unwrap();
+        umac.refresh_config();
+        umac.follow_air_change();
+        assert!(umac.next_air.is_none() && umac.cipher.is_some());
+    }
 }
