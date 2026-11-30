@@ -405,6 +405,17 @@ impl BrewEntity {
                 .is_some_and(|d| d.read().expect("site directory").location(issi).is_some())
     }
 
+    /// True if `gssi` is a talkgroup with members on this stack or, in a multi-cell site, on any
+    /// of its cells, and network traffic for it is admitted here (not a local-only range).
+    fn has_group_members_on_site(&self, gssi: u32) -> bool {
+        super::is_brew_inbound_allowed(&self.config, gssi)
+            && (self.config.state_read().subscribers.has_group_members(gssi)
+                || self
+                    .site_directory
+                    .as_ref()
+                    .is_some_and(|d| !d.read().expect("site directory").group_cells(gssi).is_empty()))
+    }
+
     /// Process pending events from the worker thread, at most MAX_EVENTS_PER_TICK of them.
     fn process_events(&mut self, queue: &mut MessageQueue) {
         let mut processed = 0usize;
@@ -2910,10 +2921,11 @@ impl BrewEntity {
             data.len()
         );
 
-        // Only forward and acknowledge if destination ISSI is locally registered
-        if !self.is_registered_on_site(destination) {
+        // Only forward and acknowledge if the destination is a radio registered here or a
+        // talkgroup with members here (CMCE delivers both, see `rx_sds_from_brew`).
+        if !self.is_registered_on_site(destination) && !self.has_group_members_on_site(destination) {
             tracing::warn!(
-                "BrewEntity: SDS dest ISSI {} not registered, dropping (no report sent) uuid={}",
+                "BrewEntity: SDS dest SSI {} is neither a registered ISSI nor a group with members, dropping (no report sent) uuid={}",
                 destination,
                 uuid
             );
