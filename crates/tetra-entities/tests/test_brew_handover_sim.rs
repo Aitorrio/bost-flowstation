@@ -24,6 +24,7 @@ use tetra_core::{BitBuffer, CellId, Sap, SsiType, TdmaTime, TetraAddress};
 use tetra_entities::cmce::cmce_bs::CmceBs;
 use tetra_entities::net_brew::entity::BrewEntity;
 use tetra_entities::net_dashboard::DashboardServer;
+use tetra_entities::net_brew::BREW_EXT_GROUP_SDS;
 use tetra_entities::net_brew::protocol::*;
 use tetra_entities::net_site::{SharedDirectory, SiteSwitch, site_links};
 use tetra_entities::net_telemetry::{TelemetrySource, telemetry_channel};
@@ -35,7 +36,7 @@ use tetra_pdus::cmce::enums::{
 use tetra_pdus::cmce::fields::basic_service_information::BasicServiceInformation;
 use tetra_pdus::cmce::pdus::{
     d_call_restore::DCallRestore, d_connect::DConnect, d_info::DInfo, d_setup::DSetup, u_call_restore::UCallRestore, u_connect::UConnect,
-    u_disconnect::UDisconnect, u_setup::USetup, u_tx_ceased::UTxCeased, u_tx_demand::UTxDemand,
+    u_disconnect::UDisconnect, u_sds_data::USdsData, u_setup::USetup, u_tx_ceased::UTxCeased, u_tx_demand::UTxDemand,
 };
 use tetra_pdus::mle::enums::mle_protocol_discriminator::MleProtocolDiscriminator;
 use tetra_pdus::mle::pdus::{u_prepare::UPrepare, u_restore::URestore};
@@ -46,7 +47,7 @@ use tetra_pdus::mm::fields::group_identity_uplink::GroupIdentityUplink;
 use tetra_pdus::mm::pdus::u_attach_detach_group_identity::UAttachDetachGroupIdentity;
 use tetra_pdus::mm::pdus::u_location_update_demand::ULocationUpdateDemand;
 use tetra_saps::control::call_control::CallControl;
-use tetra_saps::control::enums::{circuit_mode_type::CircuitModeType, communication_type::CommunicationType};
+use tetra_saps::control::enums::{circuit_mode_type::CircuitModeType, communication_type::CommunicationType, sds_user_data::SdsUserData};
 use tetra_saps::sapmsg::{SapMsg, SapMsgInner};
 use tetra_saps::tla::{TlaTlDataIndBl, TlaTlDataReqBl};
 use tetra_saps::tmd::TmdCircuitDataInd;
@@ -187,6 +188,15 @@ struct Relay {
     handoffs: HashMap<(usize, u32), (usize, u32)>,
     /// Every SERVICE_CALL_HANDOFF answer: (station, issi, call)
     handoff_answers: Vec<(usize, u32, Option<Uuid>)>,
+    /// SDS headers (SHORT_TRANSFER) whose SDS_TRANSFER has not come yet: session -> (source,
+    /// destination, the header as sent)
+    sds_open: HashMap<Uuid, (u32, u32, Vec<u8>)>,
+    /// Every SDS a station sent to the network: (station, source, destination)
+    sds_up: Vec<(usize, u32, u32)>,
+    /// Every SDS the relay passed on: (station it went to, destination)
+    sds_down: Vec<(usize, u32)>,
+    /// Every SDS_REPORT a station sent: (station, session, status)
+    sds_reports: Vec<(usize, Uuid, u8)>,
 }
 
 impl Relay {
@@ -230,6 +240,9 @@ impl Relay {
                 _ => {}
             },
             Ok(BrewMessage::CallControl(cc)) => match cc.payload {
+                BrewCallPayload::ShortTransfer { source, destination } => {
+                    self.sds_open.insert(cc.identifier, (source, destination, data.to_vec()));
+                }
                 BrewCallPayload::GroupTransmission(gt) if cc.call_state == CALL_STATE_GROUP_TX => {
                     // brew-server: one over per group; another station's over keeps the floor.
                     if self.calls.iter().any(|(id, c)| *id != cc.identifier && c.gssi == gt.destination && c.owner != from) {
@@ -295,6 +308,22 @@ impl Relay {
                 }
                 _ => {}
             },
+            // brew-server: an SDS goes to the station of the destination ISSI and to every
+            // station with a radio of the destination group, never back to the sender.
+            Ok(BrewMessage::Frame(frame)) if frame.frame_type == FRAME_TYPE_SDS_TRANSFER => {
+                let Some((source, destination, header)) = self.sds_open.remove(&frame.identifier) else { return };
+                self.sds_up.push((from, source, destination));
+                for to in self.sds_targets(destination) {
+                    if to != from {
+                        send(to, &header);
+                        send(to, data);
+                        self.sds_down.push((to, destination));
+                    }
+                }
+            }
+            Ok(BrewMessage::Frame(frame)) if frame.frame_type == FRAME_TYPE_SDS_REPORT => {
+                self.sds_reports.push((from, frame.identifier, frame.data.first().copied().unwrap_or(u8::MAX)));
+            }
             Ok(BrewMessage::Frame(frame)) => {
                 if self.private.get(&frame.identifier).is_some_and(|c| c.owner == from) {
                     self.voice_up.push((from, frame.identifier));
@@ -452,6 +481,28 @@ impl Relay {
     }
 
     /// brew-server late entry: a station that gains a radio of a running call's group gets the call.
+    /// Stations an SDS for `destination` goes to: where that ISSI is registered, and where radios
+    /// of that group are.
+    fn sds_targets(&self, destination: u32) -> Vec<usize> {
+        let mut targets: Vec<usize> = self
+            .location
+            .iter()
+            .filter(|(issi, _)| **issi == destination || self.groups.get(*issi).is_some_and(|g| g.contains(&destination)))
+            .map(|(_, station)| *station)
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
+    /// An SDS from a party behind the server (an app, a gateway) to `station`.
+    fn send_sds(&mut self, id: Uuid, source: u32, destination: u32, payload: &[u8], station: usize, wires: &[Arc<Mutex<Wire>>]) {
+        let mut wire = wires[station].lock().unwrap();
+        wire.to_station.push_back(build_short_transfer(&id, source, destination));
+        wire.to_station.push_back(build_sds_frame(&id, payload.len() as u16 * 8, payload));
+        self.sds_down.push((station, destination));
+    }
+
     fn late_entry(&mut self, issi: u32, station: usize, send: &impl Fn(usize, &[u8])) {
         let groups = self.groups.get(&issi).cloned().unwrap_or_default();
         for call in self.calls.values_mut() {
@@ -2502,13 +2553,16 @@ fn multi_cell_sim_with(
         extensions: extensions.iter().map(|e| e.to_string()).collect(),
         connected: false,
     };
-    let brew = BrewEntity::new(primary.get_shared_config(), transport);
+    // As `bluestation-bs` wires it: the Brew entity reads the site directory the switch keeps.
+    let directory = SharedDirectory::default();
+    let mut brew = BrewEntity::new(primary.get_shared_config(), transport);
+    brew.set_site_directory(directory.clone());
     let switch = SiteSwitch::new(
         Box::new(brew),
         primary.get_shared_config(),
         vec![(CellId(1), sibling.get_shared_config())],
         ports,
-        SharedDirectory::default(),
+        directory,
     );
     primary.register_entity(switch);
 
@@ -3428,4 +3482,213 @@ fn sim_ten_stations_25_radios_second_sdr_switched_off_and_on_in_one_location_are
 #[test]
 fn sim_ten_stations_25_radios_second_sdr_switched_off_and_on_with_own_location_areas() {
     switching_the_second_sdr_off_and_on(11);
+}
+
+// ─── SDS between stations (`group-sds`) ─────────────────────────────────────────────────────────
+
+/// A text SDS as the radio sends it: SDS-TL SDS-TRANSFER with protocol identifier 0x82 (text
+/// messaging, TS 100 392-2 table 29.21), Latin-1 (text coding scheme 0x01, table 29.29).
+fn text_sds(reference: u8, text: &str) -> Vec<u8> {
+    let mut data = vec![0x82, 0x00, reference, 0x01];
+    data.extend_from_slice(text.as_bytes());
+    data
+}
+
+fn u_sds_data(issi: u32, dest_ssi: u32, payload: &[u8]) -> SapMsg {
+    let pdu = USdsData {
+        area_selection: 0,
+        called_party_type_identifier: PartyTypeIdentifier::Ssi,
+        called_party_short_number_address: None,
+        called_party_ssi: Some(dest_ssi as u64),
+        called_party_extension: None,
+        user_defined_data: SdsUserData::Type4(payload.len() as u16 * 8, payload.to_vec()),
+        external_subscriber_number: None,
+        dm_ms_address: None,
+    };
+    uplink(issi, MleProtocolDiscriminator::Cmce, |b| pdu.to_bitbuf(b).unwrap())
+}
+
+fn bits_of(payload: &[u8]) -> String {
+    payload.iter().map(|b| format!("{b:08b}")).collect()
+}
+
+/// D-SDS-DATA PDUs carrying `payload` that a station sent on air to `ssi`.
+fn sds_on_air(air: &[SapMsg], ssi: u32, payload: &[u8]) -> usize {
+    let wanted = bits_of(payload);
+    air_to(air, ssi)
+        .iter()
+        .filter(|bits| {
+            bits.strip_prefix(PD_CMCE)
+                .is_some_and(|rest| BitBuffer::from_bitstr(rest).peek_bits(5) == Some(CmcePduTypeDl::DSdsData.into_raw()) && rest.contains(&wanted))
+        })
+        .count()
+}
+
+/// Radio n of the SDS sims is on station `(n + n / 5) % 10` in group `GROUPS[n % 5]`: every group
+/// has six radios on five stations, and five stations have none of it.
+fn sds_radio(n: u32) -> (u32, usize, u32) {
+    (FIRST_ISSI + 2000 + n, ((n + n / 5) % 10) as usize, GROUPS[(n % 5) as usize])
+}
+
+fn sds_sim(extensions: &[&str]) -> Sim {
+    let las: Vec<u16> = (1..=STATIONS as u16).collect();
+    let mut sim = Sim::new(&las, extensions);
+    for n in 0..RADIOS {
+        let (issi, station, gssi) = sds_radio(n);
+        sim.register(station, issi, LocationUpdateType::RoamingLocationUpdating, &[gssi]);
+    }
+    sim.steps(50);
+    sim.clear_air();
+    sim
+}
+
+fn stations_of(gssi: u32) -> Vec<usize> {
+    let mut stations: Vec<usize> = (0..RADIOS).map(sds_radio).filter(|r| r.2 == gssi).map(|r| r.1).collect();
+    stations.sort_unstable();
+    stations.dedup();
+    stations
+}
+
+/// Ten stations, thirty radios, a server that offers `group-sds`: a text SDS to a talkgroup is
+/// delivered on the sender's station and reaches the group's radios on every other station, once
+/// each; stations without a radio of the group stay silent. Individual SDS and SDS from a party
+/// behind the server (a gateway) keep working, and an SDS for a group nobody is in here is
+/// dropped without a report.
+#[test]
+fn sim_ten_stations_thirty_radios_group_sds_reaches_every_station() {
+    let mut extensions = EXTENSIONS.to_vec();
+    extensions.push(BREW_EXT_GROUP_SDS);
+    let mut sim = sds_sim(&extensions);
+
+    // 1. Every radio sends one text SDS to its talkgroup.
+    for n in 0..RADIOS {
+        let (issi, home, gssi) = sds_radio(n);
+        let members = stations_of(gssi);
+        assert_eq!(members.len(), 5);
+        let payload = text_sds(n as u8 + 1, &format!("group text {n}"));
+        let (up, reports) = (sim.relay.sds_up.len(), sim.relay.sds_reports.len());
+        sim.submit(home, u_sds_data(issi, gssi, &payload));
+        sim.run_until(&format!("the other stations of {gssi} reported ISSI {issi}'s SDS"), |s| s.relay.sds_reports.len() == reports + 4);
+        sim.steps(60);
+        assert_eq!(&sim.relay.sds_up[up..], &[(home, issi, gssi)], "sent to the network exactly once");
+        assert_eq!(sim.relay.sds_reports.len(), reports + 4, "one report per other station");
+        assert!(sim.relay.sds_reports[reports..].iter().all(|(st, _, status)| *st != home && *status == 0));
+        for st in 0..STATIONS {
+            let expected = usize::from(members.contains(&st));
+            assert_eq!(sds_on_air(&sim.stations[st].air, gssi, &payload), expected, "ISSI {issi} to {gssi}: station {st}");
+        }
+        sim.clear_air();
+    }
+    assert_eq!(sim.relay.sds_up.len(), RADIOS as usize);
+
+    // 2. Individual SDS: to a radio on another station (over the network, one report) and to
+    //    one on the same station (stays there).
+    let (a, a_home, _) = sds_radio(0);
+    let (b, b_home, _) = sds_radio(7);
+    let (c, c_home, _) = sds_radio(25);
+    assert!(a_home != b_home && a_home == c_home);
+    let payload = text_sds(40, "to one radio");
+    let (up, reports) = (sim.relay.sds_up.len(), sim.relay.sds_reports.len());
+    sim.submit(a_home, u_sds_data(a, b, &payload));
+    sim.run_until("station of b reported the SDS", |s| s.relay.sds_reports.len() == reports + 1);
+    assert_eq!(sds_on_air(&sim.stations[b_home].air, b, &payload), 1);
+    sim.submit(a_home, u_sds_data(a, c, &payload));
+    sim.run_until("the SDS for c is on air", |s| sds_on_air(&s.stations[a_home].air, c, &payload) == 1);
+    sim.steps(60);
+    assert_eq!(sim.relay.sds_up.len(), up + 1, "the local one never left the station");
+    sim.clear_air();
+
+    // 3. From a gateway behind the server to a talkgroup: every station with members sends it
+    //    and reports; a station without members drops it without a report.
+    let gateway = 9001;
+    let gssi = GROUPS[2];
+    let payload = text_sds(41, "from the gateway");
+    let reports = sim.relay.sds_reports.len();
+    for st in 0..STATIONS {
+        sim.relay.send_sds(Uuid::from_u128(0x5D5_0000 + st as u128), gateway, gssi, &payload, st, &sim.wires);
+    }
+    sim.run_until("the member stations reported the gateway's SDS", |s| s.relay.sds_reports.len() == reports + 5);
+    sim.steps(60);
+    let members = stations_of(gssi);
+    for st in 0..STATIONS {
+        let expected = usize::from(members.contains(&st));
+        assert_eq!(sds_on_air(&sim.stations[st].air, gssi, &payload), expected, "gateway to {gssi}: station {st}");
+        let reported = sim.relay.sds_reports[reports..].iter().filter(|(from, _, _)| *from == st).count();
+        assert_eq!(reported, expected, "report from station {st}");
+    }
+    assert_eq!(sim.relay.sds_up.len(), up + 1, "nothing from the network is sent back to it");
+}
+
+/// The same network without `group-sds` (an older brew-server, TetraPack): the stations send
+/// what they always sent. A group SDS stays on the sender's station while the group has radios
+/// there; individual SDS still cross.
+#[test]
+fn sim_ten_stations_thirty_radios_without_group_sds_nothing_new_is_sent() {
+    let mut sim = sds_sim(&EXTENSIONS);
+    for n in 0..RADIOS {
+        let (issi, home, gssi) = sds_radio(n);
+        let payload = text_sds(n as u8 + 1, &format!("group text {n}"));
+        sim.submit(home, u_sds_data(issi, gssi, &payload));
+        sim.run_until(&format!("ISSI {issi}'s SDS is on air at home"), |s| sds_on_air(&s.stations[home].air, gssi, &payload) == 1);
+        sim.steps(60);
+        for st in (0..STATIONS).filter(|st| *st != home) {
+            assert_eq!(sds_on_air(&sim.stations[st].air, gssi, &payload), 0, "station {st}");
+        }
+        sim.clear_air();
+    }
+    assert!(sim.relay.sds_up.is_empty(), "no group SDS reached the network: {:?}", sim.relay.sds_up);
+    assert!(sim.relay.sds_reports.is_empty());
+
+    let (a, a_home, _) = sds_radio(0);
+    let (b, b_home, _) = sds_radio(7);
+    let payload = text_sds(40, "to one radio");
+    sim.submit(a_home, u_sds_data(a, b, &payload));
+    sim.run_until("station of b reported the SDS", |s| s.relay.sds_reports.len() == 1);
+    assert_eq!(sds_on_air(&sim.stations[b_home].air, b, &payload), 1);
+    assert_eq!(sim.relay.sds_up, vec![(a_home, a, b)]);
+}
+
+/// A station with two cells among nine others: a group SDS from a radio on the second cell
+/// reaches the group's radios on the first cell and on the other stations, and goes to the
+/// network once; one from the network for a group whose only radios here are on the second cell
+/// is sent there and reported.
+#[test]
+fn sim_multi_cell_station_group_sds_with_other_stations() {
+    let mut extensions = EXTENSIONS.to_vec();
+    extensions.push(BREW_EXT_GROUP_SDS);
+    let mut sim = multi_cell_sim(11, &extensions);
+    let radio = |n: u32| FIRST_ISSI + 2100 + n;
+    let (both, second_only) = (GROUPS[0], GROUPS[1]);
+    register_on_cell(&mut sim, 0, radio(0), LocationUpdateType::RoamingLocationUpdating, &[both]);
+    register_on_cell(&mut sim, SIBLING, radio(1), LocationUpdateType::RoamingLocationUpdating, &[both, second_only]);
+    for n in 2..26 {
+        let station = 1 + (n as usize % 9);
+        let gssi = if n % 2 == 0 { both } else { GROUPS[2] };
+        register_on_cell(&mut sim, station, radio(n), LocationUpdateType::RoamingLocationUpdating, &[gssi]);
+    }
+    sim.steps(50);
+    sim.clear_air();
+    let others: Vec<usize> = (2..26u32).filter(|n| n % 2 == 0).map(|n| 1 + (n as usize % 9)).collect();
+
+    let payload = text_sds(1, "from the second cell");
+    let others_count = { let mut o = others.clone(); o.sort_unstable(); o.dedup(); o.len() };
+    sim.submit(SIBLING, u_sds_data(radio(1), both, &payload));
+    sim.run_until("the other stations reported the SDS", |s| s.relay.sds_reports.len() == others_count);
+    sim.steps(60);
+    assert_eq!(sim.relay.sds_up, vec![(0, radio(1), both)], "to the network once");
+    assert_eq!(sds_on_air(&sim.stations[SIBLING].air, both, &payload), 1);
+    assert_eq!(sds_on_air(&sim.stations[0].air, both, &payload), 1, "the first cell has a radio of the group");
+    for st in 1..STATIONS {
+        assert_eq!(sds_on_air(&sim.stations[st].air, both, &payload), usize::from(others.contains(&st)), "station {st}");
+    }
+    sim.clear_air();
+
+    let payload = text_sds(2, "for the second cell");
+    let reports = sim.relay.sds_reports.len();
+    sim.relay.send_sds(Uuid::from_u128(0x5D5_1000), 9001, second_only, &payload, 0, &sim.wires);
+    sim.run_until("the multi-cell station reported the SDS", |s| s.relay.sds_reports.len() == reports + 1);
+    sim.steps(60);
+    assert_eq!(sds_on_air(&sim.stations[SIBLING].air, second_only, &payload), 1);
+    assert_eq!(sds_on_air(&sim.stations[0].air, second_only, &payload), 0, "no radio of the group on the first cell");
+    assert_eq!(sim.relay.sds_up.len(), 1, "not sent back to the network");
 }

@@ -312,6 +312,10 @@ fn bts_info_message(config: &StackConfig, server_extensions: &[String]) -> Optio
     if server_extensions.iter().any(|e| e == BREW_EXT_GROUP_ACCESS) {
         capabilities.push(BREW_EXT_GROUP_ACCESS);
     }
+    // Group SDS to and from the server: named so the server can show which stations take them.
+    if server_extensions.iter().any(|e| e == net_brew::BREW_EXT_GROUP_SDS) {
+        capabilities.push(net_brew::BREW_EXT_GROUP_SDS);
+    }
     // Radios of other networks by migration (Multi Network, server mode).
     if config.mni_enabled() && server_extensions.iter().any(|e| e == BREW_EXT_MNI) {
         capabilities.push(BREW_EXT_MNI);
@@ -2661,6 +2665,15 @@ password = "x"
         plain.transport.connect().unwrap();
         plain.handle_incoming_binary(&group_access(ACCESS));
         assert!(plain.config.state_read().brew_group_access.is_empty(), "not offered: ignored");
+    }
+
+    #[test]
+    fn group_sds_is_named_in_the_capabilities_where_offered() {
+        let offered = ["bts-info".to_string(), net_brew::BREW_EXT_GROUP_SDS.to_string()];
+        let msg = json_of(&bts_info_message(&config("").config(), &offered).unwrap());
+        assert_eq!(msg["capabilities"], serde_json::json!(["group-sds"]));
+        let msg = json_of(&bts_info_message(&config("").config(), &["bts-info".to_string()]).unwrap());
+        assert_eq!(msg["capabilities"], serde_json::json!([]), "a plain server hears nothing new");
     }
 
     // ── Handover messages (target side) ──

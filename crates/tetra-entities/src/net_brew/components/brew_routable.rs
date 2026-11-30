@@ -18,6 +18,22 @@ pub fn feature_sds_enabled(config: &SharedConfig) -> bool {
     config.config().brew.as_ref().map_or(false, |brew| brew.feature_sds_enabled)
 }
 
+/// Brew extension a server offers (`X-Brew-Extensions`) when it passes an SDS addressed to a
+/// talkgroup on to every other station that has members of it. It has no message of its own: the
+/// SDS travels as the usual `SHORT_TRANSFER` + `SDS_TRANSFER`. Only towards such a server does a
+/// station also send the network a group SDS that it delivered to its own members; any other
+/// server keeps getting what it always got.
+pub const BREW_EXT_GROUP_SDS: &str = "group-sds";
+
+/// True when a group SDS from a local radio also goes to the network although the group has
+/// members here: SDS over Brew is on, the group is routed to Brew, and the server offered
+/// [`BREW_EXT_GROUP_SDS`] on this connection.
+pub fn group_sds_to_network(config: &SharedConfig, gssi: u32) -> bool {
+    feature_sds_enabled(config)
+        && is_brew_gssi_routable(config, gssi)
+        && config.state_read().brew_server_extensions.iter().any(|e| e == BREW_EXT_GROUP_SDS)
+}
+
 /// Destination ISSI for sniff-forwarding UL LIP to Brew, when that feature is enabled.
 /// `None` when Brew is off, the toggle is off, or the ISSI is unset/invalid.
 #[inline]
