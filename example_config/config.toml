@@ -223,13 +223,16 @@ voice_service = true
 # remains registered throughout the response grace; unanswered checks mark it
 # unavailable in the dashboard/Brew while retaining its affiliations for return.
 # Explicit U-ITSI-DETACH is processed immediately, independently of these timers.
-# 0 disables the additional check and preserves T351-only behaviour.
-# Default: 30; non-zero range: 5–3600 seconds.
-# presence_check_secs = 30
+# Off by default (0, T351-only behaviour); non-zero range: 5–3600 seconds.
+# It can cause problems: at every check some radios show a short loss of signal or
+# register anew (reported with Hytera Z1p and Motorola MTP3350). Leave it off if
+# radios behave like that. Also on the dashboard: Config (cell timers) and Infrastructure.
+# presence_check_secs = 0
 # Response grace after MAC transmits a check. Default: 30; range: 10–300 seconds.
 # presence_response_secs = 30
 # Example for a controlled small-cell test: presence_check_secs = 30 and
 # presence_response_secs = 30 (~60 seconds plus scheduling, not instant RF-loss detection).
+# The response grace only counts while presence_check_secs is not 0.
 # Short intervals increase MCCH traffic and terminal battery use. Test the fleet first.
 
 # ─────────────────────────────────────────────────────────────────────────────

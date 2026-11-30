@@ -5001,6 +5001,62 @@ mod presence_tests {
     /// Simulation (field question 2026-11-18): an idle radio that misses one presence check.
     /// Step the clock second by second, let every probe go out over the air, record what
     /// reaches Brew, then let the radio answer a later probe with a demand location update.
+    /// D-LOCATION UPDATE COMMANDs and Brew updates of a station whose config is the example
+    /// file plus `presence`, for one registered radio that stays silent for `secs` seconds.
+    fn sim_silent_radio(presence: Option<u32>, secs: u64) -> (Vec<u64>, usize) {
+        let mut text = include_str!("../../../../example_config/config.toml").to_string();
+        if let Some(v) = presence {
+            text = text.replace("[cell_info]\n", &format!("[cell_info]\npresence_check_secs = {v}\n"));
+            assert!(text.contains("\npresence_check_secs = "), "the example config has a [cell_info] section");
+        }
+        let cfg = tetra_config::bluestation::from_toml_str(&text).unwrap();
+        let (sink, _events) = telemetry_channel();
+        let mut mm = MmBs::new(SharedConfig::from_parts(cfg, None), Some(sink), None);
+        mm.registration_checks_rf_ready = true;
+        radio(&mut mm, 100);
+        mm.config.state_write().subscribers.affiliate(100, 268);
+        let start = Instant::now();
+        mm.client_mgr.reset_registration_timer_at(100, start);
+        mm.registration_check_last_tick = Some(start);
+        let (mut probes, mut brew) = (Vec::new(), 0);
+        for sec in 1..=secs {
+            let now = start + Duration::from_secs(sec);
+            let ts = TdmaTime { t: 1, f: ((sec % 18) + 1) as u8, m: ((sec / 18) % 60 + 1) as u8, h: 0 };
+            let mut queue = MessageQueue::new();
+            mm.drive_registration_checks(&mut queue, ts, now, true);
+            for r in mm.registration_probe_receipts.values() {
+                if !r.has_been_transmitted() {
+                    r.mark_transmitted();
+                }
+            }
+            while let Some(m) = queue.pop_front() {
+                match m.msg {
+                    SapMsgInner::LmmMleUnitdataReq(_) => probes.push(sec),
+                    SapMsgInner::MmSubscriberUpdate(_) => brew += 1,
+                    _ => {}
+                }
+            }
+        }
+        (probes, brew)
+    }
+
+    /// A station whose config does not set `presence_check_secs` runs no presence check: a
+    /// silent radio is not commanded to register and stays registered (it is the periodic
+    /// registration, 3600 s, that ends a registration). An explicit value still runs the check.
+    #[test]
+    fn sim_presence_check_is_off_unless_the_config_sets_it() {
+        let (probes, brew) = sim_silent_radio(None, 1800);
+        assert!(probes.is_empty(), "no D-LOCATION UPDATE COMMAND without presence_check_secs: {probes:?}");
+        assert_eq!(brew, 0, "the silent radio stays registered at the Brew server");
+
+        let (probes, brew) = sim_silent_radio(Some(0), 1800);
+        assert!(probes.is_empty() && brew == 0, "0 is off too: {probes:?}");
+
+        let (probes, brew) = sim_silent_radio(Some(30), 120);
+        assert_eq!(probes.first(), Some(&30), "an explicit 30 checks after 30 s of silence: {probes:?}");
+        assert!(brew > 0, "and drops the radio that does not answer");
+    }
+
     #[test]
     fn sim_missed_presence_check_drops_the_radio_at_brew_until_it_answers_again() {
         let (mut mm, _events) = station();

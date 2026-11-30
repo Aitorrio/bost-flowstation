@@ -6152,6 +6152,7 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
                           <button type="button" class="vc-timer-reset is-idle" onclick="resetVcTimer('vc-t351')" title="Reset to default (3600)" aria-label="Reset T351 to default"><span class="btn-icon" data-icon="restart"></span></button>
                         </span>
                       </label>
+                      <label class="field"><span><span data-i18n="cfg_presence">Presence check (s)</span></span><input type="number" id="vc-presence" class="form-input" min="0" max="3600" step="1" placeholder="0 = off" data-i18n-placeholder="cfg_presence_ph"></label>
                       <label class="field" style="cursor:pointer"><input type="checkbox" id="vc-syswide"> <span><span data-i18n="ui_system_wide_services">System-wide services</span></span></label>
                       <label class="field" style="cursor:pointer"><input type="checkbox" id="vc-late-entry" checked> <span data-i18n="cfg_late_entry">Late entry</span></label>
                       <label class="field" style="cursor:pointer"><input type="checkbox" id="vc-voice"> <span><span data-i18n="ui_voice_service">Voice service</span></span></label>
@@ -6616,7 +6617,7 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
             <label class="field"><span data-i18n="roam_slow_hy">Slow hysteresis (dB)</span><select id="rm-slow-hy" class="form-input"></select></label>
             <label class="field"><span data-i18n="cfg_rxlev_min">Min. access level (dBm)</span><select id="rm-rxlev" class="form-input"></select></label>
             <label class="field" style="cursor:pointer"><input type="checkbox" id="rm-migration"> <span><span data-i18n="cfg_migration">Migration supported</span></span></label>
-            <label class="field"><span data-i18n="roam_presence">Presence check after silence (s)</span><input type="number" id="rm-presence" class="form-input" min="0" max="86400"></label>
+            <label class="field"><span data-i18n="roam_presence">Presence check after silence (s)</span><input type="number" id="rm-presence" class="form-input" min="0" max="3600" step="1"></label>
           </div>
           <div class="help-text" id="roam-dbm-hint" style="margin-top:8px"></div>
         </div>
@@ -8466,7 +8467,7 @@ const LANGS={
     roam_help_slow_th:'SLOW_RESELECT_THRESHOLD_ABOVE_FAST (clause 18.5.4): added to the fast threshold. Below the sum the serving cell is "improvable" and an idle radio moves to a neighbour better by the slow hysteresis. Default 20 (= 30 dB with fast 10). Large values make the radio look around almost always.',
     roam_help_fast_hy:'FAST_RESELECT_HYSTERESIS (clause 18.5.4): how much better a neighbour must be when the serving cell is relinquishable. Default 6 dB. Small values with high thresholds make radios change back and forth.',
     roam_help_slow_hy:'SLOW_RESELECT_HYSTERESIS (clause 18.5.4): how much better a neighbour must be when the serving cell is improvable. Default 10 dB.',
-    roam_help_presence:'Seconds of silence before the station sends a radio a D-LOCATION UPDATE COMMAND (clause 16.4.4) to check it is still there; unanswered, it shows as unavailable. With several cells in one location area the command is sent on all of them. 0 = off. Default 30.',
+    roam_help_presence:'Off by default (0 or empty). With a value of 5 to 3600 the station sends every radio that was silent for that many seconds a D-LOCATION UPDATE COMMAND (TS 100 392-2 clause 16.4.3) to check it is still there; unanswered, it shows as unavailable and is deregistered at the Brew server. With several cells in one location area the command is sent on all of them. This can cause problems: at every check some radios show a short loss of signal or register anew (reported with Hytera Z1p and Motorola MTP3350). Leave it off if radios behave like that. Off, a radio that disappears without switching off stays listed until the periodic registration runs out.',cfg_presence:'Presence check (s)',cfg_presence_ph:'0 = off',
     roam_tel_title:'Telemetry',roam_cmd_title:'Remote command / control',roam_telemetry_help:'[telemetry]: the station pushes its live state (radios, calls, cells, position) to a telemetry server over a WebSocket, e.g. a Brew server that shows it on its map. Switched off, the values stay in the config but the station does not connect. Saving restarts the station.',roam_command_help:'[command]: outbound control connection to a control server (WebSocket), which can then manage this station remotely. Switched off, the values stay in the config but the station does not connect. Saving restarts the station.',roam_link_on:'Connect',roam_link_host:'Server (host)',roam_link_tls:'TLS (wss://)',roam_link_user:'Username',roam_link_pass_saved:'saved (leave empty to keep)',roam_link_ca_field:'CA certificate (optional)',roam_link_ca_tls:'{what}: a CA certificate needs TLS. Switch TLS on or empty the CA certificate field.',roam_link_need_host:'{what}: a server (host) is required when it is switched on.',roam_tel_site:'Site name (optional)',roam_tel_lat:'Latitude (decimal degrees)',roam_tel_lon:'Longitude (decimal degrees)',roam_tel_need_pos:'Telemetry: give both latitude and longitude as decimal numbers, or leave both empty.',
     roam_help_link_host:'Host name or IP address of the server, without wss:// or a path. Port 443 with TLS is the usual setup behind a web server.',roam_help_link_user:'Login for HTTP Basic authentication. Leave empty for none; then the password is removed too. Basic authentication is only base64, so use TLS for anything over the internet.',roam_help_link_tls:'Connect with wss:// (encrypted). Default on. A CA certificate needs TLS.',roam_help_link_ca:'Only for a server with a certificate from your own CA (ca_cert): absolute path to that CA certificate on this station, DER or PEM, e.g. /etc/ssl/certs/ca.der. The link then trusts only this CA. Leave empty when not used: the station checks the server against the system CAs (Let\'s Encrypt and the like). Needs TLS; the file is checked when you save.',roam_help_link_pass:'Never shown again once saved. Leave empty to keep the saved password.',roam_help_tel_pos:'Position of the station in decimal degrees (WGS 84), 4 decimals are about 11 m. Latitude −90 to 90 (north positive), longitude −180 to 180 (east positive). Empty or 0/0: no position is sent.',roam_help_tel_site:'Name shown with the position on the server map. Optional.',
     roam_help_n_id:'Cell identifier CA (5 bits, table 18.64): unique in this cell\'s list. Sibling cells take the first free ones.',
@@ -9165,7 +9166,7 @@ const LANGS={
     roam_help_slow_th:'SLOW_RESELECT_THRESHOLD_ABOVE_FAST (cláusula 18.5.4): se suma al umbral rápido. Por debajo de la suma la celda servidora es «mejorable» y una radio en reposo pasa a una vecina mejor en la histéresis lenta. Por defecto 20 (= 30 dB con rápido 10). Valores altos hacen que la radio busque casi siempre.',
     roam_help_fast_hy:'FAST_RESELECT_HYSTERESIS (cláusula 18.5.4): cuánto mejor debe ser una vecina cuando la celda servidora es abandonable. Por defecto 6 dB. Valores pequeños con umbrales altos hacen que las radios vayan y vuelvan.',
     roam_help_slow_hy:'SLOW_RESELECT_HYSTERESIS (cláusula 18.5.4): cuánto mejor debe ser una vecina cuando la celda servidora es mejorable. Por defecto 10 dB.',
-    roam_help_presence:'Segundos de silencio antes de que la estación envíe a una radio un D-LOCATION UPDATE COMMAND (cláusula 16.4.4) para comprobar que sigue ahí; sin respuesta aparece como no disponible. Con varias celdas en un área de localización el comando se envía en todas. 0 = apagado. Por defecto 30.',
+    roam_help_presence:'Apagada por defecto (0 o vacío). Con un valor de 5 a 3600 la estación envía a cada radio que lleva esos segundos en silencio un D-LOCATION UPDATE COMMAND (TS 100 392-2 cláusula 16.4.3) para comprobar que sigue ahí; sin respuesta aparece como no disponible y se da de baja en el servidor Brew. Con varias celdas en un área de localización el comando se envía en todas. Puede causar problemas: en cada comprobación algunas radios muestran una pérdida breve de señal o se registran de nuevo (visto con Hytera Z1p y Motorola MTP3350). Déjala apagada si las radios se comportan así. Apagada, una radio que desaparece sin apagarse sigue en la lista hasta que vence el registro periódico.',cfg_presence:'Comprobación de presencia (s)',cfg_presence_ph:'0 = apagada',
     roam_tel_title:'Telemetría',roam_cmd_title:'Comando / control remoto',roam_telemetry_help:'[telemetry]: la estación envía su estado en vivo (radios, llamadas, celdas, posición) a un servidor de telemetría por WebSocket, p. ej. un servidor Brew que la muestra en su mapa. Apagado, los valores quedan en la configuración pero la estación no se conecta. Guardar reinicia la estación.',roam_command_help:'[command]: conexión saliente de control a un servidor de control (WebSocket), que puede gestionar esta estación a distancia. Apagado, los valores quedan en la configuración pero la estación no se conecta. Guardar reinicia la estación.',roam_link_on:'Conectar',roam_link_host:'Servidor (host)',roam_link_tls:'TLS (wss://)',roam_link_user:'Usuario',roam_link_pass_saved:'guardada (dejar vacío para conservarla)',roam_link_ca_field:'Certificado CA (opcional)',roam_link_ca_tls:'{what}: un certificado CA necesita TLS. Activa TLS o vacía el campo del certificado CA.',roam_link_need_host:'{what}: hace falta un servidor (host) cuando está activado.',roam_tel_site:'Nombre del sitio (opcional)',roam_tel_lat:'Latitud (grados decimales)',roam_tel_lon:'Longitud (grados decimales)',roam_tel_need_pos:'Telemetría: indica latitud y longitud como números decimales, o deja ambas vacías.',
     roam_help_link_host:'Nombre o dirección IP del servidor, sin wss:// ni ruta. El puerto 443 con TLS es lo habitual detrás de un servidor web.',roam_help_link_user:'Usuario para autenticación HTTP Basic. Vacío = sin autenticación; entonces también se borra la contraseña. Basic solo es base64: usa TLS para todo lo que pase por internet.',roam_help_link_tls:'Conectar con wss:// (cifrado). Activado por defecto. Un certificado CA necesita TLS.',roam_help_link_ca:'Solo para un servidor con un certificado de tu propia CA (ca_cert): ruta absoluta a ese certificado CA en esta estación, DER o PEM, p. ej. /etc/ssl/certs/ca.der. El enlace confía entonces solo en esa CA. Déjalo vacío si no se usa: la estación comprueba el servidor con las CA del sistema (Let\'s Encrypt y similares). Necesita TLS; el archivo se comprueba al guardar.',roam_help_link_pass:'Una vez guardada no se vuelve a mostrar. Déjala vacía para conservar la guardada.',roam_help_tel_pos:'Posición de la estación en grados decimales (WGS 84); 4 decimales son unos 11 m. Latitud −90 a 90 (norte positivo), longitud −180 a 180 (este positivo). Vacío o 0/0: no se envía posición.',roam_help_tel_site:'Nombre que se muestra con la posición en el mapa del servidor. Opcional.',
     roam_help_n_id:'Identificador de celda CA (5 bits, tabla 18.64): único en la lista de esta celda. Las celdas hermanas toman los primeros libres.',
@@ -16890,6 +16891,12 @@ function syncVcTimerReset(el){
   btn.classList.toggle('is-idle',empty);
   btn.disabled=empty;
 }
+/** `presence_check_secs` as the station reads it: nothing or 0 = off, else 5 to 3600. */
+function vcPresenceSecs(v){
+  const n=Math.floor(Number(v));
+  if(!Number.isFinite(n)||n<=0)return 0;
+  return Math.min(3600,Math.max(5,n));
+}
 function syncAllVcTimerResets(){
   ['vc-hangtime','vc-call-timeout','vc-ul-inact','vc-t351'].forEach(id=>{
     const el=document.getElementById(id);
@@ -17131,7 +17138,7 @@ const CFG_HELP_BY_ID={
   'vc-rx-lna':'cfg_help_gain','vc-rx-tia':'cfg_help_gain','vc-rx-pga':'cfg_help_gain',
   'vc-tx-pad':'cfg_help_gain','vc-tx-iamp':'cfg_help_gain','vc-tx-dac':'cfg_help_gain','vc-tx-mixer':'cfg_help_gain','vc-tx-pga':'cfg_help_gain',
   'vc-mcc':'cfg_help_mcc','vc-mnc':'cfg_help_mnc','vc-la':'cfg_help_la','vc-tz':'cfg_help_tz',
-  'vc-hangtime':'cfg_help_hangtime','vc-call-timeout':'cfg_help_call_timeout','vc-ul-inact':'cfg_help_ul_inact','vc-t351':'cfg_help_t351',
+  'vc-hangtime':'cfg_help_hangtime','vc-call-timeout':'cfg_help_call_timeout','vc-ul-inact':'cfg_help_ul_inact','vc-t351':'cfg_help_t351','vc-presence':'roam_help_presence',
   'vc-syswide':'cfg_help_syswide','vc-late-entry':'cfg_help_late_entry','vc-voice':'cfg_help_voice','vc-recovery':'cfg_help_recovery','vc-local-ssi':'cfg_help_local_ssi',
   'vc-brew-enabled':'cfg_help_brew_enable','vc-brew-host':'cfg_help_brew_host','vc-brew-port':'cfg_help_brew_port',
   'vc-brew-tls':'cfg_help_brew_tls','vc-brew-user':'cfg_help_brew_user','vc-brew-pass':'cfg_help_brew_pass',
@@ -17303,6 +17310,9 @@ function collectVisualConfig(){
   const ct=vcNum('vc-call-timeout'); if(ct!==null)cell_info.call_timeout_secs=ct;
   const ul=vcNum('vc-ul-inact'); if(ul!==null&&ul>=1)cell_info.ul_inactivity_secs=ul;
   const t351=vcNum('vc-t351'); if(t351!==null)cell_info.periodic_registration_secs=t351;
+  // Presence check: always written, empty = 0 = off (the default). 1 to 4 become 5, as the station would read them.
+  cell_info.presence_check_secs=vcPresenceSecs(vcNum('vc-presence'));
+  vcSet('vc-presence',String(cell_info.presence_check_secs));
   cell_info.local_ssi_ranges=parseLocalSsiRanges(vcStr('vc-local-ssi'));
   const brewEnabled=!!document.getElementById('vc-brew-enabled')?.checked;
   const brew={
@@ -17371,6 +17381,7 @@ function fillVisualConfig(d,opts){
   vcSet('vc-tz',cell.timezone||''); vcSet('vc-hangtime',cell.hangtime_secs);
   vcSet('vc-call-timeout',cell.call_timeout_secs); vcSet('vc-ul-inact',cell.ul_inactivity_secs);
   vcSet('vc-t351',cell.periodic_registration_secs);
+  vcSet('vc-presence',String(vcPresenceSecs(cell.presence_check_secs)));
   syncAllVcTimerResets();
   vcSet('vc-syswide',!!cell.system_wide_services); vcSet('vc-late-entry',cell.late_entry_supported!==false); vcSet('vc-voice',cell.voice_service!==false); vcSet('vc-migration',!!cell.migration);
   vcSet('vc-rxlev-min',cell.rxlev_access_min_dbm!=null?String(cell.rxlev_access_min_dbm):'');
@@ -21171,7 +21182,7 @@ async function roamSave(extra){
     reselect:{fast_threshold_db:num('rm-fast-th'),slow_threshold_db:num('rm-slow-th'),fast_hysteresis_db:num('rm-fast-hy'),slow_hysteresis_db:num('rm-slow-hy')},
     rxlev_access_min_dbm:num('rm-rxlev'),
     migration:(()=>{const m=document.getElementById('rm-migration')||{};return m.disabled?!!(roamData&&roamData.migration):!!m.checked;})(),
-    presence_check_secs:num('rm-presence')||0,
+    presence_check_secs:vcPresenceSecs(num('rm-presence')),
     cells:roamData.cells.map(c=>{
       const e={id:c.id,location_area:num('rm-la-'+c.id),neighbours:c.primary?c.neighbours:(c.own_list?c.neighbours:null)};
       const net=(document.getElementById('rm-cnet-'+c.id)||{}).value;
