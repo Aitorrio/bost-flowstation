@@ -4,10 +4,20 @@ A received, authorised `U-ITSI-DETACH` updates the local registration, dashboard
 Brew immediately. A radio that loses power or leaves coverage may send no detach
 message. RF silence alone cannot distinguish that radio from a quiet listener.
 
-The cell therefore uses individually addressed `D-LOCATION-UPDATE-COMMAND` checks:
+The cell can therefore use individually addressed `D-LOCATION-UPDATE-COMMAND` checks
+(TS 100 392-2 clause 16.4.3, infrastructure initiated registration). **They are off by
+default**: a config without `presence_check_secs` runs none, and a radio that disappears
+without a detach stays listed until its periodic registration runs out. Switch them on in
+the dashboard (Config, cell timers, "Presence check (s)", or the Infrastructure page) or in
+the config file.
 
-- `cell_info.presence_check_secs` defaults to 30 seconds after the last accepted
-  registration or decoded uplink. `0` disables these additional checks. Non-zero
+> The check can cause problems. At every check some radios show a short loss of signal or
+> register anew; this was reported with a Hytera Z1p and a Motorola MTP3350 at the former
+> default of 30 seconds. Leave the check off, or use a long interval, if radios behave like
+> that.
+
+- `cell_info.presence_check_secs` is the time after the last accepted registration or
+  decoded uplink. `0` (the default) disables these additional checks. Non-zero
   values are clamped to 5–3600 seconds.
 - `cell_info.presence_response_secs` defaults to 30 seconds after MAC confirms that
   the command was transmitted. The allowed response grace is 10–300 seconds.
@@ -23,7 +33,7 @@ The cell therefore uses individually addressed `D-LOCATION-UPDATE-COMMAND` check
   register, subject to the existing per-ISSI cooldown. Its stored groups and ciphering
   parameters are preserved. Uplink RSSI alone never creates a registration.
 
-The default one-minute observation profile is:
+A one-minute observation profile is:
 
 ```toml
 [cell_info]
