@@ -2,6 +2,10 @@
 
 Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), which the dashboard OTA reads and shows the sections after your current version from. Both files carry the same entries.
 
+## Unreleased
+
+- **Installed app on the iPhone: top bar and status bar area in one colour, sharp from the start.** In the dashboard installed on the iPhone (Add to Home Screen) the top bar was blurred until the menu had been opened, and afterwards a darker strip stayed behind the status bar. iOS tints that strip with the page background, or with a fixed or sticky bar at the top edge, and blurs softly while there is none. On phones and in the installed app the top bar now has the colour of the page, is fixed at the top edge and has no backdrop filter, and the status bar area is filled in the same colour from the first paint. On a desktop browser nothing changes.
+
 ## v0.7.0 — Group SDS, live SDR switch and call fixes
 
 - **Presence check off by default, with a field on the Config page.** The presence check sends every radio that was silent for `presence_check_secs` a D-LOCATION UPDATE COMMAND (TS 100 392-2 clause 16.4.3) and the radio registers again. It ran every 30 seconds on every station that did not set the value. Some radios show that as a short loss of signal or a new registration at every check (reported with a Hytera Z1p and a Motorola MTP3350). A station without `presence_check_secs` in its config now runs no presence check; a radio that disappears without switching off then stays listed until the periodic registration runs out. **Stations that relied on the old default set the value themselves** (30 for the old behaviour). The value is on the Config page with the cell timers ("Presence check (s)", 0 = off, 5 to 3600) with an info text, and as before on the Infrastructure page, which now takes the same range (it accepted up to 86400 although the station reads at most 3600). The info text names clause 16.4.3 (it said 16.4.4). The check itself is unchanged.
