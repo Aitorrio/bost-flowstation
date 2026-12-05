@@ -2,7 +2,7 @@
 
 Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), which the dashboard OTA reads and shows the sections after your current version from. Both files carry the same entries.
 
-## Unreleased
+## v0.7.1 — Group talkers and the top bar on the iPhone
 
 - **Installed app on the iPhone: top bar and status bar area in one colour, sharp from the start.** In the dashboard installed on the iPhone (Add to Home Screen) the top bar was blurred until the menu had been opened, and afterwards a darker strip stayed behind the status bar. iOS tints that strip with the page background, or with a fixed or sticky bar at the top edge, and blurs softly while there is none. On phones and in the installed app the top bar now has the colour of the page, is fixed at the top edge and has no backdrop filter, and the status bar area is filled in the same colour from the first paint. On a desktop browser nothing changes.
 - **Groups: only the listed radios talk.** The Brew server can give a group a list of ISSIs that talk (`talk_issis` in the `group-access` table): every admitted radio hears the group, and only the listed ones get the floor. The station refuses the call set-up or the request to talk of any other radio with D-TX GRANTED "transmission not granted" (TS 100 392-2 V3.10.1, 14.5.2.2.1 b), table 14.80), also on local calls. Emergency calls always pass. Without the list nothing changes; the Brew server has to send it.
