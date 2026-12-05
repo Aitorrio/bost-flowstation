@@ -879,8 +879,9 @@ pub fn parse_cell_directory(json_data: &str) -> Result<Vec<BrewDirectoryCell>, S
 }
 
 /// Service type the server sends with who may use which group: `{"groups":[{"gssi":2321,
-/// "mode":"allow"|"block","issis":[..],"rx_only":true,"rx_only_issis":[..]}]}`, the whole table
-/// each time (brew-server)
+/// "mode":"allow"|"block","issis":[..],"rx_only":true,"rx_only_issis":[..],"talk_issis":[..]}]}`,
+/// the whole table each time (brew-server). `talk_issis` (optional, not empty): only these may
+/// talk on the group, every other admitted radio listens
 pub const BREW_SERVICE_GROUP_ACCESS: u8 = 0x1F;
 
 /// Brew extension a server offers (`X-Brew-Extensions`) when it sends
@@ -931,6 +932,7 @@ pub fn parse_group_access(json_data: &str) -> Result<std::collections::BTreeMap<
                 issis: ssis(v.get("issis"))?,
                 rx_only: v.get("rx_only").and_then(|r| r.as_bool()).unwrap_or(false),
                 rx_only_issis: ssis(v.get("rx_only_issis"))?,
+                talk_issis: ssis(v.get("talk_issis"))?,
             })
         })();
         match entry {
