@@ -4923,7 +4923,7 @@ fn test_group_access_refuses_setup_from_radios_that_may_not_talk() {
     for issi in [TEST_ISSI, OUTSIDER, LISTENER] {
         register_subscriber(&mut test, issi, TEST_GSSI);
     }
-    limit_group(&mut test, BrewGroupAccess { gssi: TEST_GSSI, block: true, issis: vec![OUTSIDER], rx_only: true, rx_only_issis: vec![LISTENER] });
+    limit_group(&mut test, BrewGroupAccess { gssi: TEST_GSSI, block: true, issis: vec![OUTSIDER], rx_only: true, rx_only_issis: vec![LISTENER], ..Default::default() });
 
     for issi in [OUTSIDER, LISTENER] {
         test.submit_message(build_u_setup_msg(issi, TEST_GSSI));
@@ -4955,7 +4955,7 @@ fn test_group_access_listener_joins_running_call_without_the_floor() {
     for issi in [TEST_ISSI, LISTENER, TALKER, OUTSIDER] {
         register_subscriber(&mut test, issi, TEST_GSSI);
     }
-    limit_group(&mut test, BrewGroupAccess { gssi: TEST_GSSI, block: true, issis: vec![OUTSIDER], rx_only: true, rx_only_issis: vec![LISTENER] });
+    limit_group(&mut test, BrewGroupAccess { gssi: TEST_GSSI, block: true, issis: vec![OUTSIDER], rx_only: true, rx_only_issis: vec![LISTENER], ..Default::default() });
 
     test.submit_message(build_u_setup_msg(TEST_ISSI, TEST_GSSI));
     test.run_stack(Some(1));
@@ -5024,6 +5024,40 @@ fn test_group_access_tx_demand_from_listener_is_not_granted() {
     test.submit_message(build_u_tx_demand_msg(LISTENER, call_id));
     test.run_stack(Some(1));
     let (mut sdu, _) = find_lcmc_req(&test.dump_sinks(), LISTENER, CmcePduTypeDl::DTxGranted).expect("D-TX GRANTED");
+    assert_eq!(DTxGranted::from_bitbuf(&mut sdu).unwrap().transmission_grant, TransmissionGrant::Granted.into_raw() as u8);
+}
+
+/// With a list of talkers only a listed radio gets the floor; every other radio on the group
+/// listens and gets "transmission not granted" to itself (clause 14.5.2.2.1 b), table 14.80).
+#[test]
+fn test_group_access_only_listed_talkers_get_the_floor() {
+    debug::setup_logging_verbose();
+    use tetra_config::bluestation::BrewGroupAccess;
+    const LISTENER: u32 = TEST_ISSI + 1;
+    let mut test = group_access_test();
+    for issi in [TEST_ISSI, LISTENER] {
+        register_subscriber(&mut test, issi, TEST_GSSI);
+    }
+    limit_group(&mut test, BrewGroupAccess { gssi: TEST_GSSI, talk_issis: vec![TEST_ISSI], ..Default::default() });
+    // The talker sets up the call and gives the floor away.
+    test.submit_message(build_u_setup_msg(TEST_ISSI, TEST_GSSI));
+    test.run_stack(Some(1));
+    let call_id = first_d_setup_call_id(&test.dump_sinks(), TEST_GSSI);
+    test.submit_message(build_u_tx_ceased_msg(TEST_ISSI, call_id));
+    test.run_stack(Some(1));
+    test.dump_sinks();
+
+    test.submit_message(build_u_tx_demand_msg(LISTENER, call_id));
+    test.run_stack(Some(1));
+    let msgs = test.dump_sinks();
+    let (mut sdu, _) = find_lcmc_req(&msgs, LISTENER, CmcePduTypeDl::DTxGranted).expect("D-TX GRANTED to the radio");
+    assert_eq!(DTxGranted::from_bitbuf(&mut sdu).unwrap().transmission_grant, TransmissionGrant::NotGranted.into_raw() as u8);
+    assert!(find_lcmc_req(&msgs, TEST_GSSI, CmcePduTypeDl::DRelease).is_none(), "the call goes on");
+    assert!(!msgs.iter().any(|m| matches!(&m.msg, SapMsgInner::CmceCallControl(CallControl::FloorGranted { .. }))));
+
+    test.submit_message(build_u_tx_demand_msg(TEST_ISSI, call_id));
+    test.run_stack(Some(1));
+    let (mut sdu, _) = find_lcmc_req(&test.dump_sinks(), TEST_ISSI, CmcePduTypeDl::DTxGranted).expect("D-TX GRANTED");
     assert_eq!(DTxGranted::from_bitbuf(&mut sdu).unwrap().transmission_grant, TransmissionGrant::Granted.into_raw() as u8);
 }
 

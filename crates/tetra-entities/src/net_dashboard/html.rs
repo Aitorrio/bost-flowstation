@@ -2440,6 +2440,18 @@ body{
   backdrop-filter:saturate(160%) blur(12px);
   box-shadow:0 1px 0 rgba(255,255,255,0.03), 0 6px 18px -14px rgba(0,0,0,0.7);
 }
+/* Phones and the installed app: the bar as the Brew server's dashboard has it. iOS 26 tints the
+   strip behind the status bar with the page background, or with the background of a fixed or
+   sticky element at the top edge, and blurs softly what lies under it while there is none. So
+   the bar has the colour of the page (no edge between strip and bar), has no backdrop filter,
+   is sticky at the top, and a fixed strip of the same colour fills the status bar area from the
+   first paint (the blur went away only after the menu, a fixed element, had been opened). */
+html{background:var(--bg);}
+@media (max-width:900px),(display-mode:standalone){
+  #topbar{position:sticky;top:0;background:var(--bg);-webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none;}
+  body{background-attachment:scroll;}
+  body::before{content:"";position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);background:var(--bg);z-index:60;pointer-events:none;}
+}
 .topbar-title{font-size:16px;font-weight:800;letter-spacing:-0.015em;}
 
 /* ── Content rhythm ── */
@@ -23928,6 +23940,19 @@ mod tests {
         // Sebastian 2026-11-13 (phone): the warning beside the id broke "1000001/0" into pieces.
         assert!(H.contains(r#"let h='<div class="roam-srv"><span style="white-space:nowrap">'+roamDot(e.online)"#));
         assert!(H.contains("return h+'</div>';"));
+    }
+
+    /// The installed app and phones get an opaque top bar (no backdrop filter, page background
+    /// not fixed): the iPhone drew the frosted bar blurred in the installed app.
+    #[test]
+    fn top_bar_is_opaque_on_phones_and_in_the_installed_app() {
+        let rule = H.split("@media (max-width:900px),(display-mode:standalone){").nth(1).expect("the rule").split("\n}").next().unwrap();
+        assert!(rule.contains("#topbar{position:sticky;top:0;background:var(--bg);-webkit-backdrop-filter:none;backdrop-filter:none;"), "the colour of the page, as the strip behind the status bar: {rule}");
+        assert!(rule.contains("body{background-attachment:scroll;}"), "{rule}");
+        assert!(rule.contains("body::before{content:\"\";position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);background:var(--bg);"), "a fixed strip at the top edge from the first paint: {rule}");
+        assert!(H.contains("\nhtml{background:var(--bg);}\n"));
+        let frosted = H.find("backdrop-filter:saturate(160%) blur(12px);").expect("the frosted bar");
+        assert!(H.find("(display-mode:standalone){").unwrap() > frosted, "the rule comes after the frosted one, so it wins");
     }
 
     #[test]
