@@ -641,6 +641,8 @@ pub struct BrewDirectoryNeighbour {
 /// extension `group-access`). `issis` is an allow list (`block = false`: only these may attach and
 /// talk) or a block list (`block = true`: these may not); empty = everyone. `rx_only` makes
 /// radios listeners: all of them when `rx_only_issis` is empty, else the listed ones.
+/// `talk_issis` (not empty) is the list of talkers: only these may talk, every other admitted
+/// radio listens.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BrewGroupAccess {
     pub gssi: u32,
@@ -652,6 +654,8 @@ pub struct BrewGroupAccess {
     pub rx_only: bool,
     #[serde(default)]
     pub rx_only_issis: Vec<u32>,
+    #[serde(default)]
+    pub talk_issis: Vec<u32>,
 }
 
 impl BrewGroupAccess {
@@ -660,9 +664,12 @@ impl BrewGroupAccess {
         self.issis.is_empty() || self.issis.contains(&issi) != self.block
     }
 
-    /// May `issi` talk on the group (admitted and not a listener only)?
+    /// May `issi` talk on the group (admitted, a listed talker when there is such a list, and
+    /// not a listener only)?
     pub fn may_talk(&self, issi: u32) -> bool {
-        self.may_join(issi) && !(self.rx_only && (self.rx_only_issis.is_empty() || self.rx_only_issis.contains(&issi)))
+        self.may_join(issi)
+            && (self.talk_issis.is_empty() || self.talk_issis.contains(&issi))
+            && !(self.rx_only && (self.rx_only_issis.is_empty() || self.rx_only_issis.contains(&issi)))
     }
 }
 

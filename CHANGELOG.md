@@ -7,6 +7,7 @@ English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 ## Sin publicar
 
 - **App instalada en el iPhone: barra superior y zona de la barra de estado en un solo color, nítida desde el principio.** En el dashboard instalado en el iPhone (Añadir a pantalla de inicio) la barra superior se veía borrosa hasta abrir el menú, y después quedaba una franja más oscura detrás de la barra de estado. iOS tiñe esa franja con el fondo de la página, o con una barra fija o sticky en el borde superior, y desenfoca suavemente mientras no hay ninguna. En móviles y en la app instalada la barra superior tiene ahora el color de la página, queda fija en el borde superior y no lleva filtro de fondo, y la zona de la barra de estado se rellena con el mismo color desde el primer pintado. En un navegador de escritorio no cambia nada.
+- **Grupos: solo las radios listadas hablan.** El servidor Brew puede dar por grupo una lista de ISSIs que hablan (`talk_issis` en la tabla `group-access`): todas las radios admitidas escuchan el grupo, y solo las listadas obtienen el turno. A cualquier otra radio la estación le rechaza la llamada o la petición de hablar con D-TX GRANTED "transmission not granted" (TS 100 392-2 V3.10.1, 14.5.2.2.1 b), tabla 14.80), también en llamadas locales. Las llamadas de emergencia pasan siempre. Sin la lista todo sigue como antes; el servidor Brew tiene que enviarla.
 
 ## v0.7.0 — SDS de grupo, SDR en vivo y correcciones de llamada
 
