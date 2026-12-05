@@ -2611,6 +2611,7 @@ password = "x"
     const ACCESS: &str = r#"{"groups":[
         {"gssi":2321,"mode":"allow","issis":[2320972],"rx_only":false,"rx_only_issis":[]},
         {"gssi":2322,"mode":"block","issis":[4013],"rx_only":true,"rx_only_issis":[2320972]},
+        {"gssi":2324,"mode":"block","issis":[4013],"talk_issis":[2320972,4013]},
         {"gssi":0,"mode":"allow","issis":[1]},
         {"gssi":2323,"issis":[16777216]}
     ]}"#;
@@ -2628,7 +2629,9 @@ password = "x"
         w.handle_incoming_binary(&group_access(ACCESS));
         {
             let state = w.config.state_read();
-            assert_eq!(state.brew_group_access.keys().copied().collect::<Vec<_>>(), [2321, 2322], "bad entries stay open");
+            assert_eq!(state.brew_group_access.keys().copied().collect::<Vec<_>>(), [2321, 2322, 2324], "bad entries stay open");
+            assert!(state.group_may_join(2324, 5) && !state.group_may_talk(2324, 5), "talkers list: everyone else listens");
+            assert!(state.group_may_talk(2324, 2320972) && !state.group_may_talk(2324, 4013), "a talker must be admitted");
             assert!(state.group_may_join(2321, 2320972) && !state.group_may_join(2321, 4013));
             assert!(state.group_may_talk(2321, 2320972));
             assert!(!state.group_may_join(2322, 4013) && state.group_may_join(2322, 2320972));
@@ -2657,7 +2660,7 @@ password = "x"
         }
         w.handle_incoming_binary(&group_access(ACCESS));
         w.handle_incoming_binary(&group_access("not json"));
-        assert_eq!(w.config.state_read().brew_group_access.len(), 2, "a broken message keeps the last table");
+        assert_eq!(w.config.state_read().brew_group_access.len(), 3, "a broken message keeps the last table");
         w.handle_incoming_binary(&group_access(r#"{"groups":[]}"#));
         assert!(w.config.state_read().brew_group_access.is_empty(), "an empty table opens every group");
 
