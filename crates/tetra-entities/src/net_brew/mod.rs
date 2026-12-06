@@ -7,6 +7,7 @@
 pub mod components;
 pub mod entity;
 pub mod protocol;
+pub mod sds_backlog;
 pub mod worker;
 
 pub use components::brew_routable::feature_sds_enabled;

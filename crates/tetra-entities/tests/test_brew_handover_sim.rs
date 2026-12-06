@@ -67,6 +67,8 @@ const EXTENSIONS: [&str; 3] = ["bts-info", "handover-v1", "ms-cell"];
 struct Wire {
     to_server: VecDeque<Vec<u8>>,
     to_station: VecDeque<Vec<u8>>,
+    /// The server cannot be reached: the connection breaks and connecting fails.
+    down: bool,
 }
 
 struct ChannelTransport {
@@ -77,8 +79,8 @@ struct ChannelTransport {
 
 impl NetworkTransport for ChannelTransport {
     fn connect(&mut self) -> Result<(), NetworkError> {
-        self.connected = true;
-        Ok(())
+        self.connected = !self.wire.lock().unwrap().down;
+        if self.connected { Ok(()) } else { Err(NetworkError::ConnectionFailed("server away".into())) }
     }
     fn send_reliable(&mut self, payload: &[u8]) -> Result<(), NetworkError> {
         self.wire.lock().unwrap().to_server.push_back(payload.to_vec());
@@ -112,7 +114,7 @@ impl NetworkTransport for ChannelTransport {
         Err(NetworkError::Timeout)
     }
     fn is_connected(&self) -> bool {
-        self.connected
+        self.connected && !self.wire.lock().unwrap().down
     }
     fn server_brew_extensions(&self) -> &[String] {
         &self.extensions
@@ -197,6 +199,10 @@ struct Relay {
     sds_down: Vec<(usize, u32)>,
     /// Every SDS_REPORT a station sent: (station, session, status)
     sds_reports: Vec<(usize, Uuid, u8)>,
+    /// The session of every SDS in `sds_up`, in the same order
+    sds_sessions: Vec<Uuid>,
+    /// Every SERVICE_SDS_TIME a station sent: (station, session, received_ms)
+    sds_times: Vec<(usize, Uuid, u64)>,
 }
 
 impl Relay {
@@ -313,6 +319,7 @@ impl Relay {
             Ok(BrewMessage::Frame(frame)) if frame.frame_type == FRAME_TYPE_SDS_TRANSFER => {
                 let Some((source, destination, header)) = self.sds_open.remove(&frame.identifier) else { return };
                 self.sds_up.push((from, source, destination));
+                self.sds_sessions.push(frame.identifier);
                 for to in self.sds_targets(destination) {
                     if to != from {
                         send(to, &header);
@@ -343,6 +350,10 @@ impl Relay {
                 }
             }
             Ok(BrewMessage::Service(svc)) => match svc.service_type {
+                BREW_SERVICE_SDS_TIME => {
+                    let json: serde_json::Value = serde_json::from_str(&svc.json_data).unwrap();
+                    self.sds_times.push((from, json["uuid"].as_str().unwrap().parse().unwrap(), json["received_ms"].as_u64().unwrap()));
+                }
                 BREW_SERVICE_BTS_INFO => {
                     let json: serde_json::Value = serde_json::from_str(&svc.json_data).unwrap();
                     let carriers = json["cells"].as_array().unwrap().iter().map(|c| c["carrier"].as_u64().unwrap() as u16).collect();
@@ -3542,6 +3553,81 @@ fn sds_sim(extensions: &[&str]) -> Sim {
     sim
 }
 
+/// The server goes away for a station (`up` false) or comes back; waits until the station noticed.
+fn set_link(sim: &mut Sim, station: usize, up: bool) {
+    sim.wires[station].lock().unwrap().down = !up;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sim.stations[station].test.get_shared_config().state_read().brew_link_up != up {
+        assert!(Instant::now() < deadline, "timed out waiting until station {station} saw the link {}", if up { "up" } else { "down" });
+        sim.step();
+    }
+}
+
+/// Ten stations, thirty radios. While the server is away for a station, a radio there sends two
+/// text SDS and a position report to radios on other stations. Nothing reaches the network and
+/// nothing is lost: once the server is back the two texts follow in the order they were sent
+/// and reach the other radios; the position report is not sent late. To a server that offers
+/// `sds-time` each text is followed by the time the station received it; a server without the
+/// extension gets the texts alone.
+#[test]
+fn sim_text_sds_sent_while_the_server_is_away_follow_when_it_is_back() {
+    for offered in [true, false] {
+        let mut extensions = EXTENSIONS.to_vec();
+        if offered {
+            extensions.push(BREW_EXT_SDS_TIME);
+        }
+        let las: Vec<u16> = (1..=STATIONS as u16).collect();
+        let mut sim = Sim::with_config(&las, &extensions, &|_, c| c.brew.as_mut().unwrap().reconnect_delay = Duration::from_millis(50));
+        for n in 0..RADIOS {
+            let (issi, station, gssi) = sds_radio(n);
+            sim.register(station, issi, LocationUpdateType::RoamingLocationUpdating, &[gssi]);
+        }
+        sim.steps(50);
+        sim.clear_air();
+        let (a, a_home, _) = sds_radio(0);
+        let (b, b_home, _) = sds_radio(7);
+        let (c, c_home, _) = sds_radio(13);
+        assert!(a_home != b_home && a_home != c_home);
+        let (first, second) = (text_sds(50, "sent while the server was away"), text_sds(51, "and one more"));
+        let position = [0x0A, 0x00, 0x11, 0x22, 0x33];
+
+        let before_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        set_link(&mut sim, a_home, false);
+        let up = sim.relay.sds_up.len();
+        sim.submit(a_home, u_sds_data(a, b, &first));
+        sim.submit(a_home, u_sds_data(a, b, &position));
+        sim.submit(a_home, u_sds_data(a, c, &second));
+        sim.steps(200);
+        assert_eq!(sim.relay.sds_up.len(), up, "nothing reaches the network while it is away");
+        let after_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+
+        set_link(&mut sim, a_home, true);
+        sim.run_until("both texts reached the network", |s| s.relay.sds_up.len() == up + 2);
+        sim.run_until("both texts are on air", |s| {
+            sds_on_air(&s.stations[b_home].air, b, &first) == 1 && sds_on_air(&s.stations[c_home].air, c, &second) == 1
+        });
+        sim.steps(200);
+        assert_eq!(sim.relay.sds_up[up..], [(a_home, a, b), (a_home, a, c)], "in the order sent, the position report is not sent late");
+        assert_eq!(sds_on_air(&sim.stations[b_home].air, b, &position), 0);
+        if offered {
+            let times = &sim.relay.sds_times;
+            assert_eq!(times.len(), 2);
+            for (n, (station, session, received_ms)) in times.iter().enumerate() {
+                assert_eq!((*station, *session), (a_home, sim.relay.sds_sessions[up + n]), "the time names the SDS just sent");
+                assert!((before_ms..=after_ms).contains(received_ms), "the time the station received it");
+            }
+        } else {
+            assert!(sim.relay.sds_times.is_empty(), "a server without sds-time gets no time message");
+        }
+
+        // The link is up again: the next text goes out at once, without a time.
+        let third = text_sds(52, "server is back");
+        sim.submit(a_home, u_sds_data(a, b, &third));
+        sim.run_until("the third text is on air", |s| sds_on_air(&s.stations[b_home].air, b, &third) == 1);
+        assert_eq!(sim.relay.sds_times.len(), if offered { 2 } else { 0 });
+    }
+}
+
 fn stations_of(gssi: u32) -> Vec<usize> {
     let mut stations: Vec<usize> = (0..RADIOS).map(sds_radio).filter(|r| r.2 == gssi).map(|r| r.1).collect();
     stations.sort_unstable();
@@ -3691,4 +3777,34 @@ fn sim_multi_cell_station_group_sds_with_other_stations() {
     assert_eq!(sds_on_air(&sim.stations[SIBLING].air, second_only, &payload), 1);
     assert_eq!(sds_on_air(&sim.stations[0].air, second_only, &payload), 0, "no radio of the group on the first cell");
     assert_eq!(sim.relay.sds_up.len(), 1, "not sent back to the network");
+}
+
+/// Emergency calls across stations: ten stations, thirty radios on five groups. A radio on
+/// station 0 sets up an emergency call (call priority 15, "Pre-emptive priority 4 (Emergency)",
+/// TS 100 392-2 V3.10.1 clause 14.8.12, table 14.46) on 2001. The station sends its GROUP_TX with
+/// priority 15, so the server and apps see an emergency call, and station 5, which holds the other
+/// radios of 2001, sets it up on the air with call priority 15 in its D-SETUP, so the radios there
+/// show it as an emergency call. An ordinary call keeps priority 0 on both ends.
+#[test]
+fn sim_emergency_call_keeps_its_priority_across_stations() {
+    let las: Vec<u16> = (1..=STATIONS as u16).collect();
+    let mut sim = Sim::new(&las, &EXTENSIONS);
+    for r in 0..RADIOS {
+        sim.register(r as usize % STATIONS, FIRST_ISSI + r, LocationUpdateType::RoamingLocationUpdating, &[GROUPS[r as usize % 5]]);
+    }
+    for (from, to, talker, gssi, priority) in [(0usize, 5usize, FIRST_ISSI, 2001u32, 15u8), (1, 6, FIRST_ISSI + 1, 2002, 0)] {
+        sim.clear_air();
+        sim.submit(from, u_setup_prio(talker, gssi, priority));
+        sim.run_until("the call reached the network", |s| s.relay.calls.values().any(|c| c.gssi == gssi && c.owner == from));
+        let (session, call) = sim.relay.calls.iter().find(|(_, c)| c.gssi == gssi && c.owner == from).map(|(u, c)| (*u, c.group_tx.clone())).unwrap();
+        assert_eq!(call[2 + 16 + 4 + 4], priority, "GROUP_TX priority of the call from station {from}");
+        sim.run_until("the listeners' station set the call up", |s| group_setup_call_id(&s.stations[to].air, gssi).is_some());
+        let setup = air_to(&sim.stations[to].air, gssi).iter().rev().find_map(|bits| {
+            let mut b = BitBuffer::from_bitstr(bits.strip_prefix(PD_CMCE)?);
+            (b.peek_bits(5) == Some(CmcePduTypeDl::DSetup.into_raw())).then_some(())?;
+            DSetup::from_bitbuf(&mut b).ok()
+        });
+        assert_eq!(setup.expect("D-SETUP on station {to}").call_priority, priority, "D-SETUP on station {to}");
+        sim.end_call(from, talker, gssi, session);
+    }
 }

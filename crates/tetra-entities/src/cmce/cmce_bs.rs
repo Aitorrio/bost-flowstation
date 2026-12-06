@@ -176,6 +176,8 @@ impl CmceBs {
             ControlCommand::ClearEmergency { issi } => {
                 tracing::info!("CMCE: ClearEmergency issi={} (operator)", issi);
                 sds.clear_emergency_command(issi);
+                // Also end the radio's running emergency call, so the channel is free.
+                cc.release_emergency_calls(queue, issi);
             }
             ControlCommand::AmbienceListen { issi, enable } => {
                 tracing::info!("CMCE: AmbienceListen issi={} enable={}", issi, enable);
