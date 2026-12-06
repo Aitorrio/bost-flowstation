@@ -902,6 +902,8 @@ impl SiteSwitch {
                 // The network entity takes it for the GROUP_TX of the FloorGranted that follows.
                 true
             }
+            // The network entity tells the server; nothing to do for the other cells.
+            CallControl::EmergencyEnded { .. } => true,
             CallControl::SiteHandoverPrepare { issi, target_carrier } => {
                 self.prepare_handover(queue, cell, *issi, *target_carrier);
                 return false;

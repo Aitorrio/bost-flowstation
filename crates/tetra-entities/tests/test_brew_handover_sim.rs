@@ -203,6 +203,8 @@ struct Relay {
     sds_sessions: Vec<Uuid>,
     /// Every SERVICE_SDS_TIME a station sent: (station, session, received_ms)
     sds_times: Vec<(usize, Uuid, u64)>,
+    /// Every SERVICE_EMERGENCY_END a station sent: (station, issi)
+    emergency_ends: Vec<(usize, u32)>,
 }
 
 impl Relay {
@@ -353,6 +355,10 @@ impl Relay {
                 BREW_SERVICE_SDS_TIME => {
                     let json: serde_json::Value = serde_json::from_str(&svc.json_data).unwrap();
                     self.sds_times.push((from, json["uuid"].as_str().unwrap().parse().unwrap(), json["received_ms"].as_u64().unwrap()));
+                }
+                BREW_SERVICE_EMERGENCY_END => {
+                    let json: serde_json::Value = serde_json::from_str(&svc.json_data).unwrap();
+                    self.emergency_ends.push((from, json["issi"].as_u64().unwrap() as u32));
                 }
                 BREW_SERVICE_BTS_INFO => {
                     let json: serde_json::Value = serde_json::from_str(&svc.json_data).unwrap();
@@ -3551,6 +3557,50 @@ fn sds_sim(extensions: &[&str]) -> Sim {
     sim.steps(50);
     sim.clear_air();
     sim
+}
+
+/// Ten stations, thirty radios. A radio on station 0 sets up an emergency call (call priority 15)
+/// and its user then ends the emergency at the radio: the radio, owner of the call, releases it
+/// with U-DISCONNECT "user requested disconnection" (TS 100 392-2 V3.10.1 clause 14.5.2.3.1; seen
+/// on a Motorola MTP6650). A server that offers `emergency-end` is told so once, a server without
+/// the extension gets nothing new. The owner ending an ordinary call, and another radio leaving
+/// the emergency call, tell the server nothing.
+#[test]
+fn sim_owner_ending_its_emergency_call_tells_the_server() {
+    for offered in [true, false] {
+        let mut extensions = EXTENSIONS.to_vec();
+        if offered {
+            extensions.push(BREW_EXT_EMERGENCY_END);
+        }
+        let las: Vec<u16> = (1..=STATIONS as u16).collect();
+        let mut sim = Sim::new(&las, &extensions);
+        for r in 0..RADIOS {
+            sim.register(r as usize % STATIONS, FIRST_ISSI + r, LocationUpdateType::RoamingLocationUpdating, &[GROUPS[r as usize % 5]]);
+        }
+        // Radio 0 (station 0, group 2001) in an emergency call; radio 10 is on the same station and group.
+        let (talker, listener, gssi) = (FIRST_ISSI, FIRST_ISSI + 10, GROUPS[0]);
+        sim.clear_air();
+        sim.submit(0, u_setup_prio(talker, gssi, 15));
+        sim.run_until("the emergency call reached the network", |s| s.relay.calls.values().any(|c| c.gssi == gssi && c.owner == 0));
+        let call_id = sim.local_call_id(0, gssi).expect("call set up on station 0");
+        sim.submit(0, u_disconnect(listener, call_id));
+        sim.steps(50);
+        assert!(sim.relay.emergency_ends.is_empty(), "a listener leaving ends no emergency");
+        sim.submit(0, u_disconnect(talker, call_id));
+        sim.steps(200);
+        assert_eq!(sim.relay.emergency_ends, if offered { vec![(0, talker)] } else { vec![] }, "offered = {offered}");
+        sim.steps(600);
+
+        // An ordinary call ended by its owner says nothing.
+        let (talker, gssi) = (FIRST_ISSI + 1, GROUPS[1]);
+        sim.clear_air();
+        sim.submit(1, u_setup_prio(talker, gssi, 0));
+        sim.run_until("the ordinary call reached the network", |s| s.relay.calls.values().any(|c| c.gssi == gssi && c.owner == 1));
+        let call_id = sim.local_call_id(1, gssi).expect("call set up on station 1");
+        sim.submit(1, u_disconnect(talker, call_id));
+        sim.steps(200);
+        assert_eq!(sim.relay.emergency_ends.len(), if offered { 1 } else { 0 });
+    }
 }
 
 /// The server goes away for a station (`up` false) or comes back; waits until the station noticed.
