@@ -214,6 +214,9 @@ pub enum BrewCommand {
     /// Send SDS report to Brew (delivery acknowledgement)
     SendSdsReport { uuid: Uuid, status: u8 },
 
+    /// Tell the server when the station received the SDS `uuid` it just sent late (`sds-time`)
+    SendSdsTime { uuid: Uuid, received_ms: u64 },
+
     // ── Circuit / individual call commands ────────────────────────
     /// CMCE → Brew: initiate a circuit call setup to TetraPack (outbound)
     SendSetupRequest {
@@ -486,6 +489,7 @@ impl BrewCommand {
                 | BrewCommand::SendRssiUpdate { .. }
                 | BrewCommand::SendSds { .. }
                 | BrewCommand::SendSdsReport { .. }
+                | BrewCommand::SendSdsTime { .. }
                 | BrewCommand::Disconnect
         )
     }
@@ -1174,6 +1178,14 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             } else {
                                 tracing::debug!("BrewWorker: sent SDS_TRANSFER uuid={} {} bytes", uuid, data.len());
                             }
+                        }
+                    }
+                    BrewCommand::SendSdsTime { uuid, received_ms } => {
+                        // Only a server that offers the extension knows the message.
+                        if net_brew::feature_sds_enabled(&self.config)
+                            && self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_SDS_TIME)
+                        {
+                            self.send_logged(&build_service_sds_time(&uuid, received_ms), "SDS time");
                         }
                     }
                     BrewCommand::SendSdsReport { uuid, status } => {
