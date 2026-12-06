@@ -59,7 +59,7 @@ pub(super) enum BrewNotification {
 }
 
 impl BrewNotification {
-    fn enabled(self, config: &SharedConfig) -> bool {
+    pub(super) fn enabled(self, config: &SharedConfig) -> bool {
         match self {
             BrewNotification::Never => false,
             // Real Brew: only routable GSSIs. LST Dispatch occupies the Brew slot and needs

@@ -202,6 +202,9 @@ impl CmceBs {
         match route {
             LcmcRoute::CcRd => {
                 self.cc.route_rd_deliver(_queue, message);
+                for issi in self.cc.take_emergency_ended() {
+                    self.sds.emergency_ended_at_radio(issi);
+                }
             }
             LcmcRoute::SdsStatus => {
                 self.sds.route_status_deliver(_queue, message);

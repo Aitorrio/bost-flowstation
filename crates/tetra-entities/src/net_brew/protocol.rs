@@ -1080,6 +1080,28 @@ pub fn build_service_sds_time(uuid: &Uuid, received_ms: u64) -> Vec<u8> {
     buf
 }
 
+/// Service type telling the server that a radio's user ended the emergency at the radio (brew-server).
+pub const BREW_SERVICE_EMERGENCY_END: u8 = 0x2C;
+
+/// Brew extension a server offers (`X-Brew-Extensions`) when it accepts
+/// [`BREW_SERVICE_EMERGENCY_END`]
+pub const BREW_EXT_EMERGENCY_END: &str = "emergency-end";
+
+/// Build a `SERVICE_EMERGENCY_END` message: the user of radio `issi` ended the emergency at the
+/// radio (the owner released its emergency group call with U-DISCONNECT).
+///
+/// Not part of Brew as TetraPack / BrandMeister speak it: only send it to a server that offered
+/// [`BREW_EXT_EMERGENCY_END`].
+pub fn build_service_emergency_end(issi: u32) -> Vec<u8> {
+    let json = serde_json::json!({ "issi": issi }).to_string();
+    let mut buf = Vec::with_capacity(3 + json.len());
+    buf.push(BREW_CLASS_SERVICE);
+    buf.push(BREW_SERVICE_EMERGENCY_END);
+    buf.extend_from_slice(json.as_bytes());
+    buf.push(0); // NULL terminator
+    buf
+}
+
 /// Service type the server sends to the station a radio was registered on when it registered on
 /// another station without a handover prepared through the server: `{"issi":2320001}`
 /// (brew-server)

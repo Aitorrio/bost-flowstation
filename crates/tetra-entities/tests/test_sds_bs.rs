@@ -712,6 +712,11 @@ fn test_u_status_unregistered_dest_dropped() {
 
 /// Build a U-SETUP for a group call from `calling_issi` to `dest_gssi`.
 fn build_u_setup_group_msg(calling_issi: u32, dest_gssi: u32) -> SapMsg {
+    build_u_setup_group_msg_prio(calling_issi, dest_gssi, 0)
+}
+
+/// Like [`build_u_setup_group_msg`] with a call priority (15 = emergency).
+fn build_u_setup_group_msg_prio(calling_issi: u32, dest_gssi: u32, call_priority: u8) -> SapMsg {
     let u_setup = USetup {
         area_selection: 0,
         hook_method_selection: false,
@@ -724,7 +729,7 @@ fn build_u_setup_group_msg(calling_issi: u32, dest_gssi: u32) -> SapMsg {
             speech_service: Some(0),
         },
         request_to_transmit_send_data: false,
-        call_priority: 0,
+        call_priority,
         clir_control: 0,
         called_party_type_identifier: PartyTypeIdentifier::Ssi,
         called_party_ssi: Some(dest_gssi as u64),
@@ -1359,6 +1364,73 @@ fn test_emergency_not_cleared_by_sds_tl_delivery_report() {
             panic!("SDS-TL delivery report cleared the emergency for ISSI {source_issi} — it must not");
         }
     }
+}
+
+/// The user ends the emergency at the radio: the radio, owner of its emergency call (call priority
+/// 15), releases it with U-DISCONNECT "user requested disconnection" (TS 100 392-2 V3.10.1 clause
+/// 14.5.2.3.1; seen on a Motorola MTP6650). The station ends the radio's emergency at once instead
+/// of waiting for `clear_timeout_secs`, and tells the network entity. The owner ending an ordinary
+/// call while its emergency is up changes nothing.
+#[test]
+fn test_owner_ending_its_emergency_call_ends_the_emergency() {
+    use tetra_entities::net_telemetry::{TelemetryEvent, telemetry_channel};
+    use tetra_saps::control::call_control::CallControl;
+
+    debug::setup_logging_verbose();
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 1 };
+    let mut test = ComponentTest::from_config(brew_test_config(), Some(dltime));
+    test.populate_entities(vec![], vec![TetraEntity::Mle, TetraEntity::Brew]);
+    let (sink, source) = telemetry_channel();
+    let cmce = CmceBs::new(test.get_shared_config(), Some(sink), None);
+    test.register_entity(cmce);
+
+    let (radio, listener, gssi) = (1000001, 1000002, 100);
+    for action in [BrewSubscriberAction::Register, BrewSubscriberAction::Affiliate] {
+        test.submit_message(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Mm,
+            dest: TetraEntity::Cmce,
+            msg: SapMsgInner::MmSubscriberUpdate(MmSubscriberUpdate { issi: listener, groups: vec![gssi], action }),
+        });
+        test.run_stack(Some(1));
+    }
+    register_subscriber(&mut test, radio);
+    let ended = |msgs: &[SapMsg]| -> Vec<u32> {
+        msgs.iter()
+            .filter(|m| m.dest == TetraEntity::Brew)
+            .filter_map(|m| match &m.msg {
+                SapMsgInner::CmceCallControl(CallControl::EmergencyEnded { issi }) => Some(*issi),
+                _ => None,
+            })
+            .collect()
+    };
+    let cancelled = |source: &tetra_entities::net_telemetry::TelemetrySource| {
+        let mut n = 0;
+        while let Some(ev) = source.try_recv() {
+            if matches!(ev, TelemetryEvent::EmergencyCancel { source_issi } if source_issi == radio) {
+                n += 1;
+            }
+        }
+        n
+    };
+
+    // Emergency status, then an ordinary call (call ids start at 4) the radio ends itself.
+    test.submit_message(build_u_status_msg(radio, 9, 0));
+    test.run_stack(Some(1));
+    test.submit_message(build_u_setup_group_msg(radio, gssi));
+    test.run_stack(Some(2));
+    test.submit_message(build_u_disconnect_msg(radio, 4));
+    test.run_stack(Some(3));
+    assert!(ended(&test.dump_sinks()).is_empty(), "an ordinary call ends no emergency");
+    assert_eq!(cancelled(&source), 0, "the emergency stays");
+
+    // The emergency call, ended by its owner.
+    test.submit_message(build_u_setup_group_msg_prio(radio, gssi, 15));
+    test.run_stack(Some(2));
+    test.submit_message(build_u_disconnect_msg(radio, 5));
+    test.run_stack(Some(3));
+    assert_eq!(ended(&test.dump_sinks()), vec![radio], "the network entity is told once");
+    assert_eq!(cancelled(&source), 1, "the emergency ends at once");
 }
 
 /// Multi-cell: in a linked station a group SDS with members on this cell is delivered here AND

@@ -18,6 +18,7 @@ impl CcBsSubentity {
             ul_slot_preempted_issi: HashMap::new(),
             telemetry: None,
             ambience_armed: HashMap::new(),
+            emergency_ended: Vec::new(),
             deferred_restores: Vec::new(),
             deferred_individual_restores: Vec::new(),
             handover_reservations: Vec::new(),
@@ -493,6 +494,16 @@ impl CcBsSubentity {
             self.release_individual_call(queue, id, DisconnectCause::SwmiRequestedDisconnection);
         }
         groups.len() + individuals.len()
+    }
+
+    /// Radios whose user ended the emergency at the radio since the last call: the owner of an
+    /// emergency group call (priority 15) released it with U-DISCONNECT. The standard has no
+    /// message for leaving the emergency mode (TS 100 392-2 V3.10.1 only has the status
+    /// "Emergency", clause 14.8.34, and call priority 15, clause 14.8.12); a radio that ends
+    /// its emergency releases its emergency call this way (clause 14.5.2.3.1, seen on the
+    /// Motorola MTP6650), while an over in a running emergency ends with U-TX CEASED.
+    pub fn take_emergency_ended(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.emergency_ended)
     }
 
     pub fn kick_ms(&mut self, queue: &mut MessageQueue, issi: u32) -> bool {

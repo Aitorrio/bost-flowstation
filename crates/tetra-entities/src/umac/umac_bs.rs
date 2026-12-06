@@ -2882,6 +2882,7 @@ impl UmacBs {
             | CallControl::NetworkCircuitDtmf { .. }
             | CallControl::NetworkCircuitRelease { .. }
             | CallControl::SiteCallPriority { .. }
+            | CallControl::EmergencyEnded { .. }
             | CallControl::SiteHandoverPrepare { .. }
             | CallControl::SiteForwardRegistration { .. }
             | CallControl::SiteForwardRegistrationResult { .. }

@@ -1979,6 +1979,11 @@ impl TetraEntityTrait for BrewEntity {
                 };
                 self.handle_local_call_start(queue, call_id, source_issi, dest_gssi, carrier_num, ts, priority);
             }
+            SapMsgInner::CmceCallControl(CallControl::EmergencyEnded { issi }) => {
+                if self.connected && super::is_brew_issi_routable(&self.config, issi) {
+                    let _ = self.command_sender.send(BrewCommand::SendEmergencyEnd { issi });
+                }
+            }
             SapMsgInner::CmceCallControl(CallControl::SiteCallPriority { call_id, priority }) => {
                 self.next_call_priority = Some((call_id, priority.min(15)));
             }

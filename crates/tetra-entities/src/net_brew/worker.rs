@@ -217,6 +217,9 @@ pub enum BrewCommand {
     /// Tell the server when the station received the SDS `uuid` it just sent late (`sds-time`)
     SendSdsTime { uuid: Uuid, received_ms: u64 },
 
+    /// Tell the server that the user of `issi` ended the emergency at the radio (`emergency-end`)
+    SendEmergencyEnd { issi: u32 },
+
     // ── Circuit / individual call commands ────────────────────────
     /// CMCE → Brew: initiate a circuit call setup to TetraPack (outbound)
     SendSetupRequest {
@@ -490,6 +493,7 @@ impl BrewCommand {
                 | BrewCommand::SendSds { .. }
                 | BrewCommand::SendSdsReport { .. }
                 | BrewCommand::SendSdsTime { .. }
+                | BrewCommand::SendEmergencyEnd { .. }
                 | BrewCommand::Disconnect
         )
     }
@@ -1186,6 +1190,12 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             && self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_SDS_TIME)
                         {
                             self.send_logged(&build_service_sds_time(&uuid, received_ms), "SDS time");
+                        }
+                    }
+                    BrewCommand::SendEmergencyEnd { issi } => {
+                        // Only a server that offers the extension knows the message.
+                        if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_EMERGENCY_END) {
+                            self.send_logged(&build_service_emergency_end(issi), "emergency end");
                         }
                     }
                     BrewCommand::SendSdsReport { uuid, status } => {

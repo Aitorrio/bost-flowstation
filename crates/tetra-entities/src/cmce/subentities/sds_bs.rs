@@ -217,6 +217,11 @@ impl SdsBsSubentity {
         }
     }
 
+    /// The user ended the emergency at the radio (it released its emergency call).
+    pub fn emergency_ended_at_radio(&mut self, issi: u32) {
+        self.emergency_clear(issi, "ended at the radio");
+    }
+
     /// Operator/manual clear dispatched from the dashboard (`issi == 0` clears every session).
     pub fn clear_emergency_command(&mut self, issi: u32) {
         if issi == 0 {
