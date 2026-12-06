@@ -202,9 +202,14 @@ pub enum CallControl {
     },
     /// Circuit-call release
     NetworkCircuitRelease { brew_uuid: uuid::Uuid, cause: u8 },
-    /// Multi-cell only (CMCE → site switch, never forwarded to Brew/LST): priority of the local
-    /// group call whose `FloorGranted` follows, so the other cells get it at the same priority.
+    /// CMCE → network entity (Brew, or the multi-cell site switch, which passes it on): priority
+    /// of the local group call whose `FloorGranted` follows, so the network and the other cells
+    /// get it at the same priority (GROUP_TX priority). Sent only for a raised priority.
     SiteCallPriority { call_id: u16, priority: u8 },
+    /// CMCE → network entity (Brew, or the multi-cell site switch, which passes it on): the
+    /// owner of an emergency group call ended it with U-DISCONNECT, i.e. the user ended the
+    /// emergency at the radio.
+    EmergencyEnded { issi: u32 },
     /// Multi-cell only (MLE → site switch, never forwarded to Brew/LST): the MS was cleared by
     /// D-NEW-CELL to move to the sibling cell on `target_carrier` (announced cell reselection).
     SiteHandoverPrepare { issi: u32, target_carrier: u16 },

@@ -59,7 +59,7 @@ pub(super) enum BrewNotification {
 }
 
 impl BrewNotification {
-    fn enabled(self, config: &SharedConfig) -> bool {
+    pub(super) fn enabled(self, config: &SharedConfig) -> bool {
         match self {
             BrewNotification::Never => false,
             // Real Brew: only routable GSSIs. LST Dispatch occupies the Brew slot and needs
@@ -114,11 +114,10 @@ impl CcBsSubentity {
         }
 
         if notify_brew.enabled(&self.config) {
-            // Multi-cell: tell the site switch the call's priority (emergency calls must reach
-            // the other cells as emergency calls). Only raised priorities; 0 is the default.
-            if brew::is_site_linked(&self.config)
-                && let Some(priority) = self.active_calls.get(&grant.call_id).map(|c| c.priority).filter(|p| *p > 0)
-            {
+            // Tell the network entity (or the multi-cell site switch) the call's priority, so an
+            // emergency call reaches the network and the other cells as an emergency call
+            // (GROUP_TX priority). Only raised priorities; 0 is the default.
+            if let Some(priority) = self.active_calls.get(&grant.call_id).map(|c| c.priority).filter(|p| *p > 0) {
                 Self::push_control(
                     queue,
                     TetraEntity::Brew,

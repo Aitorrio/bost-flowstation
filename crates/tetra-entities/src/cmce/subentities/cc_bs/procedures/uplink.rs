@@ -1001,6 +1001,17 @@ impl CcBsSubentity {
         let is_call_owner = matches!(&call.origin, CallOrigin::Local { caller_addr } if caller_addr.ssi == sender.ssi);
         // Brew speaking: owner red must not tear the group (WiFi race vs Ethernet Hold/LE).
         let brew_holds_floor = !call.local_floor && call.brew_uuid.is_some();
+        // The owner releases its emergency call itself: the user ended the emergency at the radio.
+        // No ETSI message says "emergency over"; this is what a radio sends when its user leaves
+        // emergency mode during the call (seen on a Motorola MTP6650), TS 100 392-2 clause 14.5.2.3.1.
+        if is_call_owner && is_emergency_priority(call.priority) && disconnect_cause == DisconnectCause::UserRequestedDisconnection {
+            let gssi = call.dest_gssi;
+            tracing::info!("U-DISCONNECT: ISSI {} ended its emergency call call_id={}, emergency over", sender.ssi, call_id);
+            self.emergency_ended.push(sender.ssi);
+            if BrewNotification::IfGroupRoutable(gssi).enabled(&self.config) {
+                Self::push_control(queue, TetraEntity::Brew, CallControl::EmergencyEnded { issi: sender.ssi });
+            }
+        }
 
         if is_call_owner && brew_holds_floor {
             let brew_uuid = call.brew_uuid.expect("brew_holds_floor implies brew_uuid");

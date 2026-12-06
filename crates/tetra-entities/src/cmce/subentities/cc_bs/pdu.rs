@@ -18,6 +18,7 @@ impl CcBsSubentity {
             ul_slot_preempted_issi: HashMap::new(),
             telemetry: None,
             ambience_armed: HashMap::new(),
+            emergency_ended: Vec::new(),
             deferred_restores: Vec::new(),
             deferred_individual_restores: Vec::new(),
             handover_reservations: Vec::new(),
@@ -459,6 +460,52 @@ impl CcBsSubentity {
 
     /// Force-deregister an MS: release its active calls and clean up state.
     /// Returns true if the MS was known.
+    /// Operator end of an emergency (`ClearEmergency`): releases the running emergency calls
+    /// (call priority 15, TS 100 392-2 V3.10.1 clause 14.8.12) that radio `issi` set up or is
+    /// talking in on this cell (`issi` 0: those of every local radio). The SwMI may disconnect a
+    /// call at any phase (clauses 14.5.1.3.2 and 14.5.2.3.2, MS reaction 14.5.1.3.3 and
+    /// 14.5.2.3.3); D-RELEASE carries "SwMI requested disconnection" (clause 14.8.18, table 14.55).
+    /// The emergency mode in the radio itself is not changed by this: the radio may transmit again.
+    /// Returns the number of calls released.
+    pub fn release_emergency_calls(&mut self, queue: &mut MessageQueue, issi: u32) -> usize {
+        let of = |ssi: u32| issi == 0 || ssi == issi;
+        let groups: Vec<u16> = self
+            .active_calls
+            .iter()
+            .filter(|(_, c)| is_emergency_priority(c.priority))
+            .filter(|(_, c)| match c.origin {
+                CallOrigin::Local { caller_addr } => of(caller_addr.ssi) || (c.local_floor && of(c.source_issi)),
+                CallOrigin::Network { .. } => c.local_floor && of(c.source_issi),
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        let individuals: Vec<u16> = self
+            .individual_calls
+            .iter()
+            .filter(|(_, c)| is_emergency_priority(c.priority) && !c.calling_over_brew && of(c.calling_addr.ssi))
+            .map(|(&id, _)| id)
+            .collect();
+        for &id in &groups {
+            tracing::info!("CMCE: ClearEmergency issi={} releasing emergency group call_id={}", issi, id);
+            self.release_group_call(queue, id, DisconnectCause::SwmiRequestedDisconnection);
+        }
+        for &id in &individuals {
+            tracing::info!("CMCE: ClearEmergency issi={} releasing emergency individual call_id={}", issi, id);
+            self.release_individual_call(queue, id, DisconnectCause::SwmiRequestedDisconnection);
+        }
+        groups.len() + individuals.len()
+    }
+
+    /// Radios whose user ended the emergency at the radio since the last call: the owner of an
+    /// emergency group call (priority 15) released it with U-DISCONNECT. The standard has no
+    /// message for leaving the emergency mode (TS 100 392-2 V3.10.1 only has the status
+    /// "Emergency", clause 14.8.34, and call priority 15, clause 14.8.12); a radio that ends
+    /// its emergency releases its emergency call this way (clause 14.5.2.3.1, seen on the
+    /// Motorola MTP6650), while an over in a running emergency ends with U-TX CEASED.
+    pub fn take_emergency_ended(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.emergency_ended)
+    }
+
     pub fn kick_ms(&mut self, queue: &mut MessageQueue, issi: u32) -> bool {
         if !self.subscriber_groups.contains_key(&issi) {
             tracing::warn!("CMCE: kick_ms issi={} not found in subscriber_groups", issi);

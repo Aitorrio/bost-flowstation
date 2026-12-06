@@ -91,6 +91,8 @@ pub struct CcBsSubentity {
     /// ISSIs armed for ambience listening by the control channel ahead of the network setup
     /// that carries the speech path: ISSI -> time the command arrived.
     ambience_armed: HashMap<u32, TdmaTime>,
+    /// Radios whose user ended the emergency at the radio (see `take_emergency_ended`).
+    emergency_ended: Vec<u32>,
     /// U-CALL RESTOREs waiting for a Brew group call to come up on this cell
     deferred_restores: Vec<DeferredRestore>,
     /// U-CALL RESTOREs of individual calls waiting for the network's answer (separate station)
