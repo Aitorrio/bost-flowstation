@@ -119,7 +119,7 @@ impl DSdsData {
         buffer.write_bits(short_data_type_identifier as u64, 2);
 
         match &self.user_defined_data {
-            SdsUserData::Type1(value) => buffer.write_bits(*value as u64, 16),
+            SdsUserData::Type1(value) | SdsUserData::Status(value, _) => buffer.write_bits(*value as u64, 16),
             SdsUserData::Type2(value) => buffer.write_bits(*value as u64, 32),
             SdsUserData::Type3(value) => buffer.write_bits(*value, 64),
             SdsUserData::Type4(len_bits, data) => {
