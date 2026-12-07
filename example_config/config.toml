@@ -715,11 +715,11 @@ voice_service = true
 # network answer with a status of its own (TCCA TTR 001-01 clause 11.2 table 11 and clause 11.3):
 # FE00 "General status acknowledgement" once the called radio acknowledged the status on layer 2
 # (a group status and an emergency request at once), FE05 "Destination not reachable" when it did
-# not. The answer comes from the called address. Off by default: try it with your radios first,
-# a radio that does not know these values shows them as an incoming status.
+# not. The answer comes from the called address. On by default; switch it off here (or in Fleet
+# Control of the Brew server) when your radios show these values as an incoming status.
 #
 # [status]
-# ack = false                 # answer a radio's status with FE00 / FE05 (default false)
+# ack = true                  # answer a radio's status with FE00 / FE05 (default true)
 
 ###############################################################################
 

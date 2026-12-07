@@ -45,7 +45,8 @@ pub fn default_test_config_bs() -> StackConfig {
         telegram: None,
         health: CfgHealth::default(),
         emergency: CfgEmergency::default(),
-        status: tetra_config::bluestation::CfgStatus::default(),
+        // The tests switch the status answers on themselves.
+        status: tetra_config::bluestation::CfgStatus { ack: false },
         multi_network: CfgMultiNetwork::default(),
     }
 }
