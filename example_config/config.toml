@@ -475,6 +475,13 @@ voice_service = true
 # [security]
 # issi_whitelist = [2260571, 2260572, 2260575]
 #
+# Hardening of the registration (all optional):
+# honour_unauthenticated_detach = true    # take a U-ITSI-DETACH / migration teardown without
+#                                         # authentication (default true; false refuses it, a
+#                                         # forged detach then cannot throw a radio out)
+# max_registered_clients = 2048           # most radios in the registry (0 = unlimited)
+# registration_rate_limit_per_min = 30     # accepted registrations per minute and ISSI (0 = off)
+#
 # Authentication (ETSI EN 300 392-7 clause 4, TAA1): challenge radios with their 128-bit key K
 # when they register. off | optional | required. Fine on amateur allocations. Editable from the
 # dashboard (Security page).
@@ -673,6 +680,7 @@ voice_service = true
 # alert_lip = true                # LIP/APRS position beacon
 # alert_backhaul = true           # Brew backhaul up/down
 # alert_critical_logs = true      # forward the stack's WARN/ERROR log lines
+# alert_health = true             # station health changes (ok / degraded / critical)
 # alert_system_ip = false         # "System IP info": host name, LAN address and interface,
 #                                 # WAN address and Wi-Fi network once online after a start
 #                                 # and whenever one changes (default false; the WAN address
@@ -837,6 +845,9 @@ voice_service = true
 # OPTIONAL: enabled = false keeps the section but does not connect (default true; the
 # switch on the dashboard's Infrastructure page).
 # enabled = false
+# fleet_control = false               # OPTIONAL: Fleet Control, the Brew server may manage this
+#                                     # station over this channel (config, update, restart;
+#                                     # default false; also on the Infrastructure page)
 
 ###############################################################################
 
@@ -873,6 +884,12 @@ voice_service = true
 # (REREGISTER + AFFILIATE, only while no call runs). Helps with servers that stop sending a
 # group's calls after a long quiet time. 0 = off (default); 10 to 600 minutes.
 # reregister_minutes = 30
+
+# A change of this link made on the dashboard or by the Brew server (Fleet Control) is applied
+# live: the link reconnects once no call runs, at the latest after live_wait_secs (default 60).
+# live_apply_immediately = true reconnects at once, also during calls (default false).
+# live_wait_secs = 60
+# live_apply_immediately = false
 
 # Additional initial latency in frames for inbound Brew jitter playback.
 # Default: 0. Increase if you hear audio artifacts at the start of transmissions.
