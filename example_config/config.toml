@@ -697,6 +697,24 @@ voice_service = true
 
 ###############################################################################
 
+# OPTIONAL: Pre-coded status messages
+#
+# A radio sends a status with U-STATUS. It is delivered as D-STATUS to a radio or to the members
+# of a group on this station, and handed to the Brew server for everybody else; a server that
+# offers `status-msg` keeps it a status on the way to other stations.
+#
+# ETSI TS 100 392-2 has no layer 3 answer to a status. The TETRA Interoperability Profile lets the
+# network answer with a status of its own (TCCA TTR 001-01 clause 11.2 table 11 and clause 11.3):
+# FE00 "General status acknowledgement" once the called radio acknowledged the status on layer 2
+# (a group status and an emergency request at once), FE05 "Destination not reachable" when it did
+# not. The answer comes from the called address. Off by default: try it with your radios first,
+# a radio that does not know these values shows them as an incoming status.
+#
+# [status]
+# ack = false                 # answer a radio's status with FE00 / FE05 (default false)
+
+###############################################################################
+
 # OPTIONAL: Web dashboard — accessible at https://<BTS-IP>/ (HTTP :80 redirects to HTTPS)
 #
 # Live view of terminals, active calls, log, config editor, kick and SDS.

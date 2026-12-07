@@ -526,8 +526,9 @@ impl BrewEntity {
                     destination,
                     data,
                     length_bits,
+                    status,
                 } => {
-                    self.handle_sds_transfer(queue, uuid, source, destination, data, length_bits);
+                    self.handle_sds_transfer(queue, uuid, source, destination, data, length_bits, status);
                 }
                 BrewEvent::SdsReport { uuid, status } => {
                     tracing::debug!("BrewEntity: SDS report uuid={} status={}", uuid, status);
@@ -2934,6 +2935,7 @@ impl BrewEntity {
         destination: u32,
         data: Vec<u8>,
         length_bits: u16,
+        status: Option<(u16, bool)>,
     ) {
         tracing::info!(
             "BrewEntity: SDS transfer uuid={} src={} dst={} {} bytes",
@@ -2957,7 +2959,11 @@ impl BrewEntity {
         // Brew protocol always delivers SDS as variable-length (Type 4). This means the
         // downlink D-SDS-DATA will use SDTI=3, even if the original uplink was a 16-bit
         // pre-coded status (SDTI=0 / Type 1). This is a Brew protocol constraint.
-        let user_defined_data = SdsUserData::Type4(length_bits, data);
+        // A server with `status-msg` names a pre-coded status as such: it goes out as D-STATUS.
+        let user_defined_data = match status {
+            Some((value, acked)) => SdsUserData::Status(value, acked),
+            None => SdsUserData::Type4(length_bits, data),
+        };
 
         // Forward to CMCE SDS subentity for downlink delivery
         // Set dltime to next ts1 to ensure it gets sent on MCCH
@@ -3031,6 +3037,10 @@ impl BrewEntity {
             destination: sds.dest_issi,
             data: sds.user_defined_data.to_arr(),
             length_bits: sds.user_defined_data.length_bits(),
+            status: match sds.user_defined_data {
+                SdsUserData::Status(value, acked) => Some((value, acked)),
+                _ => None,
+            },
         });
         uuid
     }

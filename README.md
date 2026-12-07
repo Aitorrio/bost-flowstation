@@ -41,6 +41,7 @@ Based on FlowStation by **Razvan Zeces / YO6RZV** (itself built on [tetra-bluest
 | **Multi Network** *(new in v0.5.6)* | One network per cell, migration (ETSI 16.4.1.1 b) and radios of other networks through the Brew server; the cell a radio uses decides the network it talks in (e.g. own Brew network or TetraPack / Brandmeister); switch on the **Infrastructure** page (off removes the extra networks again; with several networks the Brew profile select shows "Multi Network active") |
 | **Fleet Control** *(new in v0.5.11)* | Manage many stations from the Brew server: software and state at a glance, remote and live update, maintenance banner and restart, read and change the config, graphs and alarms; each station opts in |
 | **SDR On/Off switch** *(unreleased)* | Take an additional SDR off the air and back on from the Cells page, live, with its settings kept in `config.toml` |
+| **Pre-coded status messages** *(unreleased)* | A status stays a status between stations and cells (`status-msg`), reaches the members of a group, and can be acknowledged to the sender with FE00 / FE05 (`[status] ack`, TCCA TTR 001-01 clause 11) |
 | **Ambience Listening (SS-AL)** *(new in v0.5.4)* | Dispatcher-invoked receive-only call: a supporting radio connects and keys its mic on its own (indicated on the radio, not covert) |
 | **Request for Location (LIP)** *(new in v0.5.4)* | Dispatcher asks a radio for its position (once or polled); the LIP report reaches the console that requested it |
 

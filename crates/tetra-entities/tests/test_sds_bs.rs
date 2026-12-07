@@ -649,7 +649,7 @@ fn test_u_status_brew_forward() {
     if let SapMsgInner::CmceSdsData(ref sds) = brew_msg.msg {
         assert_eq!(sds.source_issi, 1000001);
         assert_eq!(sds.dest_issi, 5000001);
-        assert_eq!(sds.user_defined_data, SdsUserData::Type1(0x8210));
+        assert_eq!(sds.user_defined_data, SdsUserData::Status(0x8210, false), "a status travels as a status, nobody answered it yet");
     } else {
         panic!("Expected CmceSdsData message at Brew sink");
     }
@@ -1522,4 +1522,198 @@ fn test_group_sds_extension_honours_sds_feature_and_whitelist() {
         group_sds_test(&["group-sds"], |c| c.brew.as_mut().unwrap().whitelisted_ssis = Some(vec![100])),
         (1, 1)
     );
+}
+
+// ── Pre-coded status: delivery and the answer of the network (`[status] ack`) ──────────────
+// TCCA TTR 001-01 V7.0.0 clause 11: FE00 "General status acknowledgement", FE05 "Destination not
+// reachable" (table 11); the answer comes from the address the status went to (clause 11.3).
+
+/// A Cmce with Mle and Brew sinks; `ack` is `[status] ack`, `brew` switches Brew forwarding on.
+fn status_test(ack: bool, brew: bool) -> ComponentTest {
+    debug::setup_logging_verbose();
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 1 };
+    let mut config = if brew { brew_test_config() } else { ComponentTest::get_default_test_config(StackMode::Bs) };
+    config.status.ack = ack;
+    let mut test = ComponentTest::from_config(config, Some(dltime));
+    test.populate_entities(vec![TetraEntity::Cmce], vec![TetraEntity::Mle, TetraEntity::Brew]);
+    test
+}
+
+/// The pre-coded status values of the D-STATUS PDUs to `ssi`, with the calling party of each.
+fn statuses_to(msgs: &[SapMsg], ssi: u32) -> Vec<(u64, u16)> {
+    d_status_to(msgs, ssi).into_iter().map(|d| (d.calling_party_address_ssi.unwrap_or(0), d.pre_coded_status.into_raw())).collect()
+}
+
+/// The statuses handed to the network: source, destination, value, already answered.
+fn brew_statuses(msgs: &[SapMsg]) -> Vec<(u32, u32, u16, bool)> {
+    msgs.iter()
+        .filter_map(|m| match &m.msg {
+            SapMsgInner::CmceSdsData(s) if m.dest == TetraEntity::Brew => match s.user_defined_data {
+                SdsUserData::Status(v, a) => Some((s.source_issi, s.dest_issi, v, a)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The report handle of the D-STATUS to `ssi`: the test plays layer 2 with it.
+fn reporter_to(msgs: &[SapMsg], ssi: u32) -> Option<tetra_core::TxReporter> {
+    d_sds_to(msgs, ssi).into_iter().find_map(|p| p.tx_reporter.clone())
+}
+
+/// Without `[status] ack` nothing changes: the status is delivered, the sender hears nothing,
+/// whatever layer 2 says (ETSI TS 100 392-2 clause 14.7.2.7, U-STATUS "Response expected: -").
+#[test]
+fn status_is_not_answered_unless_switched_on() {
+    let mut test = status_test(false, false);
+    register_subscriber(&mut test, 1000001);
+    register_subscriber(&mut test, 2000001);
+    test.submit_message(build_u_status_msg(1000001, 2000001, 0x8210));
+    test.run_stack(Some(1));
+    let out = test.dump_sinks();
+    assert_eq!(statuses_to(&out, 2000001), [(1000001, 0x8210)]);
+    assert!(reporter_to(&out, 2000001).is_none(), "nobody waits for layer 2");
+    test.run_stack(Some(3));
+    assert!(statuses_to(&test.dump_sinks(), 1000001).is_empty());
+}
+
+/// With `[status] ack` the sender gets FE00 from the called radio once that radio acknowledged
+/// the D-STATUS on layer 2, and not before.
+#[test]
+fn status_is_acknowledged_after_the_radio_took_it() {
+    let mut test = status_test(true, false);
+    register_subscriber(&mut test, 1000001);
+    register_subscriber(&mut test, 2000001);
+    test.submit_message(build_u_status_msg(1000001, 2000001, 0x8210));
+    test.run_stack(Some(2));
+    let out = test.dump_sinks();
+    assert_eq!(statuses_to(&out, 2000001), [(1000001, 0x8210)]);
+    assert!(statuses_to(&out, 1000001).is_empty(), "no answer before layer 2 reported");
+    reporter_to(&out, 2000001).map(|r| { r.mark_transmitted(); r.mark_acknowledged() }).expect("the D-STATUS is watched");
+    test.run_stack(Some(1));
+    let out = test.dump_sinks();
+    assert_eq!(statuses_to(&out, 1000001), [(2000001, 0xFE00)]);
+    assert!(reporter_to(&out, 1000001).is_none(), "the answer itself is not watched");
+    test.run_stack(Some(2));
+    assert!(statuses_to(&test.dump_sinks(), 1000001).is_empty(), "answered once");
+}
+
+/// A radio that does not acknowledge the D-STATUS: the sender gets FE05.
+#[test]
+fn status_to_a_silent_radio_is_answered_not_reachable() {
+    let mut test = status_test(true, false);
+    register_subscriber(&mut test, 1000001);
+    register_subscriber(&mut test, 2000001);
+    test.submit_message(build_u_status_msg(1000001, 2000001, 0x8210));
+    test.run_stack(Some(1));
+    reporter_to(&test.dump_sinks(), 2000001).map(|r| { r.mark_transmitted(); r.mark_lost() }).expect("the D-STATUS is watched");
+    test.run_stack(Some(1));
+    assert_eq!(statuses_to(&test.dump_sinks(), 1000001), [(2000001, 0xFE05)]);
+}
+
+/// An address nobody has here and no network to try: FE05 at once. Without the switch, nothing.
+#[test]
+fn status_to_nobody_is_answered_not_reachable() {
+    for (ack, expect) in [(true, vec![(9999999u64, 0xFE05u16)]), (false, vec![])] {
+        let mut test = status_test(ack, false);
+        register_subscriber(&mut test, 1000001);
+        test.submit_message(build_u_status_msg(1000001, 9999999, 0x8210));
+        test.run_stack(Some(1));
+        assert_eq!(statuses_to(&test.dump_sinks(), 1000001), expect, "ack = {ack}");
+    }
+}
+
+/// The answers themselves (FE00 to FE1F) and SDS-TL short reports are delivered but never
+/// answered: two stations with the switch on would answer each other for ever.
+#[test]
+fn status_answers_are_not_answered() {
+    for value in [0xFE00u16, 0xFE05, 0xFE1F, 0x7C00] {
+        let mut test = status_test(true, false);
+        register_subscriber(&mut test, 1000001);
+        register_subscriber(&mut test, 2000001);
+        test.submit_message(build_u_status_msg(1000001, 2000001, value));
+        test.run_stack(Some(1));
+        let out = test.dump_sinks();
+        assert_eq!(statuses_to(&out, 2000001).len(), 1, "0x{value:04X} is delivered");
+        assert!(reporter_to(&out, 2000001).is_none(), "0x{value:04X} is not watched");
+        test.submit_message(build_u_status_msg(1000001, 9999999, value));
+        test.run_stack(Some(2));
+        assert!(statuses_to(&test.dump_sinks(), 1000001).is_empty(), "0x{value:04X} is not answered");
+    }
+}
+
+/// A status to a group goes to the members here as one D-STATUS to the GSSI (it was dropped
+/// before). With the switch the sender gets FE00 at once: a group has no layer 2 acknowledgement
+/// (TTR 001-01 clause 11.3.2). The network gets it marked as answered.
+#[test]
+fn group_status_reaches_the_members_and_is_answered_by_the_cell() {
+    for ack in [false, true] {
+        let mut test = status_test(ack, true);
+        for issi in [1000001, 1000002, 1000003] {
+            register_subscriber(&mut test, issi);
+            affiliate_subscriber(&mut test, issi, 100);
+        }
+        test.submit_message(build_u_status_msg(1000001, 100, 0x8002));
+        test.run_stack(Some(1));
+        let out = test.dump_sinks();
+        let to_group: Vec<_> = d_sds_to(&out, 100);
+        assert_eq!(to_group.len(), 1, "one D-STATUS for the group");
+        assert_eq!(to_group[0].main_address.ssi_type, SsiType::Gssi);
+        assert_eq!(statuses_to(&out, 100), [(1000001, 0x8002)]);
+        assert_eq!(statuses_to(&out, 1000001), if ack { vec![(100, 0xFE00)] } else { vec![] }, "ack = {ack}");
+        assert_eq!(brew_statuses(&out), [(1000001, 100, 0x8002, ack)], "the network hears who answered");
+    }
+}
+
+/// An emergency request is acknowledged with FE00 (TTR 001-01 clause 11.3.4, "shall be
+/// acknowledged") by the cell that received it, with the switch on.
+#[test]
+fn emergency_status_is_acknowledged() {
+    for ack in [false, true] {
+        let mut test = status_test(ack, false);
+        register_subscriber(&mut test, 1000001);
+        test.submit_message(build_u_status_msg(1000001, 9, 0));
+        test.run_stack(Some(1));
+        assert_eq!(statuses_to(&test.dump_sinks(), 1000001), if ack { vec![(9, 0xFE00)] } else { vec![] }, "ack = {ack}");
+    }
+}
+
+/// A status from the network goes out as D-STATUS (it was short data before). The cell that
+/// delivers it answers towards the network after layer 2, unless the sender's cell did already.
+#[test]
+fn status_from_the_network_is_a_d_status_and_answered_back() {
+    let from_brew = |answered: bool| SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Brew,
+        dest: TetraEntity::Cmce,
+        msg: SapMsgInner::CmceSdsData(CmceSdsData { source_issi: 3000001, dest_issi: 2000001, user_defined_data: SdsUserData::Status(0x8003, answered) }),
+    };
+    let mut test = status_test(true, true);
+    register_subscriber(&mut test, 2000001);
+    test.submit_message(from_brew(false));
+    test.run_stack(Some(1));
+    let out = test.dump_sinks();
+    assert_eq!(statuses_to(&out, 2000001), [(3000001, 0x8003)]);
+    assert_eq!(count_d_sds_data(&out), 1, "nothing else on the air");
+    assert!(brew_statuses(&out).is_empty());
+    reporter_to(&out, 2000001).map(|r| { r.mark_transmitted(); r.mark_acknowledged() }).expect("watched");
+    test.run_stack(Some(1));
+    assert_eq!(brew_statuses(&test.dump_sinks()), [(2000001, 3000001, 0xFE00, false)]);
+
+    // Answered by the sender's cell already (an emergency request): delivered, not answered again.
+    test.submit_message(from_brew(true));
+    test.run_stack(Some(1));
+    let out = test.dump_sinks();
+    assert_eq!(statuses_to(&out, 2000001), [(3000001, 0x8003)]);
+    assert!(reporter_to(&out, 2000001).is_none());
+
+    // Switch off: delivered as D-STATUS all the same, no answer.
+    let mut test = status_test(false, true);
+    register_subscriber(&mut test, 2000001);
+    test.submit_message(from_brew(false));
+    test.run_stack(Some(1));
+    let out = test.dump_sinks();
+    assert_eq!(statuses_to(&out, 2000001), [(3000001, 0x8003)]);
+    assert!(reporter_to(&out, 2000001).is_none());
 }
