@@ -100,6 +100,12 @@ impl CcBsSubentity {
         });
 
         if notify_umac {
+            // A local talker owns the group's downlink again: a network over earlier in this
+            // call (hang time) switched it to the network, and without switching back the other
+            // local radios see the call but hear nothing.
+            if grant.is_group {
+                Self::signal_umac_set_dl_media_source(queue, grant.carrier_num, grant.ts, CircuitDlMediaSource::LocalLoopback);
+            }
             Self::push_control(
                 queue,
                 TetraEntity::Umac,
