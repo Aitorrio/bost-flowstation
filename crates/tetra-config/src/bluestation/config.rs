@@ -4,7 +4,7 @@ use tetra_core::CellId;
 use tetra_core::freqs::FreqInfo;
 
 use crate::bluestation::{
-    CfgAprsWx, CfgAsterisk, CfgCellInfo, CfgControl, CfgDapnet, CfgEmergency, CfgExtraCell, CfgGeoalarm, CfgHealth, CfgMultiNetwork, CfgNetInfo, CfgPhyIo, CfgRecovery,
+    CfgAprsWx, CfgAsterisk, CfgCellInfo, CfgControl, CfgDapnet, CfgEmergency, CfgExtraCell, CfgStatus, CfgGeoalarm, CfgHealth, CfgMultiNetwork, CfgNetInfo, CfgPhyIo, CfgRecovery,
     CfgSecurity, CfgSnomNotify, CfgSoapySdr, CfgTpg2200Action, CfgWxService, PhyBackend, StackState, rxlev_access_min_code,
 };
 
@@ -184,6 +184,8 @@ pub struct StackConfig {
     /// Emergency-state handling. Always present (defaults: LOCAL-only — no Brew forward,
     /// telegram_alert ON, clear_timeout_secs 30). See [`CfgEmergency`].
     pub emergency: CfgEmergency,
+    /// `[status]`: answers to pre-coded status messages. See [`CfgStatus`].
+    pub status: CfgStatus,
 
     /// Multi Network: radios of other networks by migration (clause 16.4.1.1 b)). Default off.
     pub multi_network: CfgMultiNetwork,

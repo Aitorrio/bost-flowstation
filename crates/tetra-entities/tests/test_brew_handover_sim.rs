@@ -36,7 +36,7 @@ use tetra_pdus::cmce::enums::{
 use tetra_pdus::cmce::fields::basic_service_information::BasicServiceInformation;
 use tetra_pdus::cmce::pdus::{
     d_call_restore::DCallRestore, d_connect::DConnect, d_info::DInfo, d_setup::DSetup, u_call_restore::UCallRestore, u_connect::UConnect,
-    u_disconnect::UDisconnect, u_sds_data::USdsData, u_setup::USetup, u_tx_ceased::UTxCeased, u_tx_demand::UTxDemand,
+    d_status::DStatus, u_disconnect::UDisconnect, u_sds_data::USdsData, u_status::UStatus, u_setup::USetup, u_tx_ceased::UTxCeased, u_tx_demand::UTxDemand,
 };
 use tetra_pdus::mle::enums::mle_protocol_discriminator::MleProtocolDiscriminator;
 use tetra_pdus::mle::pdus::{u_prepare::UPrepare, u_restore::URestore};
@@ -205,6 +205,10 @@ struct Relay {
     sds_times: Vec<(usize, Uuid, u64)>,
     /// Every SERVICE_EMERGENCY_END a station sent: (station, issi)
     emergency_ends: Vec<(usize, u32)>,
+    /// SERVICE_STATUS_MSG whose SDS has not come yet: session -> the message as sent
+    status_open: HashMap<Uuid, Vec<u8>>,
+    /// Every SERVICE_STATUS_MSG a station sent: (station, status, already answered)
+    status_marks: Vec<(usize, u16, bool)>,
 }
 
 impl Relay {
@@ -322,8 +326,13 @@ impl Relay {
                 let Some((source, destination, header)) = self.sds_open.remove(&frame.identifier) else { return };
                 self.sds_up.push((from, source, destination));
                 self.sds_sessions.push(frame.identifier);
+                // brew-server `status-msg`: a status stays one on the way to the other station.
+                let mark = self.status_open.remove(&frame.identifier);
                 for to in self.sds_targets(destination) {
                     if to != from {
+                        if let Some(mark) = &mark {
+                            send(to, mark);
+                        }
                         send(to, &header);
                         send(to, data);
                         self.sds_down.push((to, destination));
@@ -355,6 +364,11 @@ impl Relay {
                 BREW_SERVICE_SDS_TIME => {
                     let json: serde_json::Value = serde_json::from_str(&svc.json_data).unwrap();
                     self.sds_times.push((from, json["uuid"].as_str().unwrap().parse().unwrap(), json["received_ms"].as_u64().unwrap()));
+                }
+                BREW_SERVICE_STATUS_MSG => {
+                    let (uuid, status, acked) = parse_status_msg(&svc.json_data).unwrap();
+                    self.status_marks.push((from, status, acked));
+                    self.status_open.insert(uuid, data.to_vec());
                 }
                 BREW_SERVICE_EMERGENCY_END => {
                     let json: serde_json::Value = serde_json::from_str(&svc.json_data).unwrap();
@@ -3601,6 +3615,164 @@ fn sim_owner_ending_its_emergency_call_tells_the_server() {
         sim.steps(200);
         assert_eq!(sim.relay.emergency_ends.len(), if offered { 1 } else { 0 });
     }
+}
+
+fn u_status(issi: u32, dest_ssi: u32, status: u16) -> SapMsg {
+    let pdu = UStatus {
+        area_selection: 0,
+        called_party_type_identifier: PartyTypeIdentifier::Ssi,
+        called_party_short_number_address: None,
+        called_party_ssi: Some(dest_ssi as u64),
+        called_party_extension: None,
+        pre_coded_status: tetra_pdus::cmce::enums::pre_coded_status::PreCodedStatus::from(status),
+        external_subscriber_number: None,
+        dm_ms_address: None,
+    };
+    uplink(issi, MleProtocolDiscriminator::Cmce, |b| pdu.to_bitbuf(b).unwrap())
+}
+
+/// The D-STATUS PDUs a station sent to `ssi`: (calling party, pre-coded status).
+fn statuses_on_air(air: &[SapMsg], ssi: u32) -> Vec<(u64, u16)> {
+    air_to(air, ssi)
+        .iter()
+        .filter_map(|bits| DStatus::from_bitbuf(&mut BitBuffer::from_bitstr(bits.strip_prefix(PD_CMCE)?)).ok())
+        .map(|d| (d.calling_party_address_ssi.unwrap_or(0), d.pre_coded_status.into_raw()))
+        .collect()
+}
+
+/// Plays layer 2 of radio `issi`: it acknowledges what the station sent it on the basic link.
+/// Returns how many PDUs were waiting for that.
+fn radio_acknowledges(air: &[SapMsg], issi: u32) -> usize {
+    let mut n = 0;
+    for m in air {
+        if let SapMsgInner::TlaTlDataReqBl(r) = &m.msg
+            && r.main_address.ssi == issi
+            && let Some(reporter) = &r.tx_reporter
+            && reporter.get_state() == tetra_core::TxState::Pending
+        {
+            reporter.mark_transmitted();
+            reporter.mark_acknowledged();
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Ten stations, thirty radios, every station with `[status] ack`. A radio sends a pre-coded
+/// status to a radio on another station, then one to its group, which has radios on five stations.
+///
+/// With `status-msg` the status stays a status: D-STATUS at the far radio (ETSI TS 100 392-2
+/// clause 14.7.1.11), and once that radio acknowledged it on layer 2 its station answers FE00,
+/// which reaches the sender as D-STATUS from the called radio (TCCA TTR 001-01 clause 11.3.1).
+/// The group status is answered once, by the sender's own cell (clause 11.3.2), and reaches the
+/// members on the other stations as D-STATUS to the group, which nobody answers again.
+///
+/// A server without the extension gets the same 16 bits as before, nothing new, and passes them
+/// on as short data; there is no answer from the far station then.
+#[test]
+fn sim_status_between_stations_and_its_answer() {
+    for offered in [true, false] {
+        let mut extensions = EXTENSIONS.to_vec();
+        extensions.push(BREW_EXT_GROUP_SDS);
+        if offered {
+            extensions.push(BREW_EXT_STATUS_MSG);
+        }
+        let las: Vec<u16> = (1..=STATIONS as u16).collect();
+        let mut sim = Sim::with_config(&las, &extensions, &|_, c| c.status.ack = true);
+        for n in 0..RADIOS {
+            let (issi, station, gssi) = sds_radio(n);
+            sim.register(station, issi, LocationUpdateType::RoamingLocationUpdating, &[gssi]);
+        }
+        sim.steps(50);
+        sim.clear_air();
+        let (a, a_home, gssi) = sds_radio(0);
+        let (b, b_home, _) = sds_radio(7);
+        assert_ne!(a_home, b_home);
+
+        // To a radio on another station.
+        sim.submit(a_home, u_status(a, b, 0x8004));
+        if offered {
+            sim.run_until("the status is on air at the other station", |s| statuses_on_air(&s.stations[b_home].air, b) == [(a as u64, 0x8004)]);
+            sim.steps(100);
+            assert!(statuses_on_air(&sim.stations[a_home].air, a).is_empty(), "no answer before the radio acknowledged");
+            assert_eq!(radio_acknowledges(&sim.stations[b_home].air, b), 1);
+            sim.run_until("the sender has its answer", |s| statuses_on_air(&s.stations[a_home].air, a) == [(b as u64, 0xFE00)]);
+            sim.steps(100);
+            assert_eq!(sim.relay.status_marks, [(a_home, 0x8004, false), (b_home, 0xFE00, false)]);
+            assert_eq!(radio_acknowledges(&sim.stations[a_home].air, a), 0, "the answer is not watched: it is never answered");
+        } else {
+            sim.run_until("the 16 bits are on air at the other station", |s| sds_on_air(&s.stations[b_home].air, b, &[0x80, 0x04]) == 1);
+            sim.steps(100);
+            assert!(statuses_on_air(&sim.stations[b_home].air, b).is_empty());
+            assert!(statuses_on_air(&sim.stations[a_home].air, a).is_empty());
+        }
+        let up = sim.relay.sds_up.len();
+        assert_eq!(sim.relay.sds_up[..], if offered { vec![(a_home, a, b), (b_home, b, a)] } else { vec![(a_home, a, b)] });
+
+        // To its group.
+        sim.clear_air();
+        sim.submit(a_home, u_status(a, gssi, 0x8005));
+        sim.run_until("the group status reached the network", |s| s.relay.sds_up.len() == up + 1);
+        sim.steps(200);
+        assert_eq!(statuses_on_air(&sim.stations[a_home].air, a), [(gssi as u64, 0xFE00)], "answered by its own cell, once");
+        for st in stations_of(gssi) {
+            let on_air = statuses_on_air(&sim.stations[st].air, gssi);
+            if offered || st == a_home {
+                assert_eq!(on_air, [(a as u64, 0x8005)], "station {st}");
+            } else {
+                assert!(on_air.is_empty(), "station {st}: short data as before");
+            }
+        }
+        assert_eq!(sim.relay.sds_up.len(), up + 1, "no station answers a group status again");
+        if offered {
+            assert_eq!(sim.relay.status_marks[2..], [(a_home, 0x8005, true)]);
+        } else {
+            assert!(sim.relay.status_marks.is_empty(), "a server without status-msg gets nothing new");
+        }
+    }
+}
+
+/// A station with two cells among ten stations, `[status] ack` on: a status between radios on its
+/// two cells never leaves the station. It is a D-STATUS on the other cell, and the answer of that
+/// cell (after the radio's layer 2 acknowledgement) comes back to the sender on its own cell.
+/// The same towards a radio on another station, from the second cell.
+#[test]
+fn sim_multi_cell_status_between_cells_and_its_answer() {
+    let mut extensions = EXTENSIONS.to_vec();
+    extensions.push(BREW_EXT_STATUS_MSG);
+    let mut sim = multi_cell_sim_with(11, &extensions, Vec::new(), &|_, c| c.status.ack = true);
+    for cell in [0, SIBLING] {
+        let shared = sim.stations[cell].test.get_shared_config();
+        let mut config = (*shared.config()).clone();
+        config.status.ack = true;
+        shared.replace_config(config).unwrap();
+    }
+    let radios: Vec<u32> = (0..26).map(|r| FIRST_ISSI + 700 + r).collect();
+    for (n, &radio) in radios.iter().enumerate() {
+        let home = match n % 3 {
+            0 => 0,
+            1 => SIBLING,
+            _ => 1 + n % (STATIONS - 1),
+        };
+        register_on_cell(&mut sim, home, radio, LocationUpdateType::RoamingLocationUpdating, &[GROUPS[n % 5]]);
+    }
+    sim.steps(50);
+    sim.clear_air();
+    let (a, b, far) = (radios[0], radios[1], radios[2]);
+    let far_home = 1 + 2 % (STATIONS - 1);
+    let up = sim.relay.sds_up.len();
+
+    sim.submit(0, u_status(a, b, 0x8006));
+    sim.run_until("the status is on air on the other cell", |s| statuses_on_air(&s.stations[SIBLING].air, b) == [(a as u64, 0x8006)]);
+    assert_eq!(radio_acknowledges(&sim.stations[SIBLING].air, b), 1);
+    sim.run_until("the sender has its answer on its cell", |s| statuses_on_air(&s.stations[0].air, a) == [(b as u64, 0xFE00)]);
+    sim.steps(100);
+    assert_eq!(sim.relay.sds_up.len(), up, "nothing of it went to the network");
+
+    sim.submit(SIBLING, u_status(b, far, 0x8007));
+    sim.run_until("the status is on air at the other station", |s| statuses_on_air(&s.stations[far_home].air, far) == [(b as u64, 0x8007)]);
+    assert_eq!(radio_acknowledges(&sim.stations[far_home].air, far), 1);
+    sim.run_until("the sender on the second cell has its answer", |s| statuses_on_air(&s.stations[SIBLING].air, b) == [(a as u64, 0x8006), (far as u64, 0xFE00)]);
 }
 
 /// The server goes away for a station (`up` false) or comes back; waits until the station noticed.

@@ -475,6 +475,13 @@ voice_service = true
 # [security]
 # issi_whitelist = [2260571, 2260572, 2260575]
 #
+# Hardening of the registration (all optional):
+# honour_unauthenticated_detach = true    # take a U-ITSI-DETACH / migration teardown without
+#                                         # authentication (default true; false refuses it, a
+#                                         # forged detach then cannot throw a radio out)
+# max_registered_clients = 2048           # most radios in the registry (0 = unlimited)
+# registration_rate_limit_per_min = 30     # accepted registrations per minute and ISSI (0 = off)
+#
 # Authentication (ETSI EN 300 392-7 clause 4, TAA1): challenge radios with their 128-bit key K
 # when they register. off | optional | required. Fine on amateur allocations. Editable from the
 # dashboard (Security page).
@@ -673,6 +680,7 @@ voice_service = true
 # alert_lip = true                # LIP/APRS position beacon
 # alert_backhaul = true           # Brew backhaul up/down
 # alert_critical_logs = true      # forward the stack's WARN/ERROR log lines
+# alert_health = true             # station health changes (ok / degraded / critical)
 # alert_system_ip = false         # "System IP info": host name, LAN address and interface,
 #                                 # WAN address and Wi-Fi network once online after a start
 #                                 # and whenever one changes (default false; the WAN address
@@ -694,6 +702,24 @@ voice_service = true
 # forward_to_brew = false     # also forward the emergency status to Brew (default false, LOCAL-only)
 # telegram_alert = true       # Telegram alert when an emergency ENTERS, not on re-sends (default true)
 # clear_timeout_secs = 30     # auto-clear after this many seconds with no emergency status (5..=600)
+
+###############################################################################
+
+# OPTIONAL: Pre-coded status messages
+#
+# A radio sends a status with U-STATUS. It is delivered as D-STATUS to a radio or to the members
+# of a group on this station, and handed to the Brew server for everybody else; a server that
+# offers `status-msg` keeps it a status on the way to other stations.
+#
+# ETSI TS 100 392-2 has no layer 3 answer to a status. The TETRA Interoperability Profile lets the
+# network answer with a status of its own (TCCA TTR 001-01 clause 11.2 table 11 and clause 11.3):
+# FE00 "General status acknowledgement" once the called radio acknowledged the status on layer 2
+# (a group status and an emergency request at once), FE05 "Destination not reachable" when it did
+# not. The answer comes from the called address. On by default; switch it off here (or in Fleet
+# Control of the Brew server) when your radios show these values as an incoming status.
+#
+# [status]
+# ack = true                  # answer a radio's status with FE00 / FE05 (default true)
 
 ###############################################################################
 
@@ -819,6 +845,9 @@ voice_service = true
 # OPTIONAL: enabled = false keeps the section but does not connect (default true; the
 # switch on the dashboard's Infrastructure page).
 # enabled = false
+# fleet_control = false               # OPTIONAL: Fleet Control, the Brew server may manage this
+#                                     # station over this channel (config, update, restart;
+#                                     # default false; also on the Infrastructure page)
 
 ###############################################################################
 
@@ -855,6 +884,12 @@ voice_service = true
 # (REREGISTER + AFFILIATE, only while no call runs). Helps with servers that stop sending a
 # group's calls after a long quiet time. 0 = off (default); 10 to 600 minutes.
 # reregister_minutes = 30
+
+# A change of this link made on the dashboard or by the Brew server (Fleet Control) is applied
+# live: the link reconnects once no call runs, at the latest after live_wait_secs (default 60).
+# live_apply_immediately = true reconnects at once, also during calls (default false).
+# live_wait_secs = 60
+# live_apply_immediately = false
 
 # Additional initial latency in frames for inbound Brew jitter playback.
 # Default: 0. Increase if you hear audio artifacts at the start of transmissions.
