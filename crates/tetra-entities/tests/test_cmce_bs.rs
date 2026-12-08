@@ -5185,3 +5185,69 @@ fn test_network_emergency_call_setup_carries_the_emergency_priority() {
         assert_eq!(d_setup.call_priority, priority, "D-SETUP to GSSI {gssi}");
     }
 }
+
+/// A local radio that keys up in the hang time after a network over must be heard by the other
+/// local radios of the group again. The network over turned the channel's downlink over to the
+/// network (`SetDlMediaSource(SwMI)`); the local talker's floor grant has to hand it back to the
+/// local loopback, or the listeners see the call but hear nothing (reported with an MTM5400 and
+/// an MTP850 on one station, 2026-12-08).
+#[test]
+fn test_local_talker_after_network_over_gets_local_loopback() {
+    debug::setup_logging_verbose();
+
+    let listener_issi = TEST_ISSI + 1;
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 1 };
+    let mut test = ComponentTest::from_config(brew_test_config(), Some(dltime));
+    test.populate_entities(vec![TetraEntity::Cmce], vec![TetraEntity::Mle, TetraEntity::Umac, TetraEntity::Brew]);
+    register_subscriber(&mut test, TEST_ISSI, TEST_GSSI);
+    register_subscriber(&mut test, listener_issi, TEST_GSSI);
+
+    let brew_uuid = uuid::Uuid::parse_str("4f1c2b7e-0489-4106-a246-5ccddf75e657").unwrap();
+    network_call_start(&mut test, brew_uuid, TEST_GSSI);
+    test.run_stack(Some(1));
+    let start_msgs = test.dump_sinks();
+    let (call_id, ts) = start_msgs
+        .iter()
+        .find_map(|msg| match &msg.msg {
+            SapMsgInner::CmceCallControl(CallControl::NetworkCallReady { brew_uuid: u, call_id, ts, .. }) if *u == brew_uuid => {
+                Some((*call_id, *ts))
+            }
+            _ => None,
+        })
+        .expect("network call must become ready");
+    assert!(
+        start_msgs.iter().any(|msg| matches!(
+            &msg.msg,
+            SapMsgInner::CmceCallControl(CallControl::Open(c))
+                if c.ts == ts && c.dl_media_source == tetra_saps::control::call_control::CircuitDlMediaSource::SwMI
+        )),
+        "the network over owns the downlink"
+    );
+
+    // The network talker lets go: hang time, the circuit stays.
+    test.submit_message(SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Brew,
+        dest: TetraEntity::Cmce,
+        msg: SapMsgInner::CmceCallControl(CallControl::NetworkCallEnd { brew_uuid }),
+    });
+    test.run_stack(Some(1));
+    test.dump_sinks();
+
+    // A local radio keys up in the hang time.
+    test.submit_message(build_u_tx_demand_msg(TEST_ISSI, call_id));
+    test.run_stack(Some(1));
+    let demand_msgs = test.dump_sinks();
+    let granted_at = demand_msgs.iter().position(|msg| {
+        matches!(&msg.msg, SapMsgInner::CmceCallControl(CallControl::FloorGranted { source_issi, .. }) if *source_issi == TEST_ISSI)
+    });
+    assert!(granted_at.is_some(), "the local radio gets the floor");
+    let loopback_at = demand_msgs.iter().position(|msg| {
+        matches!(
+            &msg.msg,
+            SapMsgInner::CmceCallControl(CallControl::SetDlMediaSource { ts: t, source, .. })
+                if *t == ts && *source == tetra_saps::control::call_control::CircuitDlMediaSource::LocalLoopback
+        )
+    });
+    assert!(loopback_at.is_some(), "the local talker's floor grant hands the downlink back to the local loopback");
+}
