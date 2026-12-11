@@ -8,7 +8,7 @@ use crate::net_telemetry::channel::TelemetrySink;
 use crate::{MessageQueue, TetraEntityTrait, net_brew};
 use tetra_config::bluestation::{Mni, SharedConfig};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::tx_receipt::TxReporter;
+use tetra_core::tx_receipt::{TxReporter, TxState};
 use tetra_core::{BitBuffer, Layer2Service, Sap, TdmaTime, TetraAddress, unimplemented_log};
 use tetra_saps::control::brew::{BrewSubscriberAction, MmSubscriberUpdate};
 use tetra_saps::control::call_control::CallControl;
@@ -165,6 +165,9 @@ pub struct MmBs {
     auth_passed: HashMap<u32, Instant>,
     /// When each radio last completed authentication as part of a registration.
     registration_authenticated: HashMap<u32, Instant>,
+    /// Radios whose held registration was just authenticated: their accept carries R1 in the
+    /// Authentication downlink (EN 300 392-7 clause A.7.1), whatever the security class.
+    r1_for_accept: HashMap<u32, Instant>,
     /// Newly authenticated DCKs; published to MAC only at the acknowledgement boundary.
     dck: HashMap<u32, SecCipherKey>,
     auth_result_pending: HashMap<u32, PendingAuthResult>,
@@ -286,6 +289,7 @@ impl MmBs {
             auth_pending: HashMap::new(),
             auth_passed: HashMap::new(),
             registration_authenticated: HashMap::new(),
+            r1_for_accept: HashMap::new(),
             dck: HashMap::new(),
             auth_result_pending: HashMap::new(),
             auth_ack_pending: HashMap::new(),
@@ -441,13 +445,24 @@ impl MmBs {
         );
     }
 
+    /// An SC3 accept carries R1 (Authentication downlink) and with it the DCK switch. "The new
+    /// DCK shall be considered valid after the last repeat of the PDU containing the result R1"
+    /// (EN 300 392-7 clause 4.5.5.1): a radio that took the accept but whose LLC ACK was lost
+    /// already runs the new DCK, so the station follows once LLC has spent its repeats.
+    fn r1_accept_repeats_spent(pending: &PendingCiphering) -> bool {
+        pending.ciphering.is_some_and(|c| c.class3)
+            && pending.dck.is_some()
+            && pending.reporter.get_state() == TxState::Lost
+    }
+
     /// Commit acknowledged ciphering changes and discard stale ones without changing state.
     fn process_pending_ciphering(&mut self) {
         let mut acknowledged = Vec::new();
         let mut expired = Vec::new();
 
         for (&issi, pending) in &self.pending_ciphering {
-            if pending.reporter.is_acknowledged() && !pending.awaiting_group_report && pending.started.elapsed() < CIPHERING_ACK_TIMEOUT {
+            let done = pending.reporter.is_acknowledged() || Self::r1_accept_repeats_spent(pending);
+            if done && !pending.awaiting_group_report && pending.started.elapsed() < CIPHERING_ACK_TIMEOUT {
                 acknowledged.push(issi);
             } else if pending.started.elapsed() >= CIPHERING_ACK_TIMEOUT {
                 expired.push(issi);
@@ -457,6 +472,12 @@ impl MmBs {
         for issi in acknowledged {
             self.registration_encryption.remove(&issi);
             if let Some(pending) = self.pending_ciphering.remove(&issi) {
+                if !pending.reporter.is_acknowledged() {
+                    tracing::warn!(
+                        "MM: ISSI {} sent no LLC ACK for the D-LOCATION UPDATE ACCEPT carrying R1; switching to the new DCK after its last repeat (EN 300 392-7 clause 4.5.5.1)",
+                        issi
+                    );
+                }
                 self.apply_ciphering_state(issi, pending.ciphering, pending.dck.as_ref());
             }
         }
@@ -1461,6 +1482,12 @@ impl MmBs {
             self.cck_pending.insert(issi, Instant::now());
             self.sc3_cck(issi, "registration_sent");
             Some(AuthenticationDownlink { r1: true, tei_request: false, cck: Some(cck) })
+        } else if self.r1_for_accept.remove(&issi).is_some_and(|at| at.elapsed() < AUTH_PASS_GRACE) {
+            // Class 1 / 2: the authentication combined with this registration is reported here
+            // too, "appended to D-LOCATION UPDATE ACCEPT to inform the MS about the result of an
+            // authentication procedure which has been combined with registration" (EN 300 392-7
+            // clause A.7.1, Figure 4.27); no cipher key travels with it.
+            Some(AuthenticationDownlink { r1: true, tei_request: false, cck: None })
         } else { None };
         // No Security downlink element (EN 300 392-7 clause A.7.3, Table A.35a). It carries the
         // authentication result R1 and information request flags, not the ciphering parameters, and
@@ -3745,6 +3772,7 @@ impl MmBs {
         self.auth_pending.clear();
         self.auth_passed.clear();
         self.registration_authenticated.clear();
+        self.r1_for_accept.clear();
         self.dck.clear();
         self.recovery_mark_dirty();
     }
@@ -4175,13 +4203,29 @@ impl MmBs {
     /// authentication, and only with proof of the key: encrypted under it within one T354, or in
     /// clear within the few seconds of `AUTH_PASS_GRACE` (a clear update proves nothing, but it can
     /// only re-register the same ISSI here).
-    fn recently_authenticated(&self, issi: u32, held: &SapMsg) -> bool {
+    ///
+    /// A demand location update (the answer to the station's own D-LOCATION UPDATE COMMAND, e.g.
+    /// a presence check) that arrives encrypted from a registered radio is not challenged again
+    /// until the periodic registration interval (T351) has passed since its last authentication:
+    /// it proves the key it already holds, and every challenge in a class 3 cell replaces the DCK
+    /// ("authentication should be carried out using a previously established encryption key where
+    /// possible", EN 300 392-7 clause 4.4.2.0). With presence checks every 30 s the radio was
+    /// re-keyed every 30 s, and each re-key is a moment where a lost LLC ACK splits the keys.
+    fn recently_authenticated(&self, issi: u32, location_update_type: LocationUpdateType, held: &SapMsg) -> bool {
         let Some(at) = self.registration_authenticated.get(&issi) else { return false };
         if !self.dck.contains_key(&issi) || !self.config.state_read().subscribers.is_registered(issi) {
             return false;
         }
         let encrypted = matches!(&held.msg, SapMsgInner::LmmMleUnitdataInd(p) if p.encrypted);
-        at.elapsed() < if encrypted { REAUTH_HOLDOFF_ENCRYPTED } else { AUTH_PASS_GRACE }
+        let holdoff = if !encrypted {
+            AUTH_PASS_GRACE
+        } else if location_update_type == LocationUpdateType::DemandLocationUpdating {
+            let t351 = Duration::from_secs(self.config.config().cell.periodic_registration_secs as u64);
+            REAUTH_HOLDOFF_ENCRYPTED.max(t351)
+        } else {
+            REAUTH_HOLDOFF_ENCRYPTED
+        };
+        at.elapsed() < holdoff
     }
 
     /// Decide whether a registering radio must authenticate first. Returns true when the
@@ -4211,7 +4255,7 @@ impl MmBs {
             self.auth_passed.remove(&issi);
             return false;
         }
-        if self.recently_authenticated(issi, &held) {
+        if self.recently_authenticated(issi, location_update_type, &held) {
             tracing::info!("MM: ISSI {} authenticated moments ago — accepting its follow-up location update without a new challenge", issi);
             return false;
         }
@@ -4241,7 +4285,7 @@ impl MmBs {
         self.auth_result_pending.remove(&issi);
         self.auth_ack_pending.remove(&issi);
         if let Some(rand2) = embedded_rand2 {
-            self.rx_u_authentication_demand(queue, issi, handle, UAuthenticationDemand { rand2, proprietary: None });
+            self.answer_authentication_demand(queue, issi, handle, UAuthenticationDemand { rand2, proprietary: None }, true);
             if let Some(pending) = self.auth_pending.get_mut(&issi) { pending.held = Some(held); }
             return true;
         }
@@ -4316,8 +4360,10 @@ impl MmBs {
         };
         let result = DAuthenticationResult { r1, res2, proprietary: None };
         let result_receipt = (self.is_class3() && r1 && res2.is_none() && pending.held.is_none()).then(TxReporter::new);
-        // Combined registration carries final R1 in D-LOCATION UPDATE ACCEPT.
-        if !self.is_class3() || !r1 || res2.is_some() || pending.held.is_none() {
+        // Combined registration carries final R1 in D-LOCATION UPDATE ACCEPT (clause A.7.1), in
+        // every security class; a separate RESULT is only needed for a failure, for RES2 (made
+        // mutual by the MS) or outside a registration.
+        if !r1 || res2.is_some() || pending.held.is_none() {
             self.send_auth_pdu_reported(queue, issi, handle, "DAuthenticationResult", result_receipt.clone(), |b| result.to_bitbuf(b));
         }
         if r1 {
@@ -4345,13 +4391,22 @@ impl MmBs {
     /// The radio challenges us (clause 4.1.3): answer with RES2 and, if configured, challenge
     /// back so the exchange becomes mutual.
     fn rx_u_authentication_demand(&mut self, queue: &mut MessageQueue, issi: u32, handle: u32, pdu: UAuthenticationDemand) {
+        self.answer_authentication_demand(queue, issi, handle, pdu, false);
+    }
+
+    /// `in_registration`: the challenge came as RAND2 in the Authentication uplink of a location
+    /// update the station holds. The registration needs the radio authenticated, so the exchange
+    /// is always made mutual there (EN 300 392-7 Figure 4.27: D-AUTHENTICATION RESPONSE with RAND1
+    /// and RS, U-AUTHENTICATION RESULT with RES1, R1 in the accept). One-way, the held
+    /// registration had nothing to wait for and was never answered.
+    fn answer_authentication_demand(&mut self, queue: &mut MessageQueue, issi: u32, handle: u32, pdu: UAuthenticationDemand, in_registration: bool) {
         // Do not overlap a standalone rekey with an unfinished registration.
         self.process_pending_ciphering();
         if self.is_class3() && self.pending_ciphering.contains_key(&issi) {
             tracing::debug!("MM: ISSI {} authentication deferred until registration ACK", issi);
             return;
         }
-        let mutual = self.config.config().security.mutual_authentication || self.is_class3();
+        let mutual = self.config.config().security.mutual_authentication || self.is_class3() || in_registration;
         if self.auth_pending.contains_key(&issi) || self.auth_result_pending.contains_key(&issi) || self.auth_ack_pending.contains_key(&issi) {
             tracing::debug!("MM: authentication already in progress for ISSI {}; keeping current exchange", issi);
             return;
@@ -4422,8 +4477,9 @@ impl MmBs {
         let dck1 = pending.challenge.verify(&res1);
         let r1 = dck1.is_some();
         let result = DAuthenticationResult { r1, res2: None, proprietary: None };
-        if r1 && self.is_class3() && pending.held.is_some() {
-            // Embedded RAND2: the accept carries R1 and gates DCK activation on its ACK.
+        if r1 && pending.held.is_some() {
+            // Embedded RAND2 (Figure 4.27): the accept carries R1 in every class; in class 3 it
+            // also gates DCK activation on its ACK.
             self.complete_authentication(queue, issi, derive_dck(dck1.as_ref(), pending.dck2.as_ref()), pending.held);
         } else {
             let receipt = TxReporter::new();
@@ -4493,8 +4549,17 @@ impl MmBs {
         }).collect();
         for issi in ready {
             let (p, receipt) = self.auth_ack_pending.remove(&issi).unwrap();
-            if (receipt.is_acknowledged() || (p.uplink_ack && receipt.get_state() == tetra_core::tx_receipt::TxState::Transmitted))
+            // Every entry here carries R1 = success. Its DCK is valid after the last repeat of the
+            // RESULT even when the radio's LLC ACK is lost (EN 300 392-7 clause 4.5.5.1).
+            let repeats_spent = !p.uplink_ack && receipt.get_state() == TxState::Lost;
+            if (receipt.is_acknowledged() || repeats_spent || (p.uplink_ack && receipt.get_state() == TxState::Transmitted))
                 && p.started.elapsed() < T354 {
+                if repeats_spent {
+                    tracing::warn!(
+                        "MM: ISSI {} sent no LLC ACK for D-AUTHENTICATION RESULT (R1); switching to the new DCK after its last repeat (EN 300 392-7 clause 4.5.5.1)",
+                        issi
+                    );
+                }
                 self.complete_confirmed_authentication(queue, issi, p.dck, p.held);
             } else {
                 self.sc3_phase(issi, "timeout");
@@ -4538,6 +4603,7 @@ impl MmBs {
             // One internal replay only; standalone authentication must not give
             // a subsequent, independent location update a five-second bypass.
             self.auth_passed.insert(issi, Instant::now());
+            self.r1_for_accept.insert(issi, Instant::now());
             self.registration_authenticated.insert(issi, Instant::now());
             self.rx_u_location_update_demand_replay(queue, held);
         } else if self.is_class3() {

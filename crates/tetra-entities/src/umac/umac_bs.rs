@@ -335,7 +335,7 @@ impl UmacBs {
     fn generate_precomps_for(config: &SharedConfig, c: &tetra_config::bluestation::StackConfig) -> PrecomputedUmacPdus {
 
         // Security part of the broadcast (AIE service bit, extended services element).
-        let (aie_service, mut ext_services) = crate::aie::sysinfo_security(crate::aie::effective(c));
+        let (aie_service, mut ext_services) = crate::aie::sysinfo_security_of(c);
         // Advertise the WAP-IP / data-priority service to Openwave terminals when the packet-data
         // gateway is enabled: the MSB of the extended-services section_data (spec §6.3). Driven by
         // the single WAP master switch so the advertisement always matches the running gateway.

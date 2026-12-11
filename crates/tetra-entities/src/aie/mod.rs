@@ -158,6 +158,19 @@ pub fn sysinfo_security(aie: Option<&CfgAie>) -> (bool, SysinfoExtendedServices)
     (true, ext)
 }
 
+/// [`sysinfo_security`] for a whole cell config. The "Authentication" bit of the security element
+/// is mandatory and not covered by Table A.104 note 1, so it still tells the truth on a cell
+/// without encryption: a class 1 cell that requires authentication (K) says so (note 4: a radio
+/// that cannot authenticate should not select it). With authentication optional it stays 0,
+/// because radios without a key still register there.
+pub fn sysinfo_security_of(cfg: &StackConfig) -> (bool, SysinfoExtendedServices) {
+    let (aie_service, mut ext) = sysinfo_security(effective(cfg));
+    if !aie_service && cfg.security.authentication == tetra_config::bluestation::sec_security::AuthenticationMode::Required {
+        ext.auth_required = true;
+    }
+    (aie_service, ext)
+}
+
 /// The ciphering parameters this cell prefers, sent back in a D-LOCATION UPDATE REJECT that
 /// refuses a radio's proposal (EN 300 392-7 clause 6.6.2.1.2).
 pub fn preferred_parameters(aie: &CfgAie) -> CipheringParameters {
@@ -186,8 +199,12 @@ pub fn registration_decision(aie: Option<&CfgAie>, cipher_control: bool, params:
         // Cipher control false is a class 1 registration (clause 6.6.2.1.1): the radio stays clear.
         // EN 300 392-7 has no SwMI-initiated ciphering of such a radio; it would not know the key
         // stream is on and could not decode its own downlink.
+        // A class 3 cell is encrypted only: a radio that offers no ciphering is told "ciphering
+        // required", the cause EN 300 392-7 clause 6.7.4 gives for it (the radio may then choose
+        // parameters and register again), not "requested cipher key type not available", which
+        // answers a proposed key type the cell does not run.
         if aie.is_some_and(|a| a.class3.is_some()) {
-            return CipherDecision::Reject(RejectCause::RequestedCipherKeyTypeNotAvailable);
+            return CipherDecision::Reject(RejectCause::CipheringRequired);
         }
         return CipherDecision::Clear;
     }
@@ -247,6 +264,27 @@ mod tests {
         }
     }
 
+    /// The authentication bit is not zeroed by Table A.104 note 1: a clear cell that requires K
+    /// broadcasts "authentication required" (note 4), an optional one does not.
+    #[test]
+    fn clear_cell_with_required_authentication_says_so() {
+        use tetra_config::bluestation::sec_security::AuthenticationMode;
+        for (mode, expected) in [
+            (AuthenticationMode::Off, false),
+            (AuthenticationMode::Optional, false),
+            (AuthenticationMode::Required, true),
+        ] {
+            let mut cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../example_config/config.toml")).unwrap();
+            cfg.security.aie = None;
+            cfg.security.authentication = mode;
+            let (aie_service, ext) = sysinfo_security_of(&cfg);
+            assert!(!aie_service);
+            assert_eq!(ext.auth_required, expected, "{mode:?}");
+            assert!(!ext.class1_supported && !ext.class2_supported && !ext.class3_supported, "note 1 still zeroes the classes");
+            assert_eq!(ext.sck_n, None);
+        }
+    }
+
     #[test]
     fn no_aie_broadcast_has_zero_security_classes() {
         let (aie_service, ext) = sysinfo_security(None);
@@ -284,6 +322,24 @@ mod tests {
         assert_eq!(
             registration_decision(Some(&a), true, Some(0b0000_1_00000)),
             CipherDecision::Reject(RejectCause::RequestedCipherKeyTypeNotAvailable)
+        );
+    }
+
+    /// Class 3 cell: no ciphering offered -> "ciphering required"; class 2 proposed -> "requested
+    /// cipher key type not available" (EN 300 392-7 clause 6.7.4).
+    #[test]
+    fn class3_cell_asks_a_clear_radio_for_ciphering() {
+        let mut a = aie();
+        a.ksg = 2;
+        a.class3 = Some(tetra_config::bluestation::sec_security::CfgClass3 { cck: CipherKey([1; 10]), cck_id: 1 });
+        assert_eq!(registration_decision(Some(&a), false, None), CipherDecision::Reject(RejectCause::CipheringRequired));
+        assert_eq!(
+            registration_decision(Some(&a), true, Some(CipheringParameters::class2(2, 3).to_bits())),
+            CipherDecision::Reject(RejectCause::RequestedCipherKeyTypeNotAvailable)
+        );
+        assert_eq!(
+            registration_decision(Some(&a), true, Some(CipheringParameters::class3(2).to_bits())),
+            CipherDecision::Encrypted(CipheringParameters::class3(2))
         );
     }
 
