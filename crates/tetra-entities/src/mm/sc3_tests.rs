@@ -716,3 +716,250 @@ fn follow_up_location_update_right_after_authentication_is_not_challenged_again(
     mm.rx_u_location_update_demand(&mut q, registration(MS, None));
     assert!(mm.auth_pending.contains_key(&MS), "a later clear update is challenged");
 }
+
+/// Accept with R1 sent, every LLC repeat spent without an ACK: the radio may have taken it and
+/// switched, so the station takes the new DCK too (EN 300 392-7 clause 4.5.5.1). A PDU the MAC
+/// never put on air proves nothing and keeps the old key.
+#[test]
+fn sc3_dck_switches_after_the_last_repeat_of_the_r1_accept_without_ack() {
+    for lost in [true, false] {
+        let mut mm = station();
+        let mut q = MessageQueue::new();
+        let old = [0x13; 10];
+        mm.client_mgr.try_register_client(MS, true).unwrap();
+        mm.config.state_write().subscribers.register(MS);
+        mm.config.state_write().subscribers.set_encrypted(MS, true);
+        mm.config.state_write().sc3_dcks.insert(MS, CipherKey(old));
+        let mut request = registration(MS, None);
+        if let SapMsgInner::LmmMleUnitdataInd(p) = &mut request.msg { p.encrypted = true; }
+        mm.rx_u_location_update_demand(&mut q, request);
+        let (res1, new_dck) = answer(&mm, &K);
+        mm.rx_u_authentication_response(&mut q, MS, 0, UAuthenticationResponse { res1, rand2: None, proprietary: None });
+        let (pdu, receipt) = accept(&mut q);
+        assert!(pdu.authentication_downlink.is_some_and(|a| a.r1), "the accept carries R1");
+        if lost {
+            receipt.mark_transmitted();
+            mm.process_pending_ciphering();
+            assert_eq!(mm.config.state_read().sc3_dcks[&MS].0, old, "repeats still running: old DCK");
+            receipt.mark_lost();
+        } else {
+            receipt.mark_discarded();
+        }
+        mm.process_pending_ciphering();
+        let active = mm.config.state_read().sc3_dcks[&MS].0;
+        if lost {
+            assert_eq!(active, new_dck, "after the last repeat the new DCK is valid");
+            assert!(!mm.pending_ciphering.contains_key(&MS));
+            assert_eq!(mm.config.state_read().subscribers.encrypted(MS), Some(true));
+        } else {
+            assert_eq!(active, old, "never on air: old DCK stays");
+        }
+    }
+}
+
+/// Same rule for a standalone D-AUTHENTICATION RESULT with R1 (EN 300 392-7 clause 4.5.5.1).
+#[test]
+fn sc3_standalone_rekey_switches_after_the_last_repeat_of_the_result_without_ack() {
+    let mut mm = station();
+    let mut q = MessageQueue::new();
+    let old = [0x99; 10];
+    mm.config.state_write().sc3_dcks.insert(MS, CipherKey(old));
+    mm.rx_u_authentication_demand(&mut q, MS, 0, UAuthenticationDemand { rand2: [0x42; 10], proprietary: None });
+    let (res1, _) = answer(&mm, &K);
+    mm.rx_u_authentication_result(&mut q, MS, 0, transmitted_ack(), UAuthenticationResult { r2: true, res1: Some(res1), proprietary: None });
+    let receipt = mm.auth_ack_pending.get(&MS).unwrap().1.clone();
+    receipt.mark_transmitted();
+    mm.process_authentication_acks(&mut q);
+    assert_eq!(mm.config.state_read().sc3_dcks.get(&MS).unwrap().0, old);
+    receipt.mark_lost();
+    mm.process_authentication_acks(&mut q);
+    assert_ne!(mm.config.state_read().sc3_dcks.get(&MS).unwrap().0, old);
+    assert!(mm.auth_ack_pending.is_empty());
+}
+
+fn demand_update(issi: u32, location_update_type: LocationUpdateType, encrypted: bool) -> SapMsg {
+    let pdu = ULocationUpdateDemand {
+        location_update_type,
+        request_to_append_la: false,
+        cipher_control: true,
+        ciphering_parameters: Some(CipheringParameters::class3(2).to_bits()),
+        class_of_ms: None,
+        energy_saving_mode: None,
+        la_information: None,
+        ssi: Some(issi as u64),
+        address_extension: None,
+        group_identity_location_demand: None,
+        group_report_response: None,
+        authentication_uplink: None,
+        extended_capabilities: None,
+        proprietary: None,
+    };
+    let mut message = registration(issi, None);
+    if let SapMsgInner::LmmMleUnitdataInd(p) = &mut message.msg {
+        p.sdu = BitBuffer::new_autoexpand(512);
+        pdu.to_bitbuf(&mut p.sdu).unwrap();
+        p.sdu.seek(0);
+        p.encrypted = encrypted;
+    }
+    message
+}
+
+/// The answer to a presence check (demand location update) from a registered radio, encrypted
+/// under the key it holds, is accepted without a new challenge until T351 has passed since the
+/// last authentication: no re-key every presence check (EN 300 392-7 clause 4.4.2.0). Other
+/// updates, clear ones, and the first one after T351 are still challenged.
+#[test]
+fn presence_check_answer_keeps_the_dck_until_the_periodic_interval() {
+    let t351 = Duration::from_secs(3600);
+    let cases = [
+        // (type, encrypted, time since authentication, challenged)
+        (LocationUpdateType::DemandLocationUpdating, true, Duration::from_secs(31), false),
+        (LocationUpdateType::DemandLocationUpdating, true, Duration::from_secs(1800), false),
+        (LocationUpdateType::DemandLocationUpdating, true, t351 + Duration::from_secs(1), true),
+        (LocationUpdateType::DemandLocationUpdating, false, Duration::from_secs(31), true),
+        (LocationUpdateType::RoamingLocationUpdating, true, Duration::from_secs(31), true),
+        (LocationUpdateType::ItsiAttach, true, Duration::from_secs(31), true),
+    ];
+    for (lut, encrypted, age, challenged) in cases {
+        let mut mm = station();
+        assert_eq!(mm.config.config().cell.periodic_registration_secs as u64, t351.as_secs(), "example config T351");
+        let mut q = MessageQueue::new();
+        mm.rx_u_location_update_demand(&mut q, registration(MS, None));
+        let (res1, dck) = answer(&mm, &K);
+        mm.rx_u_authentication_response(&mut q, MS, 0, UAuthenticationResponse { res1, rand2: None, proprietary: None });
+        let (_, receipt) = accept(&mut q);
+        receipt.mark_transmitted(); receipt.mark_acknowledged();
+        mm.process_pending_ciphering();
+        assert_eq!(mm.config.state_read().sc3_dcks[&MS].0, dck);
+        mm.registration_authenticated.insert(MS, Instant::now() - age);
+        mm.auth_passed.clear();
+
+        let mut q = MessageQueue::new();
+        mm.rx_u_location_update_demand(&mut q, demand_update(MS, lut, encrypted));
+        assert_eq!(mm.auth_pending.contains_key(&MS), challenged, "{lut:?} encrypted={encrypted} age={age:?}");
+        if !challenged {
+            let (pdu, receipt) = accept(&mut q);
+            assert!(pdu.authentication_downlink.is_some());
+            receipt.mark_transmitted(); receipt.mark_acknowledged();
+            mm.process_pending_ciphering();
+            assert_eq!(mm.config.state_read().sc3_dcks[&MS].0, dck, "the DCK stays");
+        }
+    }
+}
+
+/// Class 1 cell that requires K (no air interface encryption).
+fn sc1_station(mutual: bool) -> MmBs {
+    let mut cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../example_config/config.toml")).unwrap();
+    cfg.security.authentication = AuthenticationMode::Required;
+    cfg.security.mutual_authentication = mutual;
+    cfg.security.subscribers = vec![SubscriberKey { issi: MS, k: K }];
+    cfg.security.issi_whitelist.clear();
+    cfg.security.whitelist_mode = tetra_config::bluestation::sec_security::WhitelistMode::Open;
+    cfg.security.aie = None;
+    MmBs::new(SharedConfig::from_parts(cfg, None), None, None)
+}
+
+fn sc1_registration(issi: u32, rand2: Option<[u8; 10]>) -> SapMsg {
+    let pdu = ULocationUpdateDemand {
+        location_update_type: LocationUpdateType::ItsiAttach,
+        request_to_append_la: false,
+        cipher_control: false,
+        ciphering_parameters: None,
+        class_of_ms: None,
+        energy_saving_mode: None,
+        la_information: None,
+        ssi: Some(issi as u64),
+        address_extension: None,
+        group_identity_location_demand: None,
+        group_report_response: None,
+        authentication_uplink: rand2.map(|r| AuthenticationUplink { ck_request: false, rand2: Some(r) }),
+        extended_capabilities: None,
+        proprietary: None,
+    };
+    let mut message = registration(issi, None);
+    if let SapMsgInner::LmmMleUnitdataInd(p) = &mut message.msg {
+        p.sdu = BitBuffer::new_autoexpand(512);
+        pdu.to_bitbuf(&mut p.sdu).unwrap();
+        p.sdu.seek(0);
+    }
+    message
+}
+
+/// D-AUTHENTICATION sub-types (with R1 for a RESULT) the station queued, in order.
+fn auth_pdus(queue: &mut MessageQueue) -> Vec<(AuthenticationSubType, Option<bool>)> {
+    let mut all = Vec::new();
+    while let Some(m) = queue.pop_front() { all.push(m); }
+    let found = all.iter().filter_map(|m| {
+        let SapMsgInner::LmmMleUnitdataReq(req) = &m.msg else { return None };
+        let mut sdu = req.sdu.clone();
+        sdu.seek(0);
+        if sdu.read_field(4, "pdu_type").ok()? != tetra_pdus::mm::enums::mm_pdu_type_dl::MmPduTypeDl::DAuthentication.into_raw() { return None; }
+        let sub = AuthenticationSubType::try_from(sdu.read_field(2, "sub_type").ok()?).ok()?;
+        let r1 = (sub == AuthenticationSubType::Result).then(|| sdu.read_field(1, "r1").ok() == Some(1));
+        Some((sub, r1))
+    }).collect();
+    for m in all { queue.push_back(m); }
+    found
+}
+
+/// Class 1 with K: the authentication combined with the registration reports R1 in the
+/// Authentication downlink of the accept (EN 300 392-7 clause A.7.1), as class 3 does, and no
+/// separate D-AUTHENTICATION RESULT comes in between unless it carries RES2.
+#[test]
+fn sc1_registration_reports_r1_in_the_accept() {
+    for ms_mutual in [false, true] {
+        let mut mm = sc1_station(true);
+        let mut q = MessageQueue::new();
+        mm.rx_u_location_update_demand(&mut q, sc1_registration(MS, None));
+        assert!(mm.auth_pending.contains_key(&MS), "challenged");
+        q = MessageQueue::new();
+        let (res1, _) = answer(&mm, &K);
+        let rand2 = ms_mutual.then_some([0x31; 10]);
+        mm.rx_u_authentication_response(&mut q, MS, 0, UAuthenticationResponse { res1, rand2, proprietary: None });
+        let results = auth_pdus(&mut q);
+        if ms_mutual {
+            assert_eq!(results, vec![(AuthenticationSubType::Result, Some(true))], "RESULT carries RES2");
+        } else {
+            assert!(results.is_empty(), "no separate RESULT: {results:?}");
+        }
+        let (pdu, _) = accept(&mut q);
+        let auth = pdu.authentication_downlink.expect("R1 in the accept");
+        assert!(auth.r1 && auth.cck.is_none() && !auth.tei_request);
+    }
+}
+
+/// Class 1 with K, radio puts RAND2 into its registration (EN 300 392-7 Figure 4.27): the
+/// station answers mutually even with `mutual_authentication = false`, verifies RES1 and accepts
+/// with R1 in the Authentication downlink. One-way, the registration was dropped unanswered.
+#[test]
+fn sc1_registration_with_embedded_rand2_is_made_mutual_and_accepted() {
+    for configured_mutual in [false, true] {
+        let mut mm = sc1_station(configured_mutual);
+        let mut q = MessageQueue::new();
+        let rand2 = [0x19; 10];
+        mm.rx_u_location_update_demand(&mut q, sc1_registration(MS, Some(rand2)));
+        assert_eq!(auth_pdus(&mut q), vec![(AuthenticationSubType::Response, None)]);
+        let pending = mm.auth_pending.get(&MS).expect("RAND1 sent: exchange made mutual");
+        assert!(pending.held.is_some(), "the registration is kept");
+        q = MessageQueue::new();
+        let (res1, _) = answer(&mm, &K);
+        mm.rx_u_authentication_result(&mut q, MS, 0, transmitted_ack(), UAuthenticationResult { r2: true, res1: Some(res1), proprietary: None });
+        assert!(auth_pdus(&mut q).is_empty(), "R1 goes in the accept, not a separate RESULT");
+        let (pdu, _) = accept(&mut q);
+        assert!(pdu.authentication_downlink.is_some_and(|a| a.r1 && a.cck.is_none()));
+        assert!(mm.config.state_read().subscribers.is_registered(MS));
+    }
+}
+
+/// A wrong RES1 still gets a RESULT with R1 = false and no accept.
+#[test]
+fn sc1_wrong_res1_is_reported_and_not_accepted() {
+    let mut mm = sc1_station(true);
+    let mut q = MessageQueue::new();
+    mm.rx_u_location_update_demand(&mut q, sc1_registration(MS, None));
+    q = MessageQueue::new();
+    let (res1, _) = answer(&mm, &[0x77; 16]);
+    mm.rx_u_authentication_response(&mut q, MS, 0, UAuthenticationResponse { res1, rand2: None, proprietary: None });
+    assert_eq!(auth_pdus(&mut q).first(), Some(&(AuthenticationSubType::Result, Some(false))));
+    assert!(!mm.config.state_read().subscribers.is_registered(MS));
+}
