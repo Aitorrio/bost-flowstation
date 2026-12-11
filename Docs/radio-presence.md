@@ -65,7 +65,12 @@ distinguished by this registry; a response from either confirms that ISSI's pres
 Commands are limited to one per TDMA frame and observe known energy-economy wake
 windows, with a bounded six-second fallback for a stale window. Independent checks
 request no group report, so they do not make a radio discard existing affiliations.
-They preserve the ciphering parameters agreed at registration.
+They preserve the ciphering parameters agreed at registration. With authentication on,
+the radio's answer (a demand location update) is challenged again only once
+`periodic_registration_secs` has passed since its last authentication, provided it
+arrives encrypted under the key the radio already holds; in a class 3 cell every
+challenge replaces the DCK, so checks every few seconds would otherwise re-key the
+radio each time (EN 300 392-7 clause 4.4.2.0).
 
 Checks are deferred during authentication/OTAR and for individual calls, including
 setup/ringing, as well as radios affiliated to an active group call. A receiver on a
