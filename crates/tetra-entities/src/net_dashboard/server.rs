@@ -7691,15 +7691,44 @@ fn serve_system_info(mut stream: PrefixedConn, config_path: &str, probe_sdr: boo
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
 
-    // CPU model — /proc/cpuinfo "model name" (x86) or "Model" (ARM/Pi)
-    let cpu_model = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.to_lowercase().starts_with("model name") || l.to_lowercase().starts_with("hardware"))
-                .and_then(|l| l.splitn(2, ':').nth(1).map(|v| v.trim().to_string()))
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+    // Native ARM64 may omit "model name" from /proc/cpuinfo.
+    // lscpu can decode the ARM implementer and part IDs into a core name.
+    static CPU_MODEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    let cpu_model = CPU_MODEL.get_or_init(|| {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+
+        let field = |key: &str| {
+            cpuinfo
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(name, _)| name.trim().eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.trim())
+                .find(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+
+        field("model name")
+            .or_else(|| {
+                let output = std::process::Command::new("lscpu")
+                    .env("LC_ALL", "C")
+                    .output()
+                    .ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.trim() == "Model name")
+                    .map(|(_, value)| value.trim())
+                    .find(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| field("hardware"))
+            .unwrap_or_else(|| "unknown".to_owned())
+    });
 
     // CPU core count
     let cpu_cores = std::fs::read_to_string("/proc/cpuinfo")
