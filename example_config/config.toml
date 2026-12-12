@@ -561,7 +561,10 @@ voice_service = true
 #
 # Radios whose home network (MCC/MNC) is listed in `networks` may register here by migration
 # (ETSI TS 100 392-2 clause 16.4.1.1 case b)): they get a (V)ASSI from `vassi_range` and their
-# home groups a (V)GSSI from `vgssi_range` (clauses 16.4.7, 16.8.7). While enabled, the cells
+# home groups a (V)GSSI from `vgssi_range` (clauses 16.4.7, 16.8.7). Where the cell's MCC/MNC is
+# one the Brew server has no link for (the server treats it as its own network), a group of the
+# server's network gets the cell's GSSI of the same number as (V)GSSI instead: guests and the
+# cell's own radios are then in one group. While enabled, the cells
 # announce migration in SYSINFO by themselves (clause 18.5.2.1); `migration` in [cell_info] is not
 # needed. Off: every migrating radio is refused with "Migration not supported" as
 # before. A radio of this network coming back from another one (case c)) registers as usual.

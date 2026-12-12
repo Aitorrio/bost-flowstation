@@ -2281,6 +2281,73 @@ fn lcmc_req_layer2service(msgs: &[SapMsg], address: u32, pdu_type: CmcePduTypeDl
     })
 }
 
+/// A group U-SETUP that names the called group's network (called party TSI: GSSI + address
+/// extension, TS 100 392-2 clause 14.2.3; a migrated radio sends it also for its home groups,
+/// note 3, and a (V)GSSI is never a called party, note 6). With Multi Network the call runs
+/// where that group is here: on the cell's GSSI for the Brew server's network when the server
+/// takes the cell's network as its own (so the cell's own radios in the group get it too), on
+/// the (V)GSSI for a group of a network the server links to, and it is refused when nobody here
+/// has that group, never played out in the cell's group of the same number. Without Multi
+/// Network the extension is not looked at, as before.
+#[test]
+fn test_group_setup_with_the_called_network_runs_in_that_networks_group() {
+    debug::setup_logging_verbose();
+    use tetra_config::bluestation::{BrewNetwork, Mni};
+    const VASSI: u32 = 0xF0_0000;
+    const VGSSI: u32 = 0xF1_0000;
+    const SERVER: Mni = Mni { mcc: 901, mnc: 9999 };
+    const LINKED: Mni = Mni { mcc: 901, mnc: 1638 };
+
+    let stack = |multi_network: bool| {
+        let mut config = ComponentTest::get_default_test_config(StackMode::Bs);
+        config.multi_network.enabled = multi_network;
+        let mut test = ComponentTest::from_config(config, Some(TdmaTime { h: 0, m: 1, f: 1, t: 1 }));
+        test.populate_entities(vec![TetraEntity::Cmce], vec![TetraEntity::Mle, TetraEntity::Umac, TetraEntity::Brew]);
+        // The server has no link for this cell's network, and one for LINKED.
+        test.config.state_write().multi_network.set_server(SERVER, vec![BrewNetwork { mni: LINKED, name: "Linked".into(), up: true }]);
+        register_subscriber(&mut test, TEST_ISSI, TEST_GSSI);
+        register_subscriber(&mut test, VASSI, TEST_GSSI);
+        test
+    };
+    // Where the D-SETUPs of a group call by VASSI to group TEST_GSSI of `network` go.
+    let call = |test: &mut ComponentTest, network: Mni| -> Vec<u32> {
+        let mut setup = build_u_setup_msg(VASSI, TEST_GSSI);
+        let SapMsgInner::LcmcMleUnitdataInd(ref mut ind) = setup.msg else { unreachable!() };
+        let mut u_setup = USetup::from_bitbuf(&mut ind.sdu).expect("parses");
+        u_setup.called_party_type_identifier = PartyTypeIdentifier::Tsi;
+        u_setup.called_party_extension = Some(u64::from(network.address_extension()));
+        let mut sdu = BitBuffer::new_autoexpand(104);
+        u_setup.to_bitbuf(&mut sdu).expect("serialize");
+        sdu.seek(0);
+        ind.sdu = sdu;
+        test.submit_message(setup);
+        test.run_stack(Some(1));
+        test.dump_sinks()
+            .iter()
+            .filter_map(|msg| match &msg.msg {
+                SapMsgInner::LcmcMleUnitdataReq(prim) if msg.dest == TetraEntity::Mle && dl_pdu_type(&prim.sdu) == Some(CmcePduTypeDl::DSetup) => {
+                    Some(prim.main_address.ssi)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut test = stack(true);
+    assert_eq!(call(&mut test, SERVER), vec![TEST_GSSI], "the server's network is this cell's: its group");
+
+    let mut test = stack(true);
+    assert_eq!(call(&mut test, LINKED), Vec::<u32>::new(), "a group of the linked network nobody here has: refused");
+
+    let mut test = stack(true);
+    test.config.state_write().multi_network.groups.insert(VGSSI, (LINKED, TEST_GSSI));
+    register_subscriber(&mut test, VASSI, VGSSI);
+    assert_eq!(call(&mut test, LINKED), vec![VGSSI], "on its (V)GSSI, not in the cell's group of that number");
+
+    let mut test = stack(false);
+    assert_eq!(call(&mut test, LINKED), vec![TEST_GSSI], "without Multi Network: as before");
+}
+
 #[test]
 fn test_group_d_setup_uses_unacknowledged_llc() {
     debug::setup_logging_verbose();
@@ -2372,6 +2439,51 @@ fn test_group_setup_notifies_umac_floor_grant() {
                     if *source_issi == TEST_ISSI && *dest_gssi == TEST_GSSI
             )),
         "local group setup must send FloorGranted to UMAC so the originator's UL-inactivity timer is armed"
+    );
+}
+
+/// A talker that left for another station (the Brew server reported it there) loses the floor
+/// here as after a UL inactivity timeout: hangtime and floor released. Field
+/// 2026-12-12 (OE4SXM): an announced type 3 change while transmitting ended the over through
+/// the UL inactivity path and was logged and sent to Telegram as a station warning.
+#[test]
+fn test_talker_left_cell_ends_local_group_over() {
+    debug::setup_logging_verbose();
+
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 1 };
+    let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
+    test.populate_entities(
+        vec![TetraEntity::Cmce],
+        vec![TetraEntity::Mle, TetraEntity::Umac, TetraEntity::Brew],
+    );
+
+    register_subscriber(&mut test, TEST_ISSI, TEST_GSSI);
+    register_subscriber(&mut test, TEST_ISSI + 1, TEST_GSSI);
+
+    test.submit_message(build_u_setup_msg(TEST_ISSI, TEST_GSSI));
+    test.run_stack(Some(1));
+    let msgs = test.dump_sinks();
+    let (call_id, carrier_num, ts) = msgs
+        .iter()
+        .find_map(|m| match &m.msg {
+            SapMsgInner::CmceCallControl(CallControl::FloorGranted { call_id, carrier_num, ts, .. }) => Some((*call_id, *carrier_num, *ts)),
+            _ => None,
+        })
+        .expect("the local talker gets the floor");
+
+    test.submit_message(SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Brew,
+        dest: TetraEntity::Cmce,
+        msg: SapMsgInner::CmceCallControl(CallControl::TalkerLeftCell { carrier_num, ts }),
+    });
+    test.run_stack(Some(1));
+    let msgs = test.dump_sinks();
+
+    assert!(
+        msgs.iter().any(|m| m.dest == TetraEntity::Umac
+            && matches!(&m.msg, SapMsgInner::CmceCallControl(CallControl::FloorReleased { call_id: c, .. }) if *c == call_id)),
+        "the floor of call {call_id} is released to UMAC (hangtime)"
     );
 }
 

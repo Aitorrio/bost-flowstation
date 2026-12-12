@@ -722,6 +722,15 @@ impl<T: NetworkTransport> BrewWorker<T> {
         Mni { mcc: cfg.net.mcc, mnc: cfg.net.mnc }
     }
 
+    /// The server's network, when the server takes this cell's network as its own (it has no
+    /// link for the MNI the cell broadcasts): group g of either is this cell's GSSI g.
+    fn mni_same_network(&self) -> Option<Mni> {
+        if !self.config.config().mni_enabled() {
+            return None;
+        }
+        self.config.state_read().multi_network.same_network(self.own_mni())
+    }
+
     /// Visitor `ssi` towards the server: its home ISSI, or `None` when it has to stay inside the
     /// station (server without `mni`).
     fn mni_outbound_ssi(&self, ssi: u32) -> Option<u32> {
@@ -753,13 +762,16 @@ impl<T: NetworkTransport> BrewWorker<T> {
     /// its home GSSI; the others are this network's groups, named in `SERVICE_GROUP_NETWORK`.
     fn mni_groups(&self, home: Mni, groups: &[u32]) -> (Vec<u32>, Vec<(u32, Mni)>) {
         let own = self.own_mni();
+        // A radio of the server's network on a cell the server takes as its own network: the
+        // cell's groups are its home groups, nothing to name.
+        let same = self.mni_same_network() == Some(home);
         let mut out = Vec::with_capacity(groups.len());
         let mut foreign = Vec::new();
         for &g in groups {
             match self.mni_home_group(g) {
                 Some((mni, gssi)) => {
                     out.push(gssi);
-                    if mni != home {
+                    if mni != home && !(same && mni == own) {
                         foreign.push((gssi, mni));
                     }
                 }
@@ -1570,7 +1582,7 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         networks.iter().map(|n| format!("{} {} {}", n.name, n.mni, if n.up { "up" } else { "down" })).collect::<Vec<_>>()
                     );
                     let before = self.mni_station_network();
-                    self.config.state_write().multi_network.server = Some((this, networks));
+                    self.config.state_write().multi_network.set_server(this, networks);
                     if before.is_none() {
                         if let Some(net) = self.mni_station_network() {
                             self.mni_reannounce_station(net);
@@ -1638,8 +1650,13 @@ impl<T: NetworkTransport> BrewWorker<T> {
         // networks, and a server or terminal without `mni` names none). On a cell of another
         // network it must not go out as that network's group of the same number: only a migrated
         // radio of the server's network that attached it with its network has it, on a (V)GSSI.
+        // Unless the server takes the cell's network as its own (no link for its MNI): then it
+        // is this cell's group of that number, for its own radios and for migrated ones.
         let server_group = |w: &mut Self| -> Option<Option<u32>> {
             w.mni_station_network()?;
+            if w.mni_same_network().is_some() {
+                return None;
+            }
             let vgssi = {
                 let state = w.config.state_read();
                 let (this, _) = state.multi_network.server.as_ref()?;
@@ -1665,8 +1682,12 @@ impl<T: NetworkTransport> BrewWorker<T> {
         if g != gssi {
             tracing::warn!("BrewWorker: call network names group {} but GROUP_TX {} is on {}", g, uuid, gssi);
         }
+        // A group of the network this cell broadcasts keeps its GSSI, and so does a group of
+        // the server's network where the server takes the cell's network as its own.
+        if self.mni_same_network() == Some(mni) {
+            return None;
+        }
         let vgssi = self.config.state_read().multi_network.vgssi_of(mni, g);
-        // A group of the network this cell broadcasts keeps its GSSI.
         let vgssi = vgssi.or_else(|| (self.mni_station_network() == Some(mni)).then_some(g));
         match vgssi {
             Some(v) => {
@@ -2151,11 +2172,75 @@ mod tests {
     }
 
     fn networks_message(this: Mni) -> Vec<u8> {
-        let networks = serde_json::json!({ "this": { "mcc": this.mcc, "mnc": this.mnc }, "networks": [] });
+        networks_message_linked(this, &[])
+    }
+
+    /// `SERVICE_NETWORKS` of a server of network `this` with links to `linked` (all up).
+    fn networks_message_linked(this: Mni, linked: &[Mni]) -> Vec<u8> {
+        let list: Vec<serde_json::Value> =
+            linked.iter().map(|n| serde_json::json!({ "mcc": n.mcc, "mnc": n.mnc, "name": "Linked", "up": true })).collect();
+        let networks = serde_json::json!({ "this": { "mcc": this.mcc, "mnc": this.mnc }, "networks": list });
         let mut svc = vec![BREW_CLASS_SERVICE, BREW_SERVICE_NETWORKS];
         svc.extend_from_slice(networks.to_string().as_bytes());
         svc.push(0);
         svc
+    }
+
+    /// The server has no link for the MNI this cell broadcasts (232/5 against a server of
+    /// 901/9999), so it takes the cell's network as its own: a group call from the server
+    /// without a network note is the cell's group of that number, where the cell's own radios
+    /// and migrated radios of the server's network both are (MM gives those the cell's GSSI as
+    /// (V)GSSI), and such a radio's groups are not named with the cell's network. With a link
+    /// for the cell's MNI the networks are apart and the call is dropped as before.
+    #[test]
+    fn cell_the_server_has_no_link_for_shares_its_groups_with_the_servers_network() {
+        const OWN: Mni = Mni { mcc: 232, mnc: 5 };
+        const SERVER: Mni = Mni { mcc: 901, mnc: 9999 };
+        // 2_000_009: GSSI 9 is a local-only range in the test config.
+        const GROUP: u32 = 2_000_009;
+        let cfg = config("\n[multi_network]\nenabled = true\n");
+        let (event_tx, rx) = bounded(64);
+        let (tx, command_rx) = bounded(64);
+        let mut w = BrewWorker::new(cfg, event_tx, command_rx, MockTransport::new().with_brew_extensions(&["bts-info", BREW_EXT_MNI]));
+        w.transport.connect().unwrap();
+        w.handle_incoming_binary(&networks_message(SERVER));
+        w.config.state_write().multi_network.visitors.insert(VASSI, (SERVER, HOME_ISSI));
+
+        let start = w.transport.sent_payloads().len();
+        tx.send(BrewCommand::RegisterSubscriber { issi: VASSI }).unwrap();
+        tx.send(BrewCommand::AffiliateGroups { issi: VASSI, groups: vec![GROUP] }).unwrap();
+        tx.send(BrewCommand::Disconnect).unwrap();
+        w.message_loop().unwrap();
+        let sent = w.transport.sent_payloads()[start..].to_vec();
+        assert_eq!(service_body(&sent[0]), serde_json::json!({ "issi": HOME_ISSI, "mcc": 901, "mnc": 9999 }));
+        assert_eq!(sent[1][..6], build_subscriber_register(HOME_ISSI, &[])[..6]);
+        let aff = build_subscriber_affiliate(HOME_ISSI, &[GROUP]);
+        assert_eq!((&sent[2][..6], &sent[2][18..]), (&aff[..6], &aff[18..]), "its home group: no group network before it");
+
+        let started = |w: &mut BrewWorker<MockTransport>, note: Option<Mni>| -> Vec<u32> {
+            let call = Uuid::new_v4();
+            if let Some(mni) = note {
+                w.handle_incoming_binary(&build_service_call_network_group(&call, GROUP, mni));
+            }
+            w.handle_incoming_binary(&build_group_tx(&call, 5551234, GROUP, 0, 0, None));
+            let mut groups = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                if let BrewEvent::GroupCallStart { dest_gssi, .. } = e {
+                    groups.push(dest_gssi);
+                }
+            }
+            groups
+        };
+        w.transport.connect().unwrap();
+        w.handle_incoming_binary(&networks_message(SERVER));
+        assert_eq!(started(&mut w, None), vec![GROUP], "no note: the cell's group of that number");
+        assert_eq!(started(&mut w, Some(OWN)), vec![GROUP], "named with the cell's network: the same group");
+        assert_eq!(started(&mut w, Some(SERVER)), vec![GROUP], "named with the server's network: the same group");
+
+        // The server links the cell's network: its group and the server's are two groups.
+        w.handle_incoming_binary(&networks_message_linked(SERVER, &[OWN]));
+        assert_eq!(started(&mut w, None), Vec::<u32>::new(), "a group of the server's network nobody here has");
+        assert_eq!(started(&mut w, Some(OWN)), vec![GROUP]);
     }
 
     /// A cell of another network than the server's (own `[cells.net_info]`, here the test
@@ -2296,7 +2381,8 @@ mod tests {
         let mut w = BrewWorker::new(cfg, event_tx, command_rx, MockTransport::new().with_brew_extensions(&["bts-info", BREW_EXT_MNI]));
         w.transport.connect().unwrap();
         let server = Mni { mcc: 232, mnc: 5 };
-        w.handle_incoming_binary(&networks_message(server));
+        // The server links the cell's network (901/1638): two networks.
+        w.handle_incoming_binary(&networks_message_linked(server, &[Mni { mcc: 901, mnc: 1638 }]));
         w.config.state_write().multi_network.visitors.insert(VASSI, (server, 2320972));
         for destination in [2320972, 2320973] {
             let c = BrewCircularCall {

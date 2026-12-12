@@ -1897,6 +1897,7 @@ fn carrier_of(cc: &CallControl) -> Option<u16> {
         | CallControl::NetworkCallReady { carrier_num, .. }
         | CallControl::OngoingGroupCall { carrier_num, .. }
         | CallControl::UlInactivityTimeout { carrier_num, .. }
+        | CallControl::TalkerLeftCell { carrier_num, .. }
         | CallControl::TrafficUlActivity { carrier_num, .. }
         | CallControl::NetworkCircuitMediaReady { carrier_num, .. } => Some(*carrier_num),
         _ => None,

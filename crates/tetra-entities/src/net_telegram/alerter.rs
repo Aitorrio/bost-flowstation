@@ -38,6 +38,19 @@ const LIP_DEBOUNCE: Duration = Duration::from_secs(60);
 const LOG_COALESCE: Duration = Duration::from_secs(5);
 /// Maximum log lines shown per coalesced message; the rest are summarised as "+N more".
 const LOG_MAX_LINES: usize = 5;
+/// At most one LLC retransmission warning per radio in this time: an unreachable radio (switched
+/// off, out of coverage, being programmed) misses every presence check, which is one warning a
+/// minute with `presence_check_secs = 30`. The log keeps them all.
+const RADIO_RETRANSMIT_SPACING: Duration = Duration::from_secs(600);
+
+/// The radio of an LLC "schedule_retransmissions: SSI <ssi> ..." warning (exhausted
+/// retransmissions, repeated UMAC discards, unexpected reporter state).
+fn retransmit_warning_ssi(message: &str) -> Option<u32> {
+    let rest = message.strip_prefix("schedule_retransmissions: SSI ")?;
+    let digits: &str = &rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())];
+    digits.parse().ok()
+}
+
 /// Hard cap on buffered log lines between flushes (excess is counted, not stored).
 const LOG_BUFFER_CAP: usize = 50;
 
@@ -60,6 +73,8 @@ pub struct TelegramAlerter {
     /// to avoid a "connected" alert on every restart — only genuine up/down changes alert).
     last_brew: Option<bool>,
 
+    /// ISSI → when its last LLC retransmission warning went out (one per radio per 10 minutes).
+    retransmit_told: HashMap<u32, Instant>,
     /// Buffered critical-log lines awaiting a coalesced flush.
     log_buffer: Vec<(String, String)>,
     /// Count of log lines dropped because the buffer was full since the last flush.
@@ -91,6 +106,7 @@ impl TelegramAlerter {
             pending_disconnect: HashMap::new(),
             last_lip_alert: HashMap::new(),
             last_brew: None,
+            retransmit_told: HashMap::new(),
             log_buffer: Vec::new(),
             log_dropped: 0,
             log_window_start: None,
@@ -213,6 +229,14 @@ impl TelegramAlerter {
     }
 
     fn handle_log(&mut self, level: String, message: String) {
+        if let Some(ssi) = retransmit_warning_ssi(&message) {
+            let now = Instant::now();
+            self.retransmit_told.retain(|_, at| now.duration_since(*at) < RADIO_RETRANSMIT_SPACING);
+            if self.retransmit_told.contains_key(&ssi) {
+                return;
+            }
+            self.retransmit_told.insert(ssi, now);
+        }
         if self.log_buffer.is_empty() {
             self.log_window_start = Some(Instant::now());
         }
@@ -404,5 +428,29 @@ location_area = 1
         a.handle_log("WARN".to_string(), "something".to_string());
         assert_eq!(a.log_buffer.len(), 1);
         assert!(a.log_window_start.is_some());
+    }
+
+    /// An unreachable radio misses every presence check (one warning a minute for 21 minutes in
+    /// a field log): one station warning per radio per 10 minutes, other radios still alert.
+    #[test]
+    fn retransmission_warnings_are_one_per_radio_per_ten_minutes() {
+        let mut a = alerter();
+        let line = |ssi: u32, ns: u8| format!("schedule_retransmissions: SSI {ssi} carrier 1528 N(S) {ns} exhausted retransmissions and ACK grace window");
+        assert_eq!(retransmit_warning_ssi(&line(2320972, 0)), Some(2320972));
+        assert_eq!(retransmit_warning_ssi("schedule_retransmissions: SSI 7 carrier 1 N(S) 0 expired after repeated UMAC discards; leaving reporter discarded"), Some(7));
+        assert_eq!(retransmit_warning_ssi("something else"), None);
+        for n in 0..21 {
+            a.handle_log("WARN".to_string(), line(2320972, n % 2));
+        }
+        assert_eq!(a.log_buffer.len(), 1, "one warning for the radio");
+        a.handle_log("WARN".to_string(), line(2320973, 0));
+        assert_eq!(a.log_buffer.len(), 2, "another radio still alerts");
+        a.handle_log("WARN".to_string(), "something else".to_string());
+        assert_eq!(a.log_buffer.len(), 3, "other warnings are not limited");
+        // Ten minutes later the radio alerts again.
+        let past = Instant::now() - RADIO_RETRANSMIT_SPACING;
+        a.retransmit_told.insert(2320972, past);
+        a.handle_log("WARN".to_string(), line(2320972, 1));
+        assert_eq!(a.log_buffer.len(), 4);
     }
 }

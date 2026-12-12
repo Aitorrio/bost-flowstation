@@ -782,6 +782,19 @@ impl CcBsSubentity {
     /// call is over while it is still streaming. A network-held floor is covered by
     /// [`Self::check_network_media_inactivity`] and the absolute call time-out instead.
     pub(super) fn handle_ul_inactivity_timeout_slot(&mut self, queue: &mut MessageQueue, carrier_num: u16, ts: u8) {
+        self.end_local_over(queue, carrier_num, ts, OverEnd::UlInactivity);
+    }
+
+    /// The local talker on this slot left for another station (the Brew server reported it on
+    /// another cell, after an announced or unannounced cell reselection). The over ends exactly
+    /// as after an uplink inactivity timeout (the SwMI controls who transmits, TS 100 392-2
+    /// clause 14.5.2.2.1 a)), but this is a normal handover, so it is logged as information and
+    /// not as a warning.
+    pub(super) fn handle_talker_left_cell_slot(&mut self, queue: &mut MessageQueue, carrier_num: u16, ts: u8) {
+        self.end_local_over(queue, carrier_num, ts, OverEnd::TalkerLeftCell);
+    }
+
+    fn end_local_over(&mut self, queue: &mut MessageQueue, carrier_num: u16, ts: u8, cause: OverEnd) {
         let call_id = self
             .active_calls
             .iter()
@@ -806,12 +819,7 @@ impl CcBsSubentity {
             });
 
             if let Some((call_id, sender)) = individual_floor {
-                tracing::warn!(
-                    "UL inactivity timeout on carrier={} ts={}, forcing simplex individual TX ceased for call_id={}",
-                    carrier_num,
-                    ts,
-                    call_id
-                );
+                cause.log(carrier_num, ts, format_args!("forcing simplex individual TX ceased for call_id={}", call_id));
                 self.fsm_on_u_tx_ceased(
                     queue,
                     sender,
@@ -856,22 +864,16 @@ impl CcBsSubentity {
                 if self.hold_for_handoff(call_id, failed_addr.ssi) {
                     return;
                 }
-                tracing::warn!(
-                    "UL inactivity timeout on carrier={} ts={}, releasing duplex individual call_id={} after hard failure from ISSI {}",
+                cause.log(
                     carrier_num,
                     ts,
-                    call_id,
-                    failed_addr.ssi
+                    format_args!("releasing duplex individual call_id={} after hard failure from ISSI {}", call_id, failed_addr.ssi),
                 );
                 self.release_individual_call(queue, call_id, DisconnectCause::ExpiryOfTimer);
                 return;
             }
 
-            tracing::debug!(
-                "UL inactivity timeout on carrier={} ts={} but no active transmitting call found",
-                carrier_num,
-                ts
-            );
+            tracing::debug!("{} on carrier={} ts={} but no active transmitting call found", cause.what(), carrier_num, ts);
             return;
         };
 
@@ -879,12 +881,7 @@ impl CcBsSubentity {
             return;
         };
 
-        tracing::warn!(
-            "UL inactivity timeout on carrier={} ts={}, forcing TX ceased for call_id={}",
-            carrier_num,
-            ts,
-            call_id
-        );
+        cause.log(carrier_num, ts, format_args!("forcing TX ceased for call_id={}", call_id));
         let dest_gssi = call.dest_gssi;
         call.enter_hangtime(self.dltime);
 
@@ -900,5 +897,30 @@ impl CcBsSubentity {
 
     pub(super) fn handle_ul_inactivity_timeout(&mut self, queue: &mut MessageQueue, ts: u8) {
         self.handle_ul_inactivity_timeout_slot(queue, self.config.config().cell.main_carrier, ts);
+    }
+}
+
+/// Why a local over is ended by the SwMI instead of by the talker's U-TX CEASED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverEnd {
+    /// No uplink voice for `ul_inactivity_secs`: the talker is gone without a word (a fault).
+    UlInactivity,
+    /// The talker left for another station (a handover): expected, not a fault.
+    TalkerLeftCell,
+}
+
+impl OverEnd {
+    fn what(self) -> &'static str {
+        match self {
+            OverEnd::UlInactivity => "UL inactivity timeout",
+            OverEnd::TalkerLeftCell => "talker left the cell (handover)",
+        }
+    }
+
+    fn log(self, carrier_num: u16, ts: u8, action: std::fmt::Arguments) {
+        match self {
+            OverEnd::UlInactivity => tracing::warn!("{} on carrier={} ts={}, {}", self.what(), carrier_num, ts, action),
+            OverEnd::TalkerLeftCell => tracing::info!("{} on carrier={} ts={}, {}", self.what(), carrier_num, ts, action),
+        }
     }
 }
