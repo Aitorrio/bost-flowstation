@@ -568,6 +568,11 @@ impl SdsBsSubentity {
         // LIP sniff-forward: regardless of original dest (incl. 9999 / local), push a Brew copy
         // to the configured ISSI when [brew] feature_lip_forward is on.
         let is_lip = Self::is_lip_sds(&pdu.user_defined_data);
+        // A stunned radio is not served, except for location reports (TS 100 392-7 clause 5.4.1).
+        if !is_lip && self.config.state_read().disabled_issis.contains(&source_ssi) {
+            tracing::info!("SDS: {} is disabled, dropping its SDS", source_ssi);
+            return;
+        }
         let mut lip_brew_forwarded = false;
         if is_lip {
             if let Some(fwd_issi) = net_brew::lip_forward_issi(&self.config) {
@@ -1009,6 +1014,10 @@ impl SdsBsSubentity {
         let dest_ssi = dest_ssi_raw as u32;
 
         let source_ssi = calling_party.ssi;
+        if self.config.state_read().disabled_issis.contains(&source_ssi) {
+            tracing::info!("SDS-STATUS: {} is disabled, dropping its status", source_ssi);
+            return;
+        }
 
         tracing::info!(
             "SDS: U-STATUS from ISSI {} to ISSI {}, status={}",

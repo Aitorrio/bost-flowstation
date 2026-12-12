@@ -1134,6 +1134,31 @@ pub fn parse_status_msg(json: &str) -> Result<(Uuid, u16, bool), String> {
     Ok((uuid, status, acked))
 }
 
+/// Service type for temporary disable ("stun"): the server sends `{"issi":1,"disable":true}`,
+/// the station answers `{"issi":1,"disabled":true,"result":0}` with the radio's U-DISABLE STATUS.
+pub const BREW_SERVICE_MS_DISABLE: u8 = 0x2F;
+
+/// Brew extension a server offers when it speaks [`BREW_SERVICE_MS_DISABLE`]
+pub const BREW_EXT_MS_DISABLE: &str = "ms-disable";
+
+pub fn build_service_ms_disable(issi: u32, disabled: bool, result: u8) -> Vec<u8> {
+    let json = serde_json::json!({ "issi": issi, "disabled": disabled, "result": result }).to_string();
+    let mut buf = Vec::with_capacity(3 + json.len());
+    buf.push(BREW_CLASS_SERVICE);
+    buf.push(BREW_SERVICE_MS_DISABLE);
+    buf.extend_from_slice(json.as_bytes());
+    buf.push(0); // NULL terminator
+    buf
+}
+
+/// The server's command: ISSI, disable.
+pub fn parse_ms_disable(json: &str) -> Result<(u32, bool), String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let issi = v.get("issi").and_then(|i| i.as_u64()).filter(|i| (1..=0xFF_FFFF).contains(i)).ok_or("issi missing or out of range")? as u32;
+    let disable = v.get("disable").and_then(|d| d.as_bool()).ok_or("disable missing")?;
+    Ok((issi, disable))
+}
+
 /// Service type the server sends to the station a radio was registered on when it registered on
 /// another station without a handover prepared through the server: `{"issi":2320001}`
 /// (brew-server)

@@ -4,6 +4,10 @@ Notas para operadores. El dashboard OTA muestra las secciones posteriores a tu v
 
 English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
+## Sin publicar — Desactivación temporal de terminales
+
+- **Desactivar y reactivar un terminal desde el servidor Brew (stun / unstun).** Con un servidor que ofrece `ms-disable`, la estación envía D-DISABLE (solo temporal) o D-ENABLE (TS 100 392-7, cláusula 5.4), informa al servidor de la respuesta del terminal (U-DISABLE STATUS) y no atiende las llamadas, SDS ni estados de un terminal desactivado (los informes de posición siguen pasando). Sin autenticación del comando. Aún no probado en el aire.
+
 ## v0.8.0 — Estado, emergencia y seguridad SC3, página Sistema
 
 - **Dashboard: aviso cuando la comprobación de presencia está activa.** Tras cada inicio de sesión el dashboard comprueba si la comprobación de presencia funciona en alguna celda (estación en marcha o configuración guardada). Si es así, avisa de que causa problemas con muchas radios y recomienda encarecidamente apagarla: "Apagar ahora" la pone a 0 en todas las celdas y lee el resultado de vuelta. Dejarla activa exige confirmar que pueden aparecer errores y que entonces es lo primero que hay que apagar. El aviso dice también qué significa apagarla: una radio que pierde la conexión sin darse de baja sigue activa hasta que la siguiente comprobación de registro periódico la da de baja (intervalo de `periodic_registration_secs`, en horas o minutos). La respuesta se guarda (`setup.json`), así que el aviso no vuelve a salir. En todos los idiomas del dashboard.
