@@ -78,6 +78,8 @@ pub enum BrewEvent {
         destination: u32,
         data: Vec<u8>,
         length_bits: u16,
+        /// The server marked it as a pre-coded status (`status-msg`): value, already answered.
+        status: Option<(u16, bool)>,
     },
 
     /// SDS report received
@@ -209,10 +211,18 @@ pub enum BrewCommand {
         destination: u32,
         data: Vec<u8>,
         length_bits: u16,
+        /// A pre-coded status (value, already answered): marked for a server with `status-msg`.
+        status: Option<(u16, bool)>,
     },
 
     /// Send SDS report to Brew (delivery acknowledgement)
     SendSdsReport { uuid: Uuid, status: u8 },
+
+    /// Tell the server when the station received the SDS `uuid` it just sent late (`sds-time`)
+    SendSdsTime { uuid: Uuid, received_ms: u64 },
+
+    /// Tell the server that the user of `issi` ended the emergency at the radio (`emergency-end`)
+    SendEmergencyEnd { issi: u32 },
 
     // ── Circuit / individual call commands ────────────────────────
     /// CMCE → Brew: initiate a circuit call setup to TetraPack (outbound)
@@ -311,6 +321,10 @@ fn bts_info_message(config: &StackConfig, server_extensions: &[String]) -> Optio
     // rules are shared by all cells of the station.
     if server_extensions.iter().any(|e| e == BREW_EXT_GROUP_ACCESS) {
         capabilities.push(BREW_EXT_GROUP_ACCESS);
+    }
+    // Pre-coded status marked as such in both directions.
+    if server_extensions.iter().any(|e| e == BREW_EXT_STATUS_MSG) {
+        capabilities.push(BREW_EXT_STATUS_MSG);
     }
     // Group SDS to and from the server: named so the server can show which stations take them.
     if server_extensions.iter().any(|e| e == net_brew::BREW_EXT_GROUP_SDS) {
@@ -438,6 +452,8 @@ pub struct BrewWorker<T: NetworkTransport> {
     subscriber_groups: HashMap<u32, HashSet<u32>>,
     /// Pending SDS transfers keyed by UUID, awaiting matching SDS_TRANSFER frame
     pending_sds: HashMap<Uuid, PendingSds>,
+    /// Sessions the server marked as a pre-coded status (`status-msg`), until their SDS_TRANSFER
+    pending_status: HashMap<Uuid, (u16, bool, Instant)>,
     /// Voice frames dropped because the entity channel was full, since the last warning
     voice_dropped: u64,
     /// When we last warned about dropped voice
@@ -486,6 +502,8 @@ impl BrewCommand {
                 | BrewCommand::SendRssiUpdate { .. }
                 | BrewCommand::SendSds { .. }
                 | BrewCommand::SendSdsReport { .. }
+                | BrewCommand::SendSdsTime { .. }
+                | BrewCommand::SendEmergencyEnd { .. }
                 | BrewCommand::Disconnect
         )
     }
@@ -510,6 +528,7 @@ impl<T: NetworkTransport> BrewWorker<T> {
             command_receiver,
             subscriber_groups: HashMap::new(),
             pending_sds: HashMap::new(),
+            pending_status: HashMap::new(),
             voice_dropped: 0,
             last_voice_drop_warn: None,
             mni_visitors: HashMap::new(),
@@ -963,6 +982,8 @@ impl<T: NetworkTransport> BrewWorker<T> {
                 }
             });
 
+            self.pending_status.retain(|_, (_, _, at)| now.duration_since(*at) <= Duration::from_secs(30));
+
             // ── Receive incoming messages from transport ──
             let messages = self.transport.receive_reliable();
             for msg in messages {
@@ -1142,6 +1163,7 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         destination,
                         data,
                         length_bits,
+                        status,
                     } => {
                         if !net_brew::feature_sds_enabled(&self.config) {
                             tracing::warn!("BrewWorker: ignoring SendSds command because SDS over Brew is disabled in config");
@@ -1161,6 +1183,13 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             }
                             None => source,
                         };
+                        // A pre-coded status is named first, to a server that knows the message; any
+                        // other server gets the same 16 bits as before.
+                        if let Some((value, acked)) = status
+                            && self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_STATUS_MSG)
+                        {
+                            self.send_logged(&build_service_status_msg(&uuid, value, acked), "status");
+                        }
                         // Send SHORT_TRANSFER first (header with source/dest)
                         let short_msg = build_short_transfer(&uuid, source, destination);
                         if let Err(e) = self.transport.send_reliable(&short_msg) {
@@ -1174,6 +1203,20 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             } else {
                                 tracing::debug!("BrewWorker: sent SDS_TRANSFER uuid={} {} bytes", uuid, data.len());
                             }
+                        }
+                    }
+                    BrewCommand::SendSdsTime { uuid, received_ms } => {
+                        // Only a server that offers the extension knows the message.
+                        if net_brew::feature_sds_enabled(&self.config)
+                            && self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_SDS_TIME)
+                        {
+                            self.send_logged(&build_service_sds_time(&uuid, received_ms), "SDS time");
+                        }
+                    }
+                    BrewCommand::SendEmergencyEnd { issi } => {
+                        // Only a server that offers the extension knows the message.
+                        if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_EMERGENCY_END) {
+                            self.send_logged(&build_service_emergency_end(issi), "emergency end");
                         }
                     }
                     BrewCommand::SendSdsReport { uuid, status } => {
@@ -1527,6 +1570,14 @@ impl<T: NetworkTransport> BrewWorker<T> {
                 }
                 Err(e) => tracing::warn!("BrewWorker: malformed call network message: {}", e),
             },
+            BREW_SERVICE_STATUS_MSG if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_STATUS_MSG) => {
+                match parse_status_msg(&svc.json_data) {
+                    Ok((uuid, status, acked)) => {
+                        self.pending_status.insert(uuid, (status, acked, Instant::now()));
+                    }
+                    Err(e) => tracing::warn!("BrewWorker: malformed status message: {}", e),
+                }
+            }
             BREW_SERVICE_GROUP_ACCESS if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_GROUP_ACCESS) => {
                 match parse_group_access(&svc.json_data) {
                     Ok(groups) => {
@@ -1884,12 +1935,14 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         pending.destination,
                         frame.data.len()
                     );
+                    let status = self.pending_status.remove(&frame.identifier).map(|(value, acked, _)| (value, acked));
                     self.send_event(BrewEvent::SdsTransfer {
                         uuid: frame.identifier,
                         source: pending.source,
                         destination: pending.destination,
                         data: frame.data,
                         length_bits: frame.length_bits,
+                        status: status.filter(|_| frame.length_bits == 16),
                     });
                 } else {
                     tracing::warn!(
@@ -2112,7 +2165,7 @@ mod tests {
             BrewCommand::RegisterSubscriber { issi: 2320972 },
             BrewCommand::AffiliateGroups { issi: 2320972, groups: vec![9] },
             BrewCommand::SendGroupTx { uuid, source_issi: 2320972, dest_gssi: 9, priority: 0, service: 0 },
-            BrewCommand::SendSds { uuid: sds, source: 2320972, destination: 200999, data: vec![1, 2], length_bits: 16 },
+            BrewCommand::SendSds { uuid: sds, source: 2320972, destination: 200999, data: vec![1, 2], length_bits: 16, status: None },
         ] {
             tx.send(c).unwrap();
         }
@@ -2335,6 +2388,66 @@ tls = false
 username = 1
 password = "x"
 "#;
+
+    /// `status-msg`: a pre-coded status is named before its SDS towards a server that offered
+    /// the extension, and a status the server names comes out of the worker as one. A server
+    /// without the extension gets the SDS alone, and its marker would be ignored.
+    #[test]
+    fn status_is_marked_only_with_the_extension() {
+        for offered in [true, false] {
+            let cfg = config("");
+            let (event_tx, rx) = bounded(64);
+            let (tx, command_rx) = bounded(64);
+            let extensions: &[&str] = if offered { &["bts-info", BREW_EXT_STATUS_MSG] } else { &["bts-info"] };
+            let mut w = BrewWorker::new(cfg, event_tx, command_rx, MockTransport::new().with_brew_extensions(extensions));
+            w.transport.connect().unwrap();
+            let start = w.transport.sent_payloads().len();
+            let (status, plain) = (Uuid::new_v4(), Uuid::new_v4());
+            tx.send(BrewCommand::SendSds { uuid: status, source: 2320001, destination: 2320002, data: vec![0x80, 0x02], length_bits: 16, status: Some((0x8002, true)) }).unwrap();
+            tx.send(BrewCommand::SendSds { uuid: plain, source: 2320001, destination: 2320002, data: vec![0x80, 0x02], length_bits: 16, status: None }).unwrap();
+            tx.send(BrewCommand::Disconnect).unwrap();
+            w.message_loop().unwrap();
+            let sent = w.transport.sent_payloads()[start..].to_vec();
+            let sds = [build_short_transfer(&status, 2320001, 2320002), build_sds_frame(&status, 16, &[0x80, 0x02]), build_short_transfer(&plain, 2320001, 2320002), build_sds_frame(&plain, 16, &[0x80, 0x02])];
+            if offered {
+                assert_eq!(sent[0][..2], [BREW_CLASS_SERVICE, BREW_SERVICE_STATUS_MSG]);
+                assert_eq!(service_body(&sent[0]), serde_json::json!({ "uuid": status.to_string(), "status": 0x8002, "acked": true }));
+                assert_eq!(sent[1..5], sds, "the SDS itself is the same 16 bits");
+            } else {
+                assert_eq!(sent[..4], sds, "nothing new for a server without status-msg");
+            }
+
+            w.transport.connect().unwrap();
+            let (marked, bare, long) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            w.handle_incoming_binary(&build_service_status_msg(&marked, 0x8003, false));
+            w.handle_incoming_binary(&build_short_transfer(&marked, 2320005, 2320001));
+            w.handle_incoming_binary(&build_sds_frame(&marked, 16, &[0x80, 0x03]));
+            w.handle_incoming_binary(&build_short_transfer(&bare, 2320005, 2320001));
+            w.handle_incoming_binary(&build_sds_frame(&bare, 16, &[0x80, 0x03]));
+            // A marker in front of anything but 16 bits is not a status.
+            w.handle_incoming_binary(&build_service_status_msg(&long, 0x8003, false));
+            w.handle_incoming_binary(&build_short_transfer(&long, 2320005, 2320001));
+            w.handle_incoming_binary(&build_sds_frame(&long, 24, &[0x82, 0x00, 0x41]));
+            let mut got = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                if let BrewEvent::SdsTransfer { uuid, status, .. } = e {
+                    got.push((uuid, status));
+                }
+            }
+            assert_eq!(got, [(marked, offered.then_some((0x8003, false))), (bare, None), (long, None)], "offered = {offered}");
+        }
+    }
+
+    #[test]
+    fn status_message_is_refused_when_malformed() {
+        let id = Uuid::new_v4();
+        let msg = build_service_status_msg(&id, 0xFE00, true);
+        assert_eq!(parse_status_msg(std::str::from_utf8(&msg[2..msg.len() - 1]).unwrap()), Ok((id, 0xFE00, true)));
+        assert_eq!(parse_status_msg(&format!("{{\"uuid\":\"{id}\",\"status\":5}}")), Ok((id, 5, false)), "acked is optional");
+        assert!(parse_status_msg(&format!("{{\"uuid\":\"{id}\",\"status\":65536}}")).is_err());
+        assert!(parse_status_msg("{\"status\":5}").is_err());
+        assert!(parse_status_msg("{\"uuid\":\"x\",\"status\":5}").is_err());
+    }
 
     fn config(extra: &str) -> SharedConfig {
         let cfg = tetra_config::bluestation::parsing::from_toml_str(&format!("{CONFIG}{extra}")).expect("test config parses");

@@ -1031,7 +1031,7 @@ impl CcBsSubentity {
             },
             transmission_grant: TransmissionGrant::GrantedToOtherUser,
             transmission_request_permission: false,
-            call_priority: 0,
+            call_priority: priority.min(15),
             notification_indicator: None,
             temporary_address: None,
             calling_party_address_ssi: Some(source_issi),

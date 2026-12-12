@@ -4540,6 +4540,22 @@ fn handle_connection(
     } else if req_line.contains("POST /api/roaming") {
         let (inner, body_str) = read_post_body(stream);
         serve_roaming_save(inner, &config_path, &shared_config, &body_str);
+    } else if req_line.contains("GET /api/presence-check") {
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        http_json_response(s, 200, &crate::net_dashboard::roaming::presence_check_status(&config_path, shared_config.as_ref()).to_string());
+    } else if req_line.contains("POST /api/presence-check/off") {
+        let (inner, _) = read_post_body(stream);
+        serve_presence_off(inner, &config_path, &shared_config);
+    } else if req_line.contains("POST /api/presence-check/answer") {
+        let (inner, body_str) = read_post_body(stream);
+        let result = serde_json::from_str::<serde_json::Value>(&body_str)
+            .map_err(|e| format!("invalid JSON: {e}"))
+            .and_then(|v| crate::net_dashboard::roaming::apply_presence_answer(&config_path, &v));
+        match result {
+            Ok(()) => http_response(inner, 200, "saved"),
+            Err(e) => http_response(inner, 400, &e),
+        }
     } else if is_fleet_banner_request(&req_line) {
         let mut s = stream;
         drain_http_headers(&mut s);
@@ -6342,6 +6358,24 @@ fn serve_roaming_save(stream: PrefixedConn, config_path: &str, shared: &Option<t
     }
 }
 
+/// POST /api/presence-check/off — the notice after login: switches the presence check off on
+/// every cell (`roaming::presence_check_off`); applied live where possible, else restarts. The
+/// answer "off" is stored in `setup.json`, so the notice does not come again.
+fn serve_presence_off(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>) {
+    let original = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
+    };
+    match crate::net_dashboard::roaming::presence_check_off(&original) {
+        Ok(text) => {
+            apply_cells_config(stream, config_path, shared, &text, "Presence check switched off".to_string());
+            // The notice has its answer once the saved config really has it off.
+            crate::net_dashboard::roaming::remember_presence_off(config_path);
+        }
+        Err(e) => http_response(stream, 400, &e),
+    }
+}
+
 /// POST /api/sdrs — the Cells page (`sdrs::apply_sdrs`); writes the config and restarts.
 fn serve_sdrs_save(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
     let req: serde_json::Value = match serde_json::from_str(body) {
@@ -7691,15 +7725,12 @@ fn serve_system_info(mut stream: PrefixedConn, config_path: &str, probe_sdr: boo
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
 
-    // CPU model — /proc/cpuinfo "model name" (x86) or "Model" (ARM/Pi)
-    let cpu_model = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.to_lowercase().starts_with("model name") || l.to_lowercase().starts_with("hardware"))
-                .and_then(|l| l.splitn(2, ':').nth(1).map(|v| v.trim().to_string()))
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+    // CPU model: "model name" on a PC, board, core and clock on a Raspberry Pi (a 64-bit OS has
+    // no name line), lscpu for an Arm core the table does not know (as in PR #120).
+    let (cpu_khz, cpu_max_khz) = crate::sys_telemetry::cpu_clock_khz();
+    let cpu_model = crate::sys_telemetry::cpu_model(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(), cpu_max_khz, crate::sys_telemetry::lscpu_model_name);
+    // Raspberry Pi firmware: under-voltage / throttling flags (null elsewhere).
+    let throttled = crate::sys_telemetry::throttled();
 
     // CPU core count
     let cpu_cores = std::fs::read_to_string("/proc/cpuinfo")
@@ -7842,6 +7873,9 @@ fn serve_system_info(mut stream: PrefixedConn, config_path: &str, probe_sdr: boo
         "product_repo": tetra_core::PRODUCT_REPO_URL,
         "cpu_model": cpu_model,
         "cpu_cores": cpu_cores,
+        "cpu_mhz": cpu_khz.map(|k| k / 1000),
+        "cpu_max_mhz": cpu_max_khz.map(|k| k / 1000),
+        "throttled": throttled,
         "cpu_pct": cpu_pct,
         "ram_total_mb": ram_total_mb,
         "ram_used_mb": ram_used_mb,

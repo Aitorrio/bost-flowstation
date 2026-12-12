@@ -899,8 +899,11 @@ impl SiteSwitch {
             }
             CallControl::SiteCallPriority { call_id, priority } => {
                 self.call_priority.insert((cell, *call_id), *priority);
-                return false;
+                // The network entity takes it for the GROUP_TX of the FloorGranted that follows.
+                true
             }
+            // The network entity tells the server; nothing to do for the other cells.
+            CallControl::EmergencyEnded { .. } => true,
             CallControl::SiteHandoverPrepare { issi, target_carrier } => {
                 self.prepare_handover(queue, cell, *issi, *target_carrier);
                 return false;
@@ -1871,7 +1874,8 @@ fn call_id_mut(cc: &mut CallControl) -> Option<&mut u16> {
         | CallControl::CallEnded { call_id, .. }
         | CallControl::NetworkCallReady { call_id, .. }
         | CallControl::OngoingGroupCall { call_id, .. }
-        | CallControl::NetworkCircuitMediaReady { call_id, .. } => Some(call_id),
+        | CallControl::NetworkCircuitMediaReady { call_id, .. }
+        | CallControl::SiteCallPriority { call_id, .. } => Some(call_id),
         _ => None,
     }
 }
@@ -2786,9 +2790,17 @@ main_carrier = 1529
             got.iter().any(|m| matches!(m, SapMsgInner::CmceCallControl(CallControl::FloorGranted { .. }))),
             "the emergency floor reaches the network"
         );
+        let hint = got.iter().enumerate().find_map(|(i, m)| match m {
+            SapMsgInner::CmceCallControl(CallControl::SiteCallPriority { call_id, priority: 15 }) => Some((i, *call_id)),
+            _ => None,
+        });
+        let floor = got.iter().enumerate().find_map(|(i, m)| match m {
+            SapMsgInner::CmceCallControl(CallControl::FloorGranted { call_id, source_issi: 200, .. }) => Some((i, *call_id)),
+            _ => None,
+        });
         assert!(
-            !got.iter().any(|m| matches!(m, SapMsgInner::CmceCallControl(CallControl::SiteCallPriority { .. }))),
-            "the priority hint itself never does"
+            matches!((hint, floor), (Some((h, hid)), Some((f, fid))) if h < f && hid == fid),
+            "the priority goes to the network entity ahead of the floor, with the same (site) call identifier: {hint:?} {floor:?}"
         );
     }
 

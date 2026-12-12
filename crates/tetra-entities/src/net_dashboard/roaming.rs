@@ -11,7 +11,7 @@ use tetra_core::CellId;
 use toml::{Table, Value as TomlValue};
 
 /// Brew extensions shown as server features: `fleet-control` (Fleet Control, offered on the Brew link or the control channel, with its switch), the ones this station uses (FlowStation ↔ brew-server, opt-in), plus `issi-check` (a brew-server answers it for another server's Multi Network link) and `mni` (Multi Network visitors; this station does not use it yet).
-const HANDOVER_EXTENSIONS: &[&str] = &["fleet-control", "bts-info", "handover-v1", "ms-cell", "ms-moved", "ms-reselection", "call-restore", "call-handoff", "cell-directory", "group-access", "group-sds", "dgna-report", "issi-check", "mni"];
+const HANDOVER_EXTENSIONS: &[&str] = &["fleet-control", "bts-info", "handover-v1", "ms-cell", "ms-moved", "ms-reselection", "call-restore", "call-handoff", "cell-directory", "group-access", "group-sds", "dgna-report", "issi-check", "mni", "sds-time", "emergency-end", "status-msg"];
 
 /// Integer neighbour keys with their maximum (field widths, TS 100 392-2 table 18.64).
 const NEIGHBOUR_INT_KEYS: &[(&str, i64)] = &[
@@ -801,6 +801,99 @@ pub fn apply_roaming(original: &str, body: &JsonValue) -> Result<String, String>
     Ok(text)
 }
 
+/// `presence_check_secs` of every cell of a config (0 = off). A `[[cells]]` entry may set its own.
+fn presence_by_cell(cfg: &tetra_config::bluestation::StackConfig) -> Vec<(u8, u32)> {
+    cfg.cells().iter().map(|(id, c, _)| (id.0, c.presence_check_secs)).collect()
+}
+
+/// GET /api/presence-check: whether the presence check runs anywhere on this station, for the
+/// notice after login. Looks at the running station and at the config file (a saved value that
+/// is not applied yet counts too), on every cell (see [`presence_status_json`]), plus
+/// `"answer"`: the operator's answer to the notice in `setup.json` (`null` = not answered yet,
+/// `"off"`, `"keep_on"`); the notice only comes while it is `null`.
+pub fn presence_check_status(config_path: &str, shared: Option<&SharedConfig>) -> JsonValue {
+    let running = shared.map(|s| presence_by_cell(&s.config()));
+    let configured = configured_presence(config_path);
+    let mut v = presence_status_json(running.as_deref(), configured.as_deref());
+    v["answer"] = json!(crate::net_dashboard::setup::read_setup_state(config_path).presence_notice);
+    // What switching it off means for a radio that is gone without signing off.
+    let periodic = shared.map(|s| periodic_signoff_secs(&s.config())).or_else(|| configured_config(config_path).map(|c| periodic_signoff_secs(&c)));
+    v["periodic_secs"] = json!(periodic);
+    v
+}
+
+/// Without the presence check, a radio that lost the connection without signing off stays
+/// registered until the periodic registration check (`periodic_registration_secs`, T351) signs it
+/// off: the longest interval of the cells, 0 when a cell has it off (never signed off there).
+fn periodic_signoff_secs(cfg: &tetra_config::bluestation::StackConfig) -> u32 {
+    let cells: Vec<u32> = cfg.cells().iter().map(|(_, c, _)| c.periodic_registration_secs).collect();
+    if cells.contains(&0) { 0 } else { cells.into_iter().max().unwrap_or(0) }
+}
+
+fn configured_config(config_path: &str) -> Option<tetra_config::bluestation::StackConfig> {
+    std::fs::read_to_string(config_path).ok().and_then(|t| parsing::from_toml_str(&t).ok())
+}
+
+fn configured_presence(config_path: &str) -> Option<Vec<(u8, u32)>> {
+    configured_config(config_path).map(|c| presence_by_cell(&c))
+}
+
+/// After POST /api/presence-check/off was saved: remember the answer "off" when the saved config
+/// really has the check off on every cell. Returns whether it was stored.
+pub fn remember_presence_off(config_path: &str) -> bool {
+    let off = configured_presence(config_path).is_some_and(|cells| cells.iter().all(|(_, s)| *s == 0));
+    off && crate::net_dashboard::setup::set_presence_notice(config_path, Some(crate::net_dashboard::setup::PresenceNotice::Off)).is_ok()
+}
+
+/// POST /api/presence-check/answer: `{"answer": "keep_on"}` (the operator keeps the check on) or
+/// `{"answer": null}` (ask again). "off" is only stored by switching the check off.
+pub fn apply_presence_answer(config_path: &str, body: &JsonValue) -> Result<(), String> {
+    use crate::net_dashboard::setup::{PresenceNotice, set_presence_notice};
+    let answer = match body.get("answer") {
+        Some(JsonValue::Null) => None,
+        Some(v) if v == "keep_on" => Some(PresenceNotice::KeepOn),
+        _ => return Err("answer must be \"keep_on\" or null".into()),
+    };
+    set_presence_notice(config_path, answer)
+}
+
+/// `{"active": bool, "secs": N, "running_secs": N|null, "configured_secs": N|null, "cells": [id, ..]}`:
+/// `secs` is the shortest interval in use, the `*_secs` values the shortest per source (0 = off,
+/// null = not known), `cells` the cells where either source has it on.
+fn presence_status_json(running: Option<&[(u8, u32)]>, configured: Option<&[(u8, u32)]>) -> JsonValue {
+    let shortest = |cells: &[(u8, u32)]| cells.iter().map(|(_, s)| *s).filter(|s| *s != 0).min().unwrap_or(0);
+    let mut cells: Vec<u8> = running.into_iter().chain(configured).flatten().filter(|(_, s)| *s != 0).map(|(id, _)| *id).collect();
+    cells.sort_unstable();
+    cells.dedup();
+    let secs = running.into_iter().chain(configured).map(shortest).filter(|s| *s != 0).min().unwrap_or(0);
+    json!({
+        "active": secs != 0,
+        "secs": secs,
+        "running_secs": running.map(shortest),
+        "configured_secs": configured.map(shortest),
+        "cells": cells,
+    })
+}
+
+/// POST /api/presence-check/off: `presence_check_secs = 0` in `[cell_info]` and no own value in
+/// any `[[cells]]` entry (they inherit the 0). Returns the new config text (validated).
+pub fn presence_check_off(original: &str) -> Result<String, String> {
+    let mut table: Table = toml::from_str(original).map_err(|e| format!("config does not parse: {e}"))?;
+    table_mut(&mut table, "cell_info")?.insert("presence_check_secs".into(), TomlValue::Integer(0));
+    for entry in table.get_mut("cells").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+        if let Some(cell_info) = entry.as_table_mut().and_then(|e| e.get_mut("cell_info")).and_then(|v| v.as_table_mut()) {
+            cell_info.remove("presence_check_secs");
+        }
+    }
+    let text = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let cfg = parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
+    cfg.validate().map_err(|e| format!("resulting config is invalid: {e}"))?;
+    if let Some((id, secs)) = presence_by_cell(&cfg).into_iter().find(|(_, s)| *s != 0) {
+        return Err(format!("cell {id} still runs the presence check ({secs} s)"));
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,6 +1046,134 @@ main_carrier = 1525
             let err = apply_roaming(BASE, &json!({"presence_check_secs": bad})).unwrap_err();
             assert!(err.contains("presence_check_secs must be 0-3600"), "{err}");
         }
+    }
+
+    /// BASE with `presence_check_secs` set in `[cell_info]` and / or in cell 1's own `cell_info`.
+    fn with_presence(primary: Option<u32>, cell1: Option<u32>) -> String {
+        let mut text = BASE.to_string();
+        if let Some(v) = primary {
+            text = text.replace("[cell_info]\n", &format!("[cell_info]\npresence_check_secs = {v}\n"));
+        }
+        if let Some(v) = cell1 {
+            text = text.replace("[cells.cell_info]\n", &format!("[cells.cell_info]\npresence_check_secs = {v}\n"));
+        }
+        text
+    }
+
+    /// The notice after login (Sebastian 2026-12-11) only comes when the check really runs: on
+    /// any cell, in the running station or in the saved config.
+    #[test]
+    fn presence_status_is_active_only_when_a_cell_runs_the_check() {
+        let status = |file: &str, running: Option<&str>| {
+            let f = write(file);
+            let shared = running.map(|t| SharedConfig::from_parts(parsing::from_toml_str(t).unwrap(), None));
+            presence_check_status(f.str(), shared.as_ref())
+        };
+        let off = status(BASE, Some(BASE));
+        assert_eq!(off["active"], false, "{off}");
+        assert_eq!((off["secs"].as_u64(), off["running_secs"].as_u64(), off["configured_secs"].as_u64()), (Some(0), Some(0), Some(0)));
+        assert_eq!(off["cells"], json!([]));
+        let zero = with_presence(Some(0), None);
+        assert_eq!(status(&zero, Some(&zero))["active"], false, "an explicit 0 is off");
+
+        let on = with_presence(Some(30), None);
+        let v = status(&on, Some(&on));
+        assert_eq!(v["active"], true, "{v}");
+        assert_eq!(v["secs"], 30);
+        assert_eq!(v["cells"], json!([0, 1]), "cell 1 inherits the primary's value");
+
+        let only_cell1 = with_presence(None, Some(45));
+        let v = status(&only_cell1, Some(&only_cell1));
+        assert_eq!((v["active"].as_bool(), v["secs"].as_u64()), (Some(true), Some(45)), "{v}");
+        assert_eq!(v["cells"], json!([1]));
+
+        let v = status(&on, Some(BASE));
+        assert_eq!(v["active"], true, "saved but not applied yet: {v}");
+        assert_eq!((v["running_secs"].as_u64(), v["configured_secs"].as_u64()), (Some(0), Some(30)));
+        let v = status(BASE, Some(&on));
+        assert_eq!(v["active"], true, "still running although the file says off: {v}");
+        assert_eq!((v["running_secs"].as_u64(), v["configured_secs"].as_u64()), (Some(30), Some(0)));
+
+        let v = status(&on, None);
+        assert_eq!((v["active"].as_bool(), v["running_secs"].clone()), (Some(true), JsonValue::Null), "no running config: the file decides");
+        let v = presence_check_status("/nonexistent/config.toml", None);
+        assert_eq!(v["active"], false, "nothing known, nothing shown: {v}");
+    }
+
+    /// The warning says when a radio that is gone without signing off is signed off once the
+    /// check is off (Sebastian 2026-12-12): the periodic registration interval, from the config.
+    #[test]
+    fn presence_status_names_the_periodic_registration_interval() {
+        let status = |file: &str, running: Option<&str>| {
+            let f = write(file);
+            let shared = running.map(|t| SharedConfig::from_parts(parsing::from_toml_str(t).unwrap(), None));
+            presence_check_status(f.str(), shared.as_ref())["periodic_secs"].clone()
+        };
+        let periodic = |primary: u32, cell1: Option<u32>| {
+            let mut text = with_presence(Some(30), None).replace("[cell_info]\n", &format!("[cell_info]\nperiodic_registration_secs = {primary}\n"));
+            if let Some(v) = cell1 {
+                text = text.replace("[cells.cell_info]\n", &format!("[cells.cell_info]\nperiodic_registration_secs = {v}\n"));
+            }
+            text
+        };
+        let on = with_presence(Some(30), None);
+        assert_eq!(status(&on, Some(&on)), 3600, "default one hour");
+        let p90 = periodic(5400, None);
+        assert_eq!(status(&p90, Some(&p90)), 5400);
+        assert_eq!(status(&on, Some(&p90)), 5400, "the running station decides");
+        assert_eq!(status(&p90, None), 5400, "no running config: the file decides");
+        let p0 = periodic(0, None);
+        assert_eq!(status(&p0, Some(&p0)), 0, "periodic registration off: never signed off");
+        let longest = periodic(1800, Some(7200));
+        assert_eq!(status(&longest, Some(&longest)), 7200, "the longest cell");
+        assert_eq!(presence_check_status("/nonexistent/config.toml", None)["periodic_secs"], JsonValue::Null);
+    }
+
+    #[test]
+    fn presence_off_switches_every_cell_off() {
+        for text in [with_presence(Some(30), None), with_presence(Some(30), Some(60)), with_presence(None, Some(45)), BASE.to_string()] {
+            let out = presence_check_off(&text).unwrap();
+            let cfg = parsing::from_toml_str(&out).unwrap();
+            assert_eq!(presence_by_cell(&cfg), vec![(0, 0), (1, 0)], "{text}");
+            assert!(out.contains("presence_check_secs = 0"), "written as off: {out}");
+            assert_eq!(cfg.extra_cells[0].cell.main_carrier, 1525, "the rest stays");
+            let f = write(&out);
+            assert_eq!(presence_check_status(f.str(), None)["active"], false);
+        }
+        assert!(presence_check_off("not = [toml").unwrap_err().contains("does not parse"));
+    }
+
+    /// Sebastian 2026-12-11: the answer is kept like the first setup (`setup.json` next to the
+    /// config): not answered = notice while the check is on; "off" / "keep_on" = no notice.
+    #[test]
+    fn presence_answer_is_stored_next_to_the_config() {
+        let dir = std::env::temp_dir().join(format!("presence-answer-{}-{}", std::process::id(), tempfile_path::rand_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        let path = config.to_str().unwrap();
+        std::fs::write(&config, with_presence(Some(30), None)).unwrap();
+        crate::net_dashboard::setup::mark_complete(path, false).unwrap();
+
+        let v = presence_check_status(path, None);
+        assert_eq!((v["active"].as_bool(), v["answer"].clone()), (Some(true), JsonValue::Null), "not answered yet: {v}");
+
+        apply_presence_answer(path, &json!({"answer": "keep_on"})).unwrap();
+        let v = presence_check_status(path, None);
+        assert_eq!((v["active"].as_bool(), v["answer"].as_str()), (Some(true), Some("keep_on")), "{v}");
+        assert!(crate::net_dashboard::setup::read_setup_state(path).setup_complete, "the first setup state stays");
+
+        assert!(!remember_presence_off(path), "not stored while the saved config still runs the check");
+        assert_eq!(presence_check_status(path, None)["answer"], "keep_on");
+        std::fs::write(&config, presence_check_off(&with_presence(Some(30), Some(45))).unwrap()).unwrap();
+        assert!(remember_presence_off(path));
+        assert_eq!(presence_check_status(path, None)["answer"], "off");
+
+        apply_presence_answer(path, &json!({"answer": null})).unwrap();
+        assert_eq!(presence_check_status(path, None)["answer"], JsonValue::Null, "null asks again");
+        for bad in [json!({"answer": "off"}), json!({"answer": 1}), json!({})] {
+            assert!(apply_presence_answer(path, &bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

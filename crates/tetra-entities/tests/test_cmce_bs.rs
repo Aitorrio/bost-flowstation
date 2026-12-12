@@ -5088,3 +5088,166 @@ fn test_retired_cell_releases_its_calls() {
     assert!(find_lcmc_req(&msgs, TEST_ISSI, CmcePduTypeDl::DRelease).is_some(), "calling party released");
     assert!(find_lcmc_req(&msgs, TEST_ISSI + 1, CmcePduTypeDl::DRelease).is_some(), "called party released");
 }
+
+/// Group D-RELEASEs (GSSI, call identifier, cause) among `msgs`.
+fn d_releases(msgs: &[SapMsg]) -> Vec<(u32, u16, DisconnectCause)> {
+    let mut out: Vec<(u32, u16, DisconnectCause)> = msgs
+        .iter()
+        .filter_map(|msg| {
+            let SapMsgInner::LcmcMleUnitdataReq(prim) = &msg.msg else {
+                return None;
+            };
+            if msg.dest != TetraEntity::Mle || dl_pdu_type(&prim.sdu) != Some(CmcePduTypeDl::DRelease) {
+                return None;
+            }
+            let mut sdu = prim.sdu.clone();
+            let pdu = DRelease::from_bitbuf(&mut sdu).expect("Failed to parse DRelease");
+            Some((prim.main_address.ssi, pdu.call_identifier, pdu.disconnect_cause))
+        })
+        .collect();
+    out.dedup();
+    out
+}
+
+/// `ClearEmergency` from the control channel (the server's "End emergency") also ends the
+/// radio's running emergency call with D-RELEASE "SwMI requested disconnection" (TS 100 392-2
+/// V3.10.1 clauses 14.5.2.3.2, 14.5.2.3.3, 14.8.18). An ordinary call stays up, and a clear for
+/// another radio releases nothing. 25 radios are registered on the cell.
+#[test]
+fn test_clear_emergency_releases_the_radios_emergency_call() {
+    use tetra_entities::cmce::cmce_bs::CmceBs;
+    use tetra_entities::net_control::{ControlCommand, make_control_link};
+
+    let config = ComponentTest::get_default_test_config(StackMode::Bs);
+    let mut test = ComponentTest::from_config(config, None);
+    let (dispatcher, endpoint) = make_control_link();
+    test.register_entity(CmceBs::new(test.get_shared_config(), None, Some(endpoint)));
+    test.populate_entities(vec![], vec![TetraEntity::Mle, TetraEntity::Umac, TetraEntity::Brew]);
+    for i in 0..25u32 {
+        register_subscriber(&mut test, 2_000_001 + i, if i % 2 == 0 { 91 } else { 92 });
+    }
+
+    test.submit_message(build_u_setup_msg_prio(3_000_001, 91, 15));
+    test.run_stack(Some(1));
+    test.submit_message(build_u_setup_msg_prio(3_000_002, 92, 0));
+    test.run_stack(Some(1));
+    test.dump_sinks();
+
+    // A clear for another radio releases nothing.
+    dispatcher.send(ControlCommand::ClearEmergency { issi: 3_000_002 });
+    test.run_stack(Some(2));
+    assert!(d_releases(&test.dump_sinks()).is_empty(), "the ordinary call of 3000002 is no emergency call");
+
+    dispatcher.send(ControlCommand::ClearEmergency { issi: 3_000_001 });
+    test.run_stack(Some(2));
+    let releases = d_releases(&test.dump_sinks());
+    assert!(!releases.is_empty(), "the emergency call must be released");
+    assert!(
+        releases.iter().all(|(gssi, _, cause)| *gssi == 91 && *cause == DisconnectCause::SwmiRequestedDisconnection),
+        "only the emergency group call, with SwMI requested disconnection: {releases:?}"
+    );
+
+    // The ordinary call is still up: ClearEmergency 0 (all) does not touch it either.
+    dispatcher.send(ControlCommand::ClearEmergency { issi: 0 });
+    test.run_stack(Some(2));
+    assert!(d_releases(&test.dump_sinks()).is_empty(), "no emergency call left, the ordinary call stays");
+}
+
+/// A network (Brew) group call with emergency priority, such as the SOS of an app logged in to
+/// the server, reaches the radios as an emergency call: its D-SETUP carries call priority 15
+/// "Pre-emptive priority 4 (Emergency)" (TS 100 392-2 V3.10.1 clause 14.8.12, table 14.46),
+/// an ordinary network call keeps its own priority.
+#[test]
+fn test_network_emergency_call_setup_carries_the_emergency_priority() {
+    let mut config = ComponentTest::get_default_test_config(StackMode::Bs);
+    config.brew = Some(test_brew_cfg());
+    let mut test = ComponentTest::from_config(config, Some(TdmaTime { h: 0, m: 1, f: 1, t: 1 }));
+    test.populate_entities(vec![TetraEntity::Cmce], vec![TetraEntity::Mle, TetraEntity::Umac, TetraEntity::Brew]);
+    for i in 0..25u32 {
+        register_subscriber(&mut test, 2_000_001 + i, if i % 2 == 0 { 91 } else { 92 });
+    }
+    for (gssi, priority) in [(91u32, 15u8), (92, 0)] {
+        test.submit_message(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Brew,
+            dest: TetraEntity::Cmce,
+            msg: SapMsgInner::CmceCallControl(CallControl::NetworkCallStart {
+                brew_uuid: uuid::Uuid::new_v4(),
+                source_issi: 2_320_997,
+                dest_gssi: gssi,
+                priority,
+            }),
+        });
+        test.run_stack(Some(1));
+        let msgs = test.dump_sinks();
+        let (mut sdu, _) = find_lcmc_req(&msgs, gssi, CmcePduTypeDl::DSetup).expect("D-SETUP to the group");
+        let d_setup = DSetup::from_bitbuf(&mut sdu).expect("Failed to parse DSetup");
+        assert_eq!(d_setup.call_priority, priority, "D-SETUP to GSSI {gssi}");
+    }
+}
+
+/// A local radio that keys up in the hang time after a network over must be heard by the other
+/// local radios of the group again. The network over turned the channel's downlink over to the
+/// network (`SetDlMediaSource(SwMI)`); the local talker's floor grant has to hand it back to the
+/// local loopback, or the listeners see the call but hear nothing (reported with an MTM5400 and
+/// an MTP850 on one station, 2026-12-08).
+#[test]
+fn test_local_talker_after_network_over_gets_local_loopback() {
+    debug::setup_logging_verbose();
+
+    let listener_issi = TEST_ISSI + 1;
+    let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 1 };
+    let mut test = ComponentTest::from_config(brew_test_config(), Some(dltime));
+    test.populate_entities(vec![TetraEntity::Cmce], vec![TetraEntity::Mle, TetraEntity::Umac, TetraEntity::Brew]);
+    register_subscriber(&mut test, TEST_ISSI, TEST_GSSI);
+    register_subscriber(&mut test, listener_issi, TEST_GSSI);
+
+    let brew_uuid = uuid::Uuid::parse_str("4f1c2b7e-0489-4106-a246-5ccddf75e657").unwrap();
+    network_call_start(&mut test, brew_uuid, TEST_GSSI);
+    test.run_stack(Some(1));
+    let start_msgs = test.dump_sinks();
+    let (call_id, ts) = start_msgs
+        .iter()
+        .find_map(|msg| match &msg.msg {
+            SapMsgInner::CmceCallControl(CallControl::NetworkCallReady { brew_uuid: u, call_id, ts, .. }) if *u == brew_uuid => {
+                Some((*call_id, *ts))
+            }
+            _ => None,
+        })
+        .expect("network call must become ready");
+    assert!(
+        start_msgs.iter().any(|msg| matches!(
+            &msg.msg,
+            SapMsgInner::CmceCallControl(CallControl::Open(c))
+                if c.ts == ts && c.dl_media_source == tetra_saps::control::call_control::CircuitDlMediaSource::SwMI
+        )),
+        "the network over owns the downlink"
+    );
+
+    // The network talker lets go: hang time, the circuit stays.
+    test.submit_message(SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Brew,
+        dest: TetraEntity::Cmce,
+        msg: SapMsgInner::CmceCallControl(CallControl::NetworkCallEnd { brew_uuid }),
+    });
+    test.run_stack(Some(1));
+    test.dump_sinks();
+
+    // A local radio keys up in the hang time.
+    test.submit_message(build_u_tx_demand_msg(TEST_ISSI, call_id));
+    test.run_stack(Some(1));
+    let demand_msgs = test.dump_sinks();
+    let granted_at = demand_msgs.iter().position(|msg| {
+        matches!(&msg.msg, SapMsgInner::CmceCallControl(CallControl::FloorGranted { source_issi, .. }) if *source_issi == TEST_ISSI)
+    });
+    assert!(granted_at.is_some(), "the local radio gets the floor");
+    let loopback_at = demand_msgs.iter().position(|msg| {
+        matches!(
+            &msg.msg,
+            SapMsgInner::CmceCallControl(CallControl::SetDlMediaSource { ts: t, source, .. })
+                if *t == ts && *source == tetra_saps::control::call_control::CircuitDlMediaSource::LocalLoopback
+        )
+    });
+    assert!(loopback_at.is_some(), "the local talker's floor grant hands the downlink back to the local loopback");
+}

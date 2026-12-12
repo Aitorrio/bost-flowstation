@@ -1059,6 +1059,81 @@ pub fn build_service_ms_cell(issi: u32, carrier: u16, carrier_ext: u16) -> Vec<u
     buf
 }
 
+/// Service type naming the time the station received an SDS it sends late (brew-server).
+pub const BREW_SERVICE_SDS_TIME: u8 = 0x2B;
+
+/// Brew extension a server offers (`X-Brew-Extensions`) when it accepts [`BREW_SERVICE_SDS_TIME`]
+pub const BREW_EXT_SDS_TIME: &str = "sds-time";
+
+/// Build a `SERVICE_SDS_TIME` message: the SDS with session `uuid`, just sent, was received from
+/// the radio at `received_ms` (Unix time in milliseconds) while the server could not be reached.
+///
+/// Not part of Brew as TetraPack / BrandMeister speak it: only send it to a server that offered
+/// [`BREW_EXT_SDS_TIME`].
+pub fn build_service_sds_time(uuid: &Uuid, received_ms: u64) -> Vec<u8> {
+    let json = serde_json::json!({ "uuid": uuid.to_string(), "received_ms": received_ms }).to_string();
+    let mut buf = Vec::with_capacity(3 + json.len());
+    buf.push(BREW_CLASS_SERVICE);
+    buf.push(BREW_SERVICE_SDS_TIME);
+    buf.extend_from_slice(json.as_bytes());
+    buf.push(0); // NULL terminator
+    buf
+}
+
+/// Service type telling the server that a radio's user ended the emergency at the radio (brew-server).
+pub const BREW_SERVICE_EMERGENCY_END: u8 = 0x2C;
+
+/// Brew extension a server offers (`X-Brew-Extensions`) when it accepts
+/// [`BREW_SERVICE_EMERGENCY_END`]
+pub const BREW_EXT_EMERGENCY_END: &str = "emergency-end";
+
+/// Build a `SERVICE_EMERGENCY_END` message: the user of radio `issi` ended the emergency at the
+/// radio (the owner released its emergency group call with U-DISCONNECT).
+///
+/// Not part of Brew as TetraPack / BrandMeister speak it: only send it to a server that offered
+/// [`BREW_EXT_EMERGENCY_END`].
+pub fn build_service_emergency_end(issi: u32) -> Vec<u8> {
+    let json = serde_json::json!({ "issi": issi }).to_string();
+    let mut buf = Vec::with_capacity(3 + json.len());
+    buf.push(BREW_CLASS_SERVICE);
+    buf.push(BREW_SERVICE_EMERGENCY_END);
+    buf.extend_from_slice(json.as_bytes());
+    buf.push(0); // NULL terminator
+    buf
+}
+
+/// Service type marking a 16 bit SDS as a pre-coded status (brew-server).
+pub const BREW_SERVICE_STATUS_MSG: u8 = 0x2D;
+
+/// Brew extension a server offers (`X-Brew-Extensions`) when it speaks [`BREW_SERVICE_STATUS_MSG`]
+pub const BREW_EXT_STATUS_MSG: &str = "status-msg";
+
+/// Build a `SERVICE_STATUS_MSG` message: the SDS with session `uuid`, sent right after it, is the
+/// pre-coded status `status` of a U-STATUS / D-STATUS (ETSI TS 100 392-2 clause 14.7.1.11 and
+/// 14.7.2.7), not 16 bits of user data. `acked` says that its sender already got the answer of
+/// the network (TCCA TTR 001-01 clause 11.3), so nobody answers it again.
+///
+/// Not part of Brew as TetraPack / BrandMeister speak it: only send it to a server that offered
+/// [`BREW_EXT_STATUS_MSG`]. The SDS itself is the same 16 bits with or without it.
+pub fn build_service_status_msg(uuid: &Uuid, status: u16, acked: bool) -> Vec<u8> {
+    let json = serde_json::json!({ "uuid": uuid.to_string(), "status": status, "acked": acked }).to_string();
+    let mut buf = Vec::with_capacity(3 + json.len());
+    buf.push(BREW_CLASS_SERVICE);
+    buf.push(BREW_SERVICE_STATUS_MSG);
+    buf.extend_from_slice(json.as_bytes());
+    buf.push(0); // NULL terminator
+    buf
+}
+
+/// Parse the JSON of a `SERVICE_STATUS_MSG` message from the server: session, status, answered.
+pub fn parse_status_msg(json: &str) -> Result<(Uuid, u16, bool), String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let uuid = v.get("uuid").and_then(|u| u.as_str()).and_then(|u| Uuid::parse_str(u).ok()).ok_or("uuid missing")?;
+    let status = v.get("status").and_then(|s| s.as_u64()).filter(|s| *s <= 0xFFFF).ok_or("status missing or out of range")? as u16;
+    let acked = v.get("acked").and_then(|a| a.as_bool()).unwrap_or(false);
+    Ok((uuid, status, acked))
+}
+
 /// Service type the server sends to the station a radio was registered on when it registered on
 /// another station without a handover prepared through the server: `{"issi":2320001}`
 /// (brew-server)

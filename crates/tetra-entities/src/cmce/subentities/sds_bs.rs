@@ -1,6 +1,6 @@
 use tetra_config::bluestation::SharedConfig;
 use tetra_core::Layer2Service;
-use tetra_core::{BitBuffer, Sap, SsiType, TdmaTime, TetraAddress, tetra_entities::TetraEntity, unimplemented_log};
+use tetra_core::{BitBuffer, Sap, SsiType, TdmaTime, TetraAddress, TxReporter, TxState, tetra_entities::TetraEntity, unimplemented_log};
 use tetra_pdus::cmce::enums::pre_coded_status::PreCodedStatus;
 use tetra_pdus::cmce::enums::short_report_type::ShortReportType;
 use tetra_saps::control::enums::sds_user_data::SdsUserData;
@@ -111,6 +111,38 @@ struct EmergencySession {
     last_seen: std::time::Instant,
 }
 
+/// "General status acknowledgement" (TCCA TTR 001-01 V7.0.0 clause 11.2 table 11).
+pub const STATUS_ACK: u16 = 0xFE00;
+/// "Destination not reachable", an error code of the same table.
+pub const STATUS_NOT_REACHABLE: u16 = 0xFE05;
+/// How long the layer 2 outcome of a D-STATUS is waited for before the sender hears "not reachable".
+const STATUS_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The status values the network answers a status with: the acknowledgement FE00, the error codes
+/// FE01 to FE08 and FE09 to FE1F reserved for more of them (TTR 001-01 table 11). Never answered.
+pub fn is_status_answer(status: u16) -> bool {
+    (0xFE00..=0xFE1F).contains(&status)
+}
+
+/// Where the sender of a status is, for the answer to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusAnswerVia {
+    /// Registered on this cell: D-STATUS.
+    Air,
+    /// On another cell or station: handed to the network like a status.
+    Network,
+}
+
+struct PendingStatusAnswer {
+    reporter: TxReporter,
+    /// The address the status went to, sender of the answer.
+    from: u32,
+    /// The radio that sent the status.
+    to: u32,
+    via: StatusAnswerVia,
+    since: std::time::Instant,
+}
+
 pub struct SdsBsSubentity {
     config: SharedConfig,
     telemetry: Option<TelemetrySink>,
@@ -141,6 +173,8 @@ pub struct SdsBsSubentity {
     /// retransmitted U-STATUS does not run the action again. Pruned and capped — see
     /// `SDS_CMD_REPEAT_WINDOW` / `SDS_CMD_DEDUP_MAX` and `sds_command_is_new`.
     recent_commands: std::collections::HashMap<(u32, u16), std::time::Instant>,
+    /// Statuses delivered with D-STATUS whose layer 2 outcome is still open (`[status] ack`).
+    status_answers: Vec<PendingStatusAnswer>,
 }
 
 impl SdsBsSubentity {
@@ -157,6 +191,7 @@ impl SdsBsSubentity {
             wx_cmd_tx: None,
             last_periodic_wx: None,
             last_periodic_aprs_wx: None,
+            status_answers: Vec::new(),
             emergency_sessions: std::collections::HashMap::new(),
             recent_commands: std::collections::HashMap::new(),
         }
@@ -215,6 +250,11 @@ impl SdsBsSubentity {
             tracing::info!("EMERGENCY: ISSI {} cleared ({})", source_issi, reason);
             self.emit(TelemetryEvent::EmergencyCancel { source_issi });
         }
+    }
+
+    /// The user ended the emergency at the radio (it released its emergency call).
+    pub fn emergency_ended_at_radio(&mut self, issi: u32) {
+        self.emergency_clear(issi, "ended at the radio");
     }
 
     /// Operator/manual clear dispatched from the dashboard (`issi == 0` clears every session).
@@ -415,6 +455,7 @@ impl SdsBsSubentity {
         // Auto-clear emergency sessions whose radio stopped re-sending the emergency status
         // (the radio is silent on exit, so silence past clear_timeout_secs == cleared).
         self.expire_emergency_sessions();
+        self.poll_status_answers(queue);
         // Flush SDS that were deferred while their destination was in a call or asleep (EE).
         self.flush_pending_sds(queue);
         // Feed the health monitor's Congestion domain: undelivered/deferred SDS backlog.
@@ -669,6 +710,22 @@ impl SdsBsSubentity {
         // Log the network-originated SDS in the dashboard SDS Log before it is delivered.
         if !from_sibling_cell {
             self.log_sds("net", sds.source_issi, sds.dest_issi, is_local_group, &sds.user_defined_data);
+        }
+
+        // A pre-coded status goes out as D-STATUS, not as short data. The sender is on another
+        // cell or station, so the answer to it travels back like a status.
+        if let SdsUserData::Status(raw, answered) = sds.user_defined_data {
+            let status = PreCodedStatus::from(raw);
+            if is_local_issi {
+                // Not when the cell of the sender answered already (emergency request).
+                let answer = (self.config.config().status.ack && !answered).then_some(StatusAnswerVia::Network);
+                self.deliver_status(queue, sds.source_issi, sds.dest_issi, status, answer);
+            } else if is_local_group {
+                self.send_d_status_to(queue, sds.source_issi, sds.dest_issi, SsiType::Gssi, status, None);
+            } else {
+                tracing::warn!("SDS-STATUS: dest SSI {} from Brew is neither a local ISSI nor a group with members, dropping", sds.dest_issi);
+            }
+            return;
         }
 
         if is_local_issi {
@@ -1028,16 +1085,41 @@ impl SdsBsSubentity {
             return;
         }
 
+        // A status answer (TTR 001-01 table 11, FE00 to FE1F) and an SDS-TL short report are
+        // answers themselves and are never answered; anything else is, with `[status] ack`.
+        let raw = pdu.pre_coded_status.into_raw();
+        let is_tl = matches!(pdu.pre_coded_status, PreCodedStatus::SdsTl(_));
+        let answer = self.config.config().status.ack && !is_tl && !is_status_answer(raw);
+
         // Route: local delivery, Brew forward, or drop
-        if self.config.state_read().subscribers.is_registered(dest_ssi) {
+        let is_local_issi = self.config.state_read().subscribers.is_registered(dest_ssi);
+        // A group addressed status goes to the members here as well (TTR 001-01 clause 11.1, "MS
+        // to Group status transfer"). Not an emergency status: that one raises the alarm on this
+        // station and, with `forward_to_brew`, at the server, as before.
+        let is_local_group = !is_local_issi && !is_emergency && !is_tl && self.config.state_read().subscribers.has_group_members(dest_ssi);
+        if is_local_issi {
             tracing::info!("SDS-STATUS: local delivery: {} -> {}", source_ssi, dest_ssi);
-            self.send_d_status(queue, source_ssi, dest_ssi, pdu.pre_coded_status);
-        } else if brew_ok {
+            self.deliver_status(queue, source_ssi, dest_ssi, pdu.pre_coded_status, answer.then_some(StatusAnswerVia::Air));
+            return;
+        }
+        // Answered here already: a group status delivered to its members here, and an emergency
+        // request ("shall be acknowledged", TTR 001-01 clause 11.3.4). The server is told, so it
+        // does not answer a second time.
+        let answered = answer && (is_local_group || is_emergency);
+        if is_local_group {
+            tracing::info!("SDS-STATUS: group delivery: {} -> GSSI {}", source_ssi, dest_ssi);
+            self.send_d_status_to(queue, source_ssi, dest_ssi, SsiType::Gssi, pdu.pre_coded_status, None);
+        }
+        if answered {
+            self.send_status_answer(queue, dest_ssi, source_ssi, STATUS_ACK, StatusAnswerVia::Air);
+        }
+        if brew_ok {
             // Brew forwarding only: when the pre-coded status carries an SDS-TL short report
             // (ETSI 29.4.2.3), convert it to a full SDS-TL REPORT PDU (Type4) so the
             // remote end recognizes it as a delivery confirmation. ETSI 29.3.3.4.4
             // explicitly allows SwMI to "modify a short report to a standard report."
-            // Non-SDS-TL pre-coded statuses are forwarded as-is (Type1).
+            // Any other pre-coded status is forwarded as a status: 16 bits, marked as a status
+            // towards a server that offered `status-msg` (the Brew entity does that).
             // Local delivery (D-STATUS) is not affected, it stays as pre-coded status above.
             let user_defined_data = if let PreCodedStatus::SdsTl(report) = &pdu.pre_coded_status {
                 let delivery_status = match report.short_report_type() {
@@ -1057,7 +1139,7 @@ impl SdsBsSubentity {
                 );
                 SdsUserData::Type4(32, sds_tl_report)
             } else {
-                SdsUserData::Type1(pdu.pre_coded_status.into_raw())
+                SdsUserData::Status(raw, answered)
             };
 
             tracing::info!("SDS-STATUS: forwarding to Brew: {} -> {}", source_ssi, dest_ssi);
@@ -1071,12 +1153,76 @@ impl SdsBsSubentity {
                     user_defined_data,
                 }),
             });
-        } else {
+        } else if !is_local_group {
             tracing::warn!(
                 "SDS-STATUS: dest ISSI {} not locally registered and not Brew-routable, dropping",
                 dest_ssi
             );
+            if answer && !answered {
+                self.send_status_answer(queue, dest_ssi, source_ssi, STATUS_NOT_REACHABLE, StatusAnswerVia::Air);
+            }
         }
+    }
+
+    /// Delivers a pre-coded status to a radio registered here with D-STATUS. With `answer` the
+    /// outcome on layer 2 is watched and answered to the sender ([`Self::poll_status_answers`]).
+    fn deliver_status(&mut self, queue: &mut MessageQueue, source_issi: u32, dest_issi: u32, status: PreCodedStatus, answer: Option<StatusAnswerVia>) {
+        let raw = status.into_raw();
+        let Some(via) = answer.filter(|_| !is_status_answer(raw) && !matches!(status, PreCodedStatus::SdsTl(_))) else {
+            self.send_d_status_to(queue, source_issi, dest_issi, SsiType::Issi, status, None);
+            return;
+        };
+        let reporter = TxReporter::new();
+        if self.send_d_status_to(queue, source_issi, dest_issi, SsiType::Issi, status, Some(reporter.clone())) {
+            self.status_answers.push(PendingStatusAnswer { reporter, from: dest_issi, to: source_issi, via, since: std::time::Instant::now() });
+        } else {
+            // Sent on the traffic channel of the radio's call (stolen half slot, no layer 2
+            // acknowledgement there): answered as sent, like a group status.
+            self.send_status_answer(queue, dest_issi, source_issi, STATUS_ACK, via);
+        }
+    }
+
+    /// Answers the sender of a status: a status of the reserved range from the address the
+    /// status went to (TTR 001-01 clause 11.3: "the calling party SSI of the general status
+    /// acknowledgement could be the reserved SwMI SSI or the ISSI/GSSI of MS B/group").
+    fn send_status_answer(&mut self, queue: &mut MessageQueue, from: u32, to: u32, code: u16, via: StatusAnswerVia) {
+        tracing::info!("SDS-STATUS: answer 0x{:04X} to {} for its status to {}", code, to, from);
+        match via {
+            StatusAnswerVia::Air => self.send_d_status_to(queue, from, to, SsiType::Issi, PreCodedStatus::from(code), None),
+            // The sender is on another cell or station: the answer travels like a status.
+            StatusAnswerVia::Network => {
+                queue.push_back(SapMsg {
+                    sap: Sap::Control,
+                    src: TetraEntity::Cmce,
+                    dest: TetraEntity::Brew,
+                    msg: SapMsgInner::CmceSdsData(CmceSdsData { source_issi: from, dest_issi: to, user_defined_data: SdsUserData::Status(code, false) }),
+                });
+                true
+            }
+        };
+    }
+
+    /// Answers the statuses whose D-STATUS got its layer 2 outcome: FE00 when the radio
+    /// acknowledged it, FE05 "Destination not reachable" when it did not.
+    fn poll_status_answers(&mut self, queue: &mut MessageQueue) {
+        if self.status_answers.is_empty() {
+            return;
+        }
+        let mut open = Vec::new();
+        for p in std::mem::take(&mut self.status_answers) {
+            let code = match p.reporter.get_state() {
+                TxState::Acknowledged => Some(STATUS_ACK),
+                // Layer 2 gave up. A discard is not final (it is sent again), the time limit covers it.
+                TxState::Lost => Some(STATUS_NOT_REACHABLE),
+                _ if p.since.elapsed() > STATUS_ANSWER_TIMEOUT => Some(STATUS_NOT_REACHABLE),
+                _ => None,
+            };
+            match code {
+                Some(code) => self.send_status_answer(queue, p.from, p.to, code, p.via),
+                None => open.push(p),
+            }
+        }
+        self.status_answers = open;
     }
 
     /// Build and send a D-STATUS PDU to a local MS.
@@ -1090,6 +1236,21 @@ impl SdsBsSubentity {
     /// status messages and the U-STATUS feedback chain (e.g. SDS-TL delivery short reports)
     /// silently breaks during a QSO.
     fn send_d_status(&self, queue: &mut MessageQueue, source_issi: u32, dest_issi: u32, pre_coded_status: PreCodedStatus) {
+        self.send_d_status_to(queue, source_issi, dest_issi, SsiType::Issi, pre_coded_status, None);
+    }
+
+    /// D-STATUS to a radio (`SsiType::Issi`) or to the members of a group here (`SsiType::Gssi`,
+    /// unacknowledged). Returns whether it went out on the acknowledged basic link, where
+    /// `tx_reporter` tells the outcome.
+    fn send_d_status_to(
+        &self,
+        queue: &mut MessageQueue,
+        source_issi: u32,
+        dest_issi: u32,
+        dest_type: SsiType,
+        pre_coded_status: PreCodedStatus,
+        tx_reporter: Option<TxReporter>,
+    ) -> bool {
         let pdu = DStatus {
             calling_party_type_identifier: PartyTypeIdentifier::Ssi,
             calling_party_address_ssi: Some(source_issi as u64),
@@ -1104,11 +1265,11 @@ impl SdsBsSubentity {
         let mut sdu = BitBuffer::new_autoexpand(64);
         if let Err(e) = pdu.to_bitbuf(&mut sdu) {
             tracing::error!("Failed to serialize D-STATUS: {:?}", e);
-            return;
+            return false;
         }
         sdu.seek(0);
 
-        let dest_addr = TetraAddress::new(dest_issi, SsiType::Issi);
+        let dest_addr = TetraAddress::new(dest_issi, dest_type);
 
         // Same FACCH-stealing routing as send_d_sds_data: an in-call MS is on its traffic
         // TS, not the MCCH. Reach it via stealing on that TS; the unacknowledged basic-link
@@ -1148,9 +1309,11 @@ impl SdsBsSubentity {
                     Layer2Service::Unacknowledged,
                 )
             }
+            _ if dest_type == SsiType::Gssi => (false, None, Layer2Service::Unacknowledged),
             _ => (false, None, Layer2Service::Todo),
         };
 
+        let acknowledged = layer2service == Layer2Service::Todo;
         let msg = SapMsg {
             sap: Sap::LcmcSap,
             src: TetraEntity::Cmce,
@@ -1167,10 +1330,11 @@ impl SdsBsSubentity {
                 stealing_repeats_flag: false,
                 chan_alloc,
                 main_address: dest_addr,
-                tx_reporter: None,
+                tx_reporter: if acknowledged { tx_reporter } else { None },
             }),
         };
         queue.push_back(msg);
+        acknowledged
     }
 
     // ── Built-in WX/METAR service ──────────────────────────────────────────
