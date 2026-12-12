@@ -135,6 +135,9 @@ pub struct MultiNetworkState {
     /// The server's own network and the networks it reaches, from the last `SERVICE_NETWORKS`
     /// of this connection (`None`: none yet, or the server does not offer `mni`).
     pub server: Option<(Mni, Vec<BrewNetwork>)>,
+    /// The server's network and the MNIs it links to, from its last `SERVICE_NETWORKS` on any
+    /// connection: kept when the link drops (see `same_network`).
+    pub server_seen: Option<(Mni, Vec<Mni>)>,
 }
 
 impl MultiNetworkState {
@@ -144,6 +147,27 @@ impl MultiNetworkState {
 
     pub fn vgssi_of(&self, mni: Mni, gssi: u32) -> Option<u32> {
         self.groups.iter().find(|(_, v)| **v == (mni, gssi)).map(|(k, _)| *k)
+    }
+
+    /// The Brew server's network, when the server takes the network of this cell (`own`) as
+    /// its own: the cell broadcasts another MNI than the server's and the server has no link
+    /// for it, so the server routes the cell's radios and groups as its own. Group g of the
+    /// server's network and group g of the cell are then one group, on the cell's GSSI g. The
+    /// last list of the server counts while its link is down, so a radio that attaches during
+    /// an outage gets the same answer.
+    pub fn same_network(&self, own: Mni) -> Option<Mni> {
+        let (this, linked): (Mni, Vec<Mni>) = match (&self.server, &self.server_seen) {
+            (Some((this, list)), _) => (*this, list.iter().map(|n| n.mni).collect()),
+            (None, Some((this, list))) => (*this, list.clone()),
+            (None, None) => return None,
+        };
+        (this != own && !linked.contains(&own)).then_some(this)
+    }
+
+    /// Keeps what the server said about networks (`SERVICE_NETWORKS`).
+    pub fn set_server(&mut self, this: Mni, networks: Vec<BrewNetwork>) {
+        self.server_seen = Some((this, networks.iter().map(|n| n.mni).collect()));
+        self.server = Some((this, networks));
     }
 }
 

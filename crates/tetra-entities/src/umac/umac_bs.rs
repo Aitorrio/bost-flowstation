@@ -2859,8 +2859,8 @@ impl UmacBs {
                 self.hangtime_ul_watch.remove(&(carrier_num, ts));
             }
 
-            // UlInactivityTimeout / TrafficUlActivity are UMAC→CMCE only
-            CallControl::UlInactivityTimeout { .. } | CallControl::TrafficUlActivity { .. } => {}
+            // UlInactivityTimeout / TrafficUlActivity (UMAC) and TalkerLeftCell (Brew) go to CMCE only
+            CallControl::UlInactivityTimeout { .. } | CallControl::TalkerLeftCell { .. } | CallControl::TrafficUlActivity { .. } => {}
 
             // NetworkCall* and NetworkCircuit* are for CMCE ↔ Brew, not UMAC
             CallControl::NetworkCallStart { .. }

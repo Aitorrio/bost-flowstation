@@ -2024,8 +2024,8 @@ impl TetraEntityTrait for BrewEntity {
             }) => {
                 self.rx_network_call_ready(queue, brew_uuid, call_id, carrier_num, ts, usage);
             }
-            // UlInactivityTimeout is UMAC→CMCE only; Brew handles FloorReleased instead
-            SapMsgInner::CmceCallControl(CallControl::UlInactivityTimeout { .. }) => {}
+            // UlInactivityTimeout (UMAC) and TalkerLeftCell (Brew) go to CMCE; Brew handles FloorReleased instead
+            SapMsgInner::CmceCallControl(CallControl::UlInactivityTimeout { .. } | CallControl::TalkerLeftCell { .. }) => {}
 
             // ── Circuit / individual call outbound signals (CMCE → Brew → TetraPack) ──
             SapMsgInner::CmceCallControl(CallControl::NetworkCircuitSetupRequest { brew_uuid, call }) => {
@@ -2602,7 +2602,7 @@ impl BrewEntity {
                 sap: Sap::Control,
                 src: TetraEntity::Brew,
                 dest: TetraEntity::Cmce,
-                msg: SapMsgInner::CmceCallControl(CallControl::UlInactivityTimeout { carrier_num, ts }),
+                msg: SapMsgInner::CmceCallControl(CallControl::TalkerLeftCell { carrier_num, ts }),
             });
         }
         self.ho_departing.insert(issi, Instant::now());

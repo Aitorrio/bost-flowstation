@@ -1365,6 +1365,7 @@ impl MmBs {
             if let Some(list) = accepted_groups.as_mut() {
                 self.address_groups_for(issi, list, &forms, true);
             }
+            self.forget_refused_shared(issi, &refused_gid);
             self.address_groups_for(issi, &mut refused_gid, &forms, false);
             if any_refused {
                 accepted_groups.get_or_insert_with(Vec::new).extend(refused_gid);
@@ -2003,7 +2004,11 @@ impl MmBs {
     /// A visitor's group identity uplink (clause 16.8.7) in this station's group ids: a group
     /// of this network keeps its GSSI (GIAT 0, or GIAT 1 with this network's MNI); a group of
     /// the visitor's home network named by GSSI + address extension (GIAT 1) gets a (V)GSSI
-    /// (allocated on attachment); a (V)GSSI (GIAT 2) stands for itself. The map remembers how
+    /// (allocated on attachment); a (V)GSSI (GIAT 2) stands for itself. Where the Brew server
+    /// takes this cell's network as its own (`same_network`), group g of the server's network
+    /// is this cell's group g: its (V)GSSI is the GSSI g, so the visitor and the radios of
+    /// this cell are in one group (EN 300 392-1 clause 7.2.2: the visited network exchanges
+    /// the (V)GSSI; one SSI stands for one group here, clause 7.2.3). The map remembers how
     /// each group was named so the downlink answers in the form the clause asks for. Groups of
     /// a third network and unknown (V)GSSIs are left out (logged). Radios of this network are
     /// passed through unchanged.
@@ -2018,14 +2023,21 @@ impl MmBs {
         };
         let cfg = self.config.config();
         let own = Mni { mcc: cfg.net.mcc, mnc: cfg.net.mnc };
+        let same = self.config.state_read().multi_network.same_network(own);
         let mut out = Vec::with_capacity(giu.len());
         for mut g in giu {
             let detach = g.group_identity_detachment_uplink.is_some();
             match (g.gssi, g.address_extension, g.vgssi) {
-                (Some(_), None, None) => {}
+                // Named as this cell's group: that is how later downlinks name it too.
+                (Some(gssi), None, None) => self.visitors.set_shared(issi, gssi, false),
                 (Some(gssi), Some(ext), None) => {
                     let mni = Mni::from_address_extension(ext as u64);
                     if mni == own {
+                        self.visitors.set_shared(issi, gssi, false);
+                        g.address_extension = None;
+                    } else if mni == home && same == Some(mni) {
+                        self.visitors.set_shared(issi, gssi, !detach);
+                        forms.insert(gssi, GroupForm::Home { mni, gssi });
                         g.address_extension = None;
                     } else if mni == home {
                         let vgssi = if detach {
@@ -2049,9 +2061,12 @@ impl MmBs {
                     }
                 }
                 (None, None, Some(vgssi)) => {
-                    if self.visitors.home_group(vgssi).is_none() {
+                    if self.visitors.home_group_of(issi, vgssi).is_none() {
                         tracing::info!("MM: visitor {} names unknown (V)GSSI {} — skipped", issi, vgssi);
                         continue;
+                    }
+                    if detach {
+                        self.visitors.set_shared(issi, vgssi, false);
                     }
                     forms.insert(vgssi, GroupForm::Vgssi);
                     g.gssi = Some(vgssi);
@@ -2077,24 +2092,36 @@ impl MmBs {
         }
         for gid in gids.iter_mut() {
             let Some(local) = gid.gssi else { continue };
-            let Some((mni, gssi)) = self.visitors.home_group(local) else { continue };
-            match forms.get(&local) {
+            let (mni, gssi) = match forms.get(&local) {
                 Some(GroupForm::Vgssi) => {
                     gid.gssi = None;
                     gid.address_extension = None;
                     gid.vgssi = Some(local);
+                    continue;
                 }
-                Some(GroupForm::Home { .. }) if !accepted => {
-                    gid.gssi = Some(gssi);
-                    gid.address_extension = Some(mni.address_extension());
-                    gid.vgssi = None;
-                }
-                _ => {
-                    gid.gssi = Some(gssi);
-                    gid.address_extension = Some(mni.address_extension());
-                    gid.vgssi = Some(local);
-                }
+                // Named in this request: answered as the home group it was named as.
+                Some(GroupForm::Home { mni, gssi }) => (*mni, *gssi),
+                None => match self.visitors.home_group_of(issi, local) {
+                    Some(home) => home,
+                    None => continue,
+                },
+            };
+            if !accepted && forms.contains_key(&local) {
+                gid.gssi = Some(gssi);
+                gid.address_extension = Some(mni.address_extension());
+                gid.vgssi = None;
+            } else {
+                gid.gssi = Some(gssi);
+                gid.address_extension = Some(mni.address_extension());
+                gid.vgssi = Some(local);
             }
+        }
+    }
+
+    /// A refused group is not kept as one the visitor has on the cell's own GSSI.
+    fn forget_refused_shared(&mut self, issi: u32, refused: &[GroupIdentityDownlink]) {
+        for local in refused.iter().filter_map(|g| g.gssi) {
+            self.visitors.set_shared(issi, local, false);
         }
     }
 
@@ -2370,6 +2397,7 @@ impl MmBs {
         // "at least one attachment/detachment rejected" (table 16.44).
         let any_refused = !refused_gid.is_empty();
         self.address_groups_for(issi, &mut accepted_gid, &forms, true);
+        self.forget_refused_shared(issi, &refused_gid);
         self.address_groups_for(issi, &mut refused_gid, &forms, false);
         accepted_gid.extend(refused_gid);
 
