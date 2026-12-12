@@ -4,7 +4,7 @@ Notas para operadores. El dashboard OTA muestra las secciones posteriores a tu v
 
 English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
-## Sin publicar
+## v0.8.0 — Estado, emergencia y seguridad SC3, página Sistema
 
 - **Dashboard: aviso cuando la comprobación de presencia está activa.** Tras cada inicio de sesión el dashboard comprueba si la comprobación de presencia funciona en alguna celda (estación en marcha o configuración guardada). Si es así, avisa de que causa problemas con muchas radios y recomienda encarecidamente apagarla: "Apagar ahora" la pone a 0 en todas las celdas y lee el resultado de vuelta. Dejarla activa exige confirmar que pueden aparecer errores y que entonces es lo primero que hay que apagar. El aviso dice también qué significa apagarla: una radio que pierde la conexión sin darse de baja sigue activa hasta que la siguiente comprobación de registro periódico la da de baja (intervalo de `periodic_registration_secs`, en horas o minutos). La respuesta se guarda (`setup.json`), así que el aviso no vuelve a salir. En todos los idiomas del dashboard.
 - **Página Sistema: nombre de CPU en la Raspberry Pi.** Sobre el PR #120 (`lscpu` en equipos ARM64 sin `model name`), la página nombra ahora la placa, el núcleo y el reloj máximo, por ejemplo "Raspberry Pi 4 Model B Rev 1.4 · Cortex-A72 · 1.8 GHz"; a `lscpu` se le pregunta una vez, solo por un núcleo que la estación no conoce.
