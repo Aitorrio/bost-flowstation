@@ -740,6 +740,10 @@ pub struct StackState {
     pub multi_network: super::MultiNetworkState,
     /// Centralized subscriber registry for local-first routing decisions.
     pub subscribers: SubscriberRegistry,
+    /// Radios the server told this station are temporarily disabled ("stunned"): their calls,
+    /// SDS and status are not served. The server owns the list and sends it again when such a
+    /// radio registers, so it is not kept across a restart.
+    pub disabled_issis: std::collections::HashSet<u32>,
     /// Volatile SC3 DCKs. Never persisted; Debug redacts every key.
     pub sc3_dcks: HashMap<u32, super::sec_security::CipherKey>,
     pub sc3_status: HashMap<u32, Sc3Status>,
@@ -995,6 +999,7 @@ impl Default for StackState {
             brew_soft_recovery_until: None,
             multi_network: Default::default(),
             subscribers: SubscriberRegistry::new(),
+            disabled_issis: Default::default(),
             sc3_dcks: HashMap::new(),
             air_change: None,
             sc3_status: HashMap::new(),

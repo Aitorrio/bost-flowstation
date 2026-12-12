@@ -121,6 +121,19 @@ pub enum SapMsgInner {
         issi: u32,
     },
 
+    /// Brew -> MM: temporarily disable ("stun") or enable a subscription (TS 100 392-7 clause 5.4).
+    MmMsDisable {
+        issi: u32,
+        disable: bool,
+    },
+
+    /// MM -> Brew: what the radio answered in U-DISABLE STATUS. `result` 0 = successful.
+    MsDisableReport {
+        issi: u32,
+        disabled: bool,
+        result: u8,
+    },
+
     // CMCE SDS <-> Brew SDS routing
     CmceSdsData(CmceSdsData),
 
@@ -187,6 +200,10 @@ impl Display for SapMsgInner {
             SapMsgInner::MsRssiUpdate { issi, rssi_dbfs } => write!(f, "MsRssiUpdate(issi={}, rssi={:.1}dBFS)", issi, rssi_dbfs),
             SapMsgInner::MmRequestLocationUpdate { issi } => {
                 write!(f, "MmRequestLocationUpdate(issi={})", issi)
+            }
+            SapMsgInner::MmMsDisable { issi, disable } => write!(f, "MmMsDisable(issi={}, disable={})", issi, disable),
+            SapMsgInner::MsDisableReport { issi, disabled, result } => {
+                write!(f, "MsDisableReport(issi={}, disabled={}, result={})", issi, disabled, result)
             }
             SapMsgInner::CmceSdsData(_) => write!(f, "CmceSdsData"),
             SapMsgInner::CmceCallControl(_) => write!(f, "CmceCallControl"),

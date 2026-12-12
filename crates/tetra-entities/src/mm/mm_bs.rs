@@ -42,6 +42,7 @@ use tetra_pdus::mm::pdus::u_attach_detach_group_identity::UAttachDetachGroupIden
 use tetra_pdus::mm::pdus::u_attach_detach_group_identity_acknowledgement::UAttachDetachGroupIdentityAcknowledgement;
 use tetra_pdus::mm::pdus::u_itsi_detach::UItsiDetach;
 use tetra_pdus::mm::pdus::u_location_update_demand::ULocationUpdateDemand;
+use tetra_pdus::mm::pdus::disable::{UDisableStatus, d_disable_subscription, d_enable_subscription};
 use tetra_pdus::mm::pdus::u_mm_status::UMmStatus;
 use tetra_pdus::mm::pdus::u_tei_provide::UTeiProvide;
 use std::time::{Duration, Instant};
@@ -1726,6 +1727,78 @@ impl MmBs {
         self.config.state_write().subscribers.set_ee_cycle_frames(issi, cycle);
     }
 
+    /// Stun or unstun `issi`. The mark is set whether or not the radio is here, so a radio that
+    /// turns up is not served; the PDU goes out only to a radio registered on this cell.
+    fn do_ms_disable(&mut self, queue: &mut MessageQueue, issi: u32, disable: bool) {
+        {
+            let mut state = self.config.state_write();
+            if disable {
+                state.disabled_issis.insert(issi);
+            } else {
+                state.disabled_issis.remove(&issi);
+            }
+        }
+        if self.client_mgr.get_client_by_issi(issi).is_none() {
+            return;
+        }
+        let cfg = self.config.config();
+        let mni = ((cfg.net.mcc as u32) << 14) | cfg.net.mnc as u32;
+        let mut sdu = BitBuffer::new_autoexpand(64);
+        if disable {
+            d_disable_subscription(&mut sdu, mni, issi);
+        } else {
+            d_enable_subscription(&mut sdu, mni, issi);
+        }
+        sdu.seek(0);
+        tracing::info!("MM: {} ISSI {}", if disable { "D-DISABLE (temporary) to" } else { "D-ENABLE to" }, issi);
+        queue.push_back(SapMsg {
+            sap: Sap::LmmSap,
+            src: TetraEntity::Mm,
+            dest: TetraEntity::Mle,
+            msg: SapMsgInner::LmmMleUnitdataReq(LmmMleUnitdataReq {
+                sdu,
+                handle: 0,
+                address: TetraAddress::issi(issi),
+                layer2service: Layer2Service::Acknowledged,
+                stealing_permission: false,
+                stealing_repeats_flag: false,
+                encryption_flag: false,
+                encryption_override: None,
+                is_null_pdu: false,
+                tx_reporter: None,
+            }),
+        });
+    }
+
+    fn rx_u_disable_status(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
+        let SapMsgInner::LmmMleUnitdataInd(prim) = &mut message.msg else {
+            tracing::error!("BUG: unexpected message or state -- routing error");
+            return;
+        };
+        let pdu = match UDisableStatus::from_bitbuf(&mut prim.sdu) {
+            Ok(pdu) => pdu,
+            Err(e) => {
+                tracing::warn!("Failed parsing UDisableStatus: {:?} {}", e, prim.sdu.dump_bin());
+                return;
+            }
+        };
+        let issi = prim.received_address.ssi;
+        tracing::info!("MM: U-DISABLE STATUS from ISSI {}: {:?}", issi, pdu);
+        if !(net_brew::is_active(&self.config) || net_brew::is_site_linked(&self.config)) {
+            return;
+        }
+        queue.push_back(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Mm,
+            dest: TetraEntity::Brew,
+            msg: SapMsgInner::MsDisableReport {
+                issi,
+                disabled: pdu.subscription_status != 0 || pdu.equipment_status != 0,
+                result: pdu.result,
+            },
+        });
+    }
+
     fn rx_u_mm_status(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
         tracing::trace!("rx_u_mm_status");
         let SapMsgInner::LmmMleUnitdataInd(prim) = &mut message.msg else {
@@ -2575,7 +2648,7 @@ impl MmBs {
             MmPduTypeUl::UAttachDetachGroupIdentity => self.rx_u_attach_detach_group_identity(queue, message),
             MmPduTypeUl::UAttachDetachGroupIdentityAcknowledgement => self.rx_u_attach_detach_group_identity_ack(queue, message),
             MmPduTypeUl::UTeiProvide => self.rx_u_tei_provide(queue, message),
-            MmPduTypeUl::UDisableStatus => unimplemented_log!("UDisableStatus"),
+            MmPduTypeUl::UDisableStatus => self.rx_u_disable_status(queue, message),
             MmPduTypeUl::MmPduFunctionNotSupported => unimplemented_log!("MmPduFunctionNotSupported"),
         };
     }
@@ -4080,6 +4153,7 @@ impl TetraEntityTrait for MmBs {
                             self.recovery_mark_dirty();
                         }
                     }
+                    SapMsgInner::MmMsDisable { issi, disable } => self.do_ms_disable(queue, issi, disable),
                     SapMsgInner::MmDgnaRequest {
                         issi,
                         gssi,
@@ -5929,6 +6003,31 @@ mod presence_tests {
 
         radio_answers_command(&mut mm, &mut queue, 100, None);
         assert_eq!(sent(&mut queue).report_requests, 0, "nothing is owed any more");
+    }
+
+    #[test]
+    fn stun_marks_the_radio_and_sends_d_disable_only_to_one_that_is_here() {
+        let (mut mm, _) = station();
+        let pdus = |queue: &mut MessageQueue| {
+            let mut n = 0;
+            while let Some(m) = queue.pop_front() {
+                if matches!(m.msg, SapMsgInner::LmmMleUnitdataReq(_)) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let mut queue = MessageQueue::new();
+        mm.do_ms_disable(&mut queue, 900, true);
+        assert!(mm.config.state_read().disabled_issis.contains(&900));
+        assert_eq!(pdus(&mut queue), 0);
+
+        dropped_radio(&mut mm, 100);
+        mm.do_ms_disable(&mut queue, 100, true);
+        assert_eq!(pdus(&mut queue), 1);
+        mm.do_ms_disable(&mut queue, 100, false);
+        assert_eq!(pdus(&mut queue), 1);
+        assert!(!mm.config.state_read().disabled_issis.contains(&100));
     }
 
     #[test]

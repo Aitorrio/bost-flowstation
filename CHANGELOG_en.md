@@ -2,6 +2,10 @@
 
 Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), which the dashboard OTA reads and shows the sections after your current version from. Both files carry the same entries.
 
+## Unreleased — Temporary disabling of radios
+
+- **Stun and unstun a radio from the Brew server.** With a server offering `ms-disable`, the station sends D-DISABLE (temporary only) or D-ENABLE (TS 100 392-7 clause 5.4), tells the server what the radio answered (U-DISABLE STATUS) and serves no calls, SDS or status from a disabled radio (location reports still pass). The command is not authenticated. Not yet tested on air.
+
 ## v0.8.0 — Status, emergency and SC3 security, System page
 
 - **Dashboard: warning when the presence check is on.** After every login the dashboard checks whether the presence check runs on any cell (running station or saved config). If it does, it warns that the check causes trouble with many radios and strongly recommends switching it off: "Switch off now" sets it to 0 on every cell and reads the result back. Keeping it on needs a confirmation that errors can occur and that the check is the first thing to switch off then. The warning also says what switching it off means: a radio that loses the connection without signing off stays active until the next periodic registration check signs it off (interval from `periodic_registration_secs`, shown in hours or minutes). The answer is stored (`setup.json`), so the warning does not come again. In all dashboard languages.

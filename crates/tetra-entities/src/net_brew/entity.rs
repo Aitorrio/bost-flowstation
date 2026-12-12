@@ -714,6 +714,12 @@ impl BrewEntity {
                 BrewEvent::HandoverRequest(req) => self.handle_handover_request(queue, req),
                 BrewEvent::HandoverResult(res) => self.handle_handover_result(queue, res),
                 BrewEvent::MsMoved { issi } => self.handle_ms_moved(queue, issi),
+                BrewEvent::MsDisable { issi, disable } => queue.push_back(SapMsg {
+                    sap: Sap::Control,
+                    src: TetraEntity::Brew,
+                    dest: TetraEntity::Mm,
+                    msg: SapMsgInner::MmMsDisable { issi, disable },
+                }),
                 BrewEvent::CallRestoreAnswer { issi, peer, call } => {
                     queue.push_back(SapMsg {
                         sap: Sap::Control,
@@ -2185,6 +2191,9 @@ impl TetraEntityTrait for BrewEntity {
                 if self.connected {
                     let _ = self.command_sender.send(BrewCommand::SendCallRelease { uuid: brew_uuid, cause });
                 }
+            }
+            SapMsgInner::MsDisableReport { issi, disabled, result } => {
+                let _ = self.command_sender.send(BrewCommand::ReportMsDisable { issi, disabled, result });
             }
             SapMsgInner::MmSubscriberUpdate(update) => {
                 self.handle_subscriber_update(update);

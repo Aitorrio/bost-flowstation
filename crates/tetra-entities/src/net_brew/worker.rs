@@ -133,6 +133,9 @@ pub enum BrewEvent {
     /// (`SERVICE_MS_MOVED`, only from a server that offered `ms-moved`)
     MsMoved { issi: u32 },
 
+    /// The server stuns or unstuns a radio (`ms-disable`)
+    MsDisable { issi: u32, disable: bool },
+
     /// The server's answer to `RequestCallRestore` (`SERVICE_CALL_RESTORE`), or the worker's own
     /// "no call" when the server cannot move calls
     CallRestoreAnswer {
@@ -158,6 +161,9 @@ pub enum BrewCommand {
     /// Tell the server which cell of this station a just registered subscriber is on (only to a
     /// server that offered `ms-cell`)
     ReportMsCell { issi: u32, cell: CellId },
+
+    /// A radio's U-DISABLE STATUS (only to a server that offered `ms-disable`)
+    ReportMsDisable { issi: u32, disabled: bool, result: u8 },
 
     /// Tell the server how a radio left this station (only to a server that offered
     /// `ms-reselection`)
@@ -321,6 +327,10 @@ fn bts_info_message(config: &StackConfig, server_extensions: &[String]) -> Optio
     // rules are shared by all cells of the station.
     if server_extensions.iter().any(|e| e == BREW_EXT_GROUP_ACCESS) {
         capabilities.push(BREW_EXT_GROUP_ACCESS);
+    }
+    // Stun / unstun of a radio from the server.
+    if server_extensions.iter().any(|e| e == BREW_EXT_MS_DISABLE) {
+        capabilities.push(BREW_EXT_MS_DISABLE);
     }
     // Pre-coded status marked as such in both directions.
     if server_extensions.iter().any(|e| e == BREW_EXT_STATUS_MSG) {
@@ -503,6 +513,7 @@ impl BrewCommand {
                 | BrewCommand::SendSds { .. }
                 | BrewCommand::SendSdsReport { .. }
                 | BrewCommand::SendSdsTime { .. }
+                | BrewCommand::ReportMsDisable { .. }
                 | BrewCommand::SendEmergencyEnd { .. }
                 | BrewCommand::Disconnect
         )
@@ -1338,6 +1349,13 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             tracing::debug!("BrewWorker: sent MS cell issi={} cell={}", issi, cell.0);
                         }
                     }
+                    BrewCommand::ReportMsDisable { issi, disabled, result } => {
+                        if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_MS_DISABLE)
+                            && let Some(issi) = self.mni_outbound_ssi(issi)
+                        {
+                            self.send_logged(&build_service_ms_disable(issi, disabled, result), "disable status");
+                        }
+                    }
                     BrewCommand::ReportReselection { issi, reselection } => {
                         if !self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_MS_RESELECTION) {
                             continue;
@@ -1570,6 +1588,15 @@ impl<T: NetworkTransport> BrewWorker<T> {
                 }
                 Err(e) => tracing::warn!("BrewWorker: malformed call network message: {}", e),
             },
+            BREW_SERVICE_MS_DISABLE if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_MS_DISABLE) => {
+                match parse_ms_disable(&svc.json_data) {
+                    Ok((issi, disable)) => {
+                        let issi = self.mni_local_ssi(issi);
+                        self.send_event(BrewEvent::MsDisable { issi, disable })
+                    }
+                    Err(e) => tracing::warn!("BrewWorker: malformed MS disable message: {}", e),
+                }
+            }
             BREW_SERVICE_STATUS_MSG if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_STATUS_MSG) => {
                 match parse_status_msg(&svc.json_data) {
                     Ok((uuid, status, acked)) => {
