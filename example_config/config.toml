@@ -827,6 +827,11 @@ voice_service = true
 # OPTIONAL: enabled = false keeps the section but does not connect (default true; the
 # switch on the dashboard's Infrastructure page).
 # enabled = false
+# OPTIONAL: use each report only if the remote receiver understands it. Details:
+# Docs/native-telemetry.md. All three are off by default.
+# radio_state_snapshot = false       # current radios and explicit common-control slots
+# report_link_latency = false        # station-side telemetry WebSocket round trip
+# report_system_resources = false    # remote CPU usage, RAM and Raspberry Pi model
 
 ###############################################################################
 

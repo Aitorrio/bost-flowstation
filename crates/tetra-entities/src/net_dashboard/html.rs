@@ -8569,7 +8569,7 @@ const LANGS={
     th_issi:'ISSI',th_issi_cs:'ISSI / Callsign',th_groups:'Groups',th_ee:'Energy Economy',th_signal:'Signal',
     tg_selected:'Selected talkgroup (last keyed up)',
     tg_affiliated_short:'affiliated',tg_affiliated_hint:'Other talkgroups this radio is affiliated to (kept attached on the BS even when scan is off on the device)',
-    th_status:'Status',th_last_seen:'Last seen',th_actions:'Actions',
+    th_status:'Status',th_last_seen:'Last seen',th_actions:'Actions',rssi_reference_label:'one-point estimate',
     th_security:'Security',sec_auth:'AUTH',sec_auth_hint:'Radio proved its authentication key K (TAA1 challenge)',
     sec_clear:'CLEAR',sec_clear_hint:'No encrypted PDU seen from this radio: its signalling and speech are in clear',
     sec_enc_hint:'Radio is encrypting with the cell\'s static cipher key',sec_weak_hint:'TEA1 keeps only 32 of its 80 key bits (TETRA:BURST) — research use only',
@@ -9386,7 +9386,7 @@ const LANGS={
     sds_as_issi:'Se envía como ISSI {issi}',
     sds_msg_label:'Mensaje',cancel:'Cancelar',confirm:'Confirmar',ok:'Aceptar',notice:'Aviso',action_failed:'Error',send:'Enviar',
     th_issi:'ISSI',th_issi_cs:'ISSI / Indicativo',th_groups:'Grupos',th_ee:'Ahorro Energía',th_signal:'Señal',
-    th_status:'Estado',th_last_seen:'Visto',th_actions:'Acciones',
+    th_status:'Estado',th_last_seen:'Visto',th_actions:'Acciones',rssi_reference_label:'estimación con una referencia',
     security:'Seguridad',th_security:'Seguridad',sec_auth:'AUTH',sec_auth_hint:'La radio ha demostrado su clave de autenticación K (desafío TAA1)',
     sec_clear:'CLARO',sec_clear_hint:'No se ha visto ninguna PDU cifrada de esta radio: su señalización y su voz van en claro',
     sec_enc_hint:'La radio cifra con la clave estática (SCK) de la celda',sec_weak_hint:'TEA1 conserva solo 32 de sus 80 bits de clave (TETRA:BURST): solo para investigación',
@@ -15311,7 +15311,9 @@ function handleMsg(msg){
       if(state.ms[msg.issi]&&(state.ms[msg.issi].cell??0)===msg.cell){delete state.ms[msg.issi];delete state.secByIssi[msg.issi];delete state.homeByIssi[msg.issi];renderStations();renderDgnaPage();}
       break;
     case 'ms_rssi':
-      if(state.ms[msg.issi]){state.ms[msg.issi].rssi_dbfs=msg.rssi_dbfs;state.ms[msg.issi]._last_seen_ts=Date.now();}
+      if(state.ms[msg.issi]){
+        Object.assign(state.ms[msg.issi],{rssi_dbfs:msg.rssi_dbfs,rssi_dbm:msg.rssi_dbm??null,rssi_dbm_mode:msg.rssi_dbm_mode??null,_last_seen_ts:Date.now()});
+      }
       scheduleStationsRender();break;
     case 'ms_groups':
       if(state.ms[msg.issi]){const cur=new Set(state.ms[msg.issi].groups||[]);(msg.groups||[]).forEach(g=>cur.add(g));state.ms[msg.issi].groups=[...cur];(state.ms[msg.issi].group_catalog||[]).forEach(g=>{if(cur.has(g.gssi))g.is_attached=true;});}
@@ -15480,6 +15482,12 @@ function activityBadge(activity){
 }
 function rssiColor(v){if(v==null)return'var(--text3)';if(v>-20)return'var(--accent)';if(v>-30)return'var(--accent2)';if(v>-40)return'var(--warn)';return'var(--danger)';}
 function rssiPct(v){if(v==null)return 0;return Math.max(0,Math.min(100,(v+60)/50*100));}
+function rssiDisplay(m){
+  if(Number.isFinite(m.rssi_dbm)&&m.rssi_dbm_mode==='one-point-reference'){
+    return {text:`${m.rssi_dbm.toFixed(1)} dBm`,title:t('rssi_reference_label')};
+  }
+  return {text:Number.isFinite(m.rssi_dbfs)?`${m.rssi_dbfs.toFixed(1)} dBFS`:'—',title:''};
+}
 // Map RSSI to a .gauge threshold class (no JS color literals): strong=ok,
 // usable=info, marginal=warn, weak/none=danger/idle.
 function rssiGaugeClass(v){if(v==null)return'is-idle';if(v>-20)return'';if(v>-30)return'is-info';if(v>-40)return'is-warn';return'is-danger';}
@@ -16036,7 +16044,7 @@ function renderStations(){
     return;
   }
   tb.innerHTML=ms.sort((a,b)=>a.issi-b.issi).map(m=>{
-    const r=m.rssi_dbfs,rL=r!=null?`${r.toFixed(1)} dBFS`:'—',pct=rssiPct(r),gcls=rssiGaugeClass(r);
+    const r=m.rssi_dbfs,pct=rssiPct(r),gcls=rssiGaugeClass(r),display=rssiDisplay(m);
     // Compact groups: selected TG pill + chevron popover for affiliates (same UX as LST roster).
     const grps=typeof lstGroupsCell==='function'?lstGroupsCell(m):'<span class="badge badge-dim">—</span>';
     const ls=m._last_seen_ts?Math.floor((Date.now()-m._last_seen_ts)/1000):m.last_seen_secs_ago;
@@ -16044,7 +16052,7 @@ function renderStations(){
     return`<tr${emg?' class="row-emergency"':''} data-ms-issi="${m.issi}">
       <td>${emg?'<span class="badge badge-emergency">'+t('call_emergency')+'</span> ':''}${msIdCell(m,m.cell!=null?' <span class="badge badge-dim" title="'+escHtmlAttr(t('cells_cell',{n:m.cell}))+'">C'+m.cell+'</span>':'')}</td><td>${grps}</td>
       <td class="col-mobile-hide">${eeLabel(m.energy_saving_mode||0)}</td>
-      <td><div class="gauge ${gcls}"><div class="gauge-track"><div class="gauge-fill" style="width:${pct}%"></div></div><span class="gauge-value">${rL}</span></div></td>
+      <td><div class="gauge ${gcls}"><div class="gauge-track"><div class="gauge-fill" style="width:${pct}%"></div></div><span class="gauge-value"${display.title?` title="${escHtmlAttr(display.title)}"`:''}>${display.text}</span></div></td>
       <td>${secCell(m)}</td>
       <td><span class="pill pill-ok">${t('online_badge')}</span></td>
       <td class="col-mobile-hide">${lastSeenLabel(ls)}</td>

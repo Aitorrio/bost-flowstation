@@ -38,6 +38,7 @@ pub mod cell_context;
 pub mod health;
 pub mod host_network;
 pub mod rf_status;
+pub mod rssi_reference;
 pub mod service_control;
 pub mod sys_telemetry;
 pub mod system_ip;

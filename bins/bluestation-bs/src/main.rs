@@ -154,11 +154,16 @@ fn link_transport(link: &str, section: Option<(&str, u16, bool, Option<(String, 
 
 fn telemetry_transport(c: &StackConfig) -> Option<WebSocketTransport> {
     let t = c.telemetry.as_ref();
+    let interval = if t.is_some_and(|telemetry| telemetry.report_link_latency) {
+        Duration::from_secs(2)
+    } else {
+        TELEMETRY_HEARTBEAT_INTERVAL
+    };
     link_transport(
         "telemetry",
         t.map(|t| (t.host.as_str(), t.port, t.use_tls, t.credentials.clone(), t.ca_cert.as_deref())),
         TELEMETRY_PROTOCOL_VERSION,
-        (TELEMETRY_HEARTBEAT_INTERVAL, TELEMETRY_HEARTBEAT_TIMEOUT),
+        (interval, TELEMETRY_HEARTBEAT_TIMEOUT),
     )
 }
 
@@ -193,10 +198,12 @@ fn idle_transport() -> WebSocketTransport {
 fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) -> thread::JoinHandle<()> {
     let first = telemetry_transport(&cfg.config());
     let enabled = first.is_some();
-    let live = LiveLink::new(cfg, |c| tetra_config::bluestation::debug_with_secrets(&c.telemetry), Box::new(telemetry_transport));
+    let live = LiveLink::new(cfg.clone(), |c| tetra_config::bluestation::debug_with_secrets(&c.telemetry), Box::new(telemetry_transport));
     thread::spawn(move || {
         let transport = first.unwrap_or_else(idle_transport);
-        let mut worker = TelemetryWorker::new(telemetry_source, transport).with_live(live, enabled);
+        let mut worker = TelemetryWorker::new(telemetry_source, transport)
+            .with_shared(cfg)
+            .with_live(live, enabled);
         worker.run();
     })
 }
@@ -662,6 +669,7 @@ fn build_bs_stack(
     // (battery). Falls back gracefully if nothing is available.
     if let Some(ref sink) = tsink {
         tetra_entities::sys_telemetry::spawn_sys_health(sink.clone());
+        tetra_entities::sys_telemetry::spawn_sys_resources(sink.clone(), cfg.clone());
         tetra_entities::net_dashboard::cells::spawn_cells_telemetry(sink.clone(), cfg.clone());
 
         // Background lite stack-health monitor — samples the global health registry and emits a
@@ -930,6 +938,9 @@ fn main() {
     };
 
     let _log_guards = debug::setup_logging_default(cfg.config().debug_log.clone());
+    if fallback_info.is_none() {
+        tetra_entities::rssi_reference::initialize(cfg.clone());
+    }
 
     // Apply explicit systemd service name from config, if provided.
     // Used by SDS command control (restart/shutdown) and dashboard OTA.
@@ -1203,7 +1214,7 @@ fn main() {
         // Single telemetry consumer: fan each event out to the dashboard, the Telegram alerter, and
         // the network telemetry worker — each independently optional.
         let (tee_sink, tee_source) = {
-            let (a, b) = telemetry_channel();
+            let (a, b) = tetra_entities::net_telemetry::channel::telemetry_channel_with_snapshot_requests(&telemetry_source);
             (Some(a), Some(b))
         };
         {

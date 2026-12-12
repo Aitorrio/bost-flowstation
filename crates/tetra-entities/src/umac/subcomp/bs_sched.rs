@@ -487,6 +487,11 @@ impl BsChannelScheduler {
         self.downlink_mode.allow_common_control_aach()
     }
 
+    /// The common-control AACH marks TS1 as MCCH only in primary mode.
+    pub fn mcch_timeslot(&self) -> Option<u8> {
+        self.allow_common_control_aach().then_some(1)
+    }
+
     /// True if the timeslot can serve as a packet data channel right now: never TS1 (the MCCH),
     /// never on a carrier without an MCCH, and never a slot that carries a circuit.
     pub fn pdch_available(&self, ts: u8) -> bool {
@@ -2147,7 +2152,7 @@ impl BsChannelScheduler {
 
             match ts.t {
                 1 => {
-                    if self.allow_common_control_aach() {
+                    if self.mcch_timeslot() == Some(ts.t) {
                         // TS1 (MCCH) DL is always CommonControl — that doesn't
                         // change for individual reservations.
                         aach.dl_usage = AccessAssignDlUsage::CommonControl;

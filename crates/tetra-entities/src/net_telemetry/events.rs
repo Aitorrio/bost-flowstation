@@ -283,6 +283,64 @@ pub enum TelemetryEvent {
     /// network's name as the Brew server named it, empty when unknown. Display only. Appended
     /// last for bitcode wire-stability.
     MsVisitor { issi: u32, mcc: u16, mnc: u16, home_issi: u32, network: String },
+    /// Current registered radios on one cell, emitted by its MM owner. Opt-in; appended for
+    /// bitcode variant stability. Ages are relative to emission, not a station wall clock.
+    RadioStateSnapshot {
+        cell: u8,
+        generation: u64,
+        radios: Vec<RadioStateInfo>,
+    },
+    /// Current MCCH slot roles read by the UMAC owner from its live schedulers. Opt-in;
+    /// appended for bitcode variant stability. Empty means no scheduler reports MCCH.
+    CellControlSnapshot {
+        cell: u8,
+        generation: u64,
+        mcch_slots: Vec<McchSlotInfo>,
+    },
+    /// RTT measured by this station over its current telemetry WebSocket. Opt-in and sent
+    /// directly by the worker, never queued across reconnects. None means probe timeout.
+    TelemetryLinkLatency { rtt_ms: Option<u32>, source: String },
+    /// Local Linux host resources, independent of RF/SDR activity. Opt-in; appended for
+    /// wire stability. Unknown readings stay None, and generation rejects old queued reports.
+    SysResourceSnapshot {
+        generation: u64,
+        cpu_logical_cores: Option<u16>,
+        /// Aggregate busy time across online logical CPUs, normalized to 0..100.
+        cpu_busy_percent: Option<f32>,
+        /// Linux MemTotal (usable RAM) and MemAvailable, in bytes. Not process RSS.
+        memory_total_bytes: Option<u64>,
+        memory_available_bytes: Option<u64>,
+        /// Bounded Raspberry Pi DeviceTree model; never a serial or inferred model.
+        board_model: Option<String>,
+        /// Nominal capacity from a documented Raspberry Pi revision. Never rounded from
+        /// usable Linux MemTotal; the raw revision and serial are not exported.
+        #[serde(default)]
+        memory_installed_bytes: Option<u64>,
+    },
+}
+
+/// One scheduler's explicit MCCH role, not an RF-power or packet-occupancy measurement.
+#[derive(Debug, Clone, Encode, Decode, Serialize, Deserialize)]
+pub struct McchSlotInfo {
+    pub carrier_num: u16,
+    /// Native 1-based timeslot (1..=4).
+    pub ts: u8,
+}
+
+/// Authoritative MM state. Unknown security is not the same as a negative observation.
+#[derive(Debug, Clone, Encode, Decode, Serialize, Deserialize)]
+pub struct RadioStateInfo {
+    pub issi: u32,
+    /// Granted mode: 0 = StayAlive, 1..7 = EG1..EG7.
+    pub energy_saving_mode: u8,
+    pub rssi_dbfs: Option<f32>,
+    /// Elapsed time since MM last heard this radio's uplink (including registration).
+    pub last_uplink_age_ms: u64,
+    /// None until a durable, registration-scoped authentication proof is available.
+    pub authenticated: Option<bool>,
+    /// Ciphering agreed at an accepted registration: false = CLEAR, true = encrypted.
+    /// This differs from merely observing an encrypted PDU; None is provisional/unknown.
+    pub registration_encrypted: Option<bool>,
 }
 
 impl TelemetryEvent {
