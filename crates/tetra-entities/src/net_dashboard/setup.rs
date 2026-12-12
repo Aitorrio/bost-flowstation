@@ -27,6 +27,20 @@ pub struct SetupState {
     pub skipped_at: Option<u64>,
     #[serde(default)]
     pub version: u32,
+    /// The operator's answer to the presence check notice after login; `None` = not answered
+    /// yet (the notice comes while the check is on), else it does not come again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_notice: Option<PresenceNotice>,
+}
+
+/// Answer to the presence check notice (`setup.json` `presence_notice`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceNotice {
+    /// Warning read and the check switched off.
+    Off,
+    /// Warning read, the operator keeps the check on.
+    KeepOn,
 }
 
 impl Default for SetupState {
@@ -37,6 +51,7 @@ impl Default for SetupState {
             completed_at: None,
             skipped_at: None,
             version: 1,
+            presence_notice: None,
         }
     }
 }
@@ -84,6 +99,13 @@ pub fn mark_complete(config_path: &str, skipped: bool) -> Result<SetupState, Str
     }
     write_setup_state(config_path, &state)?;
     Ok(state)
+}
+
+/// Store (or with `None` clear) the answer to the presence check notice; the rest stays.
+pub fn set_presence_notice(config_path: &str, answer: Option<PresenceNotice>) -> Result<(), String> {
+    let mut state = read_setup_state(config_path);
+    state.presence_notice = answer;
+    write_setup_state(config_path, &state)
 }
 
 /// Parse `SoapySDRUtil --find` into a JSON-friendly device list.
@@ -505,6 +527,21 @@ pub fn status_payload(config_path: &str) -> JsonValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `setup.json` written before the presence notice existed reads as "not answered"; an
+    /// answer is written as `off` / `keep_on` and left out while there is none.
+    #[test]
+    fn presence_notice_answer_in_setup_json() {
+        let old: SetupState = serde_json::from_str(r#"{"setup_complete": true, "skipped": true, "version": 1}"#).unwrap();
+        assert!(old.setup_complete && old.presence_notice.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("presence_notice"));
+        for (answer, text) in [(PresenceNotice::Off, "\"off\""), (PresenceNotice::KeepOn, "\"keep_on\"")] {
+            let state = SetupState { presence_notice: Some(answer), ..old.clone() };
+            let json = serde_json::to_string(&state).unwrap();
+            assert!(json.contains(&format!("\"presence_notice\":{text}")), "{json}");
+            assert_eq!(serde_json::from_str::<SetupState>(&json).unwrap().presence_notice, Some(answer));
+        }
+    }
 
     const CONFIG: &str = r#"
 config_version = "0.6"
