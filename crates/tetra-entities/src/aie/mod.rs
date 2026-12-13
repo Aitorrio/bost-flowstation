@@ -20,7 +20,12 @@ use tetra_pdus::umac::fields::sysinfo_ext_services::SysinfoExtendedServices;
 /// interoperability with TEA1-only radios; TEA2 or TEA3 are the ones to run where the radios
 /// have them, TEA4 for export-grade terminals that carry nothing else.
 pub fn ksg_available(tea: u8) -> bool {
-    tea >= 1 && tetra_security::ksg::KsgId::from_number(tea - 1).is_some_and(|id| id.supported())
+    // Set B (TEA5–TEA7) generators exist in tetra-security but the cell cannot run them yet:
+    // they need the 192-bit SCKX in the configuration and key store, the 80-bit IV with carrier,
+    // LA, colour code and PDU counter, the 34-bit key-stream reservation with MAC address
+    // encryption, and K2 authentication (TS 100 392-7 V4.1.1). See Docs/aie-set-b-plan.md.
+    tea >= 1
+        && tetra_security::ksg::KsgId::from_number(tea - 1).is_some_and(|id| id.supported() && !id.is_set_b())
 }
 
 /// Whether the MAC layer encrypts and decrypts. On since phase 2; a cell still runs class 2 only
