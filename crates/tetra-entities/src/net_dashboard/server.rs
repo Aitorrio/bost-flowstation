@@ -2955,7 +2955,12 @@ impl DashboardServer {
                     );
                 }
                 TelemetryEvent::CellRf { .. } => {} // handled above
-                TelemetryEvent::StationVersion { .. } | TelemetryEvent::SiteLocation { .. } => {}
+                TelemetryEvent::StationVersion { .. }
+                | TelemetryEvent::SiteLocation { .. }
+                | TelemetryEvent::RadioStateSnapshot { .. }
+                | TelemetryEvent::CellControlSnapshot { .. }
+                | TelemetryEvent::TelemetryLinkLatency { .. }
+                | TelemetryEvent::SysResourceSnapshot { .. } => {}
             }
         }
         if let Some(json) = msg {
@@ -3146,7 +3151,17 @@ fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
             "source":status.source,
             "detail":status.detail,
         }),
-        TelemetryEvent::MsRssi { issi, rssi_dbfs } => serde_json::json!({"type":"ms_rssi","issi":issi,"rssi_dbfs":rssi_dbfs}),
+        TelemetryEvent::MsRssi { issi, rssi_dbfs } => {
+            if let Some(reading) = crate::rssi_reference::reading(*rssi_dbfs) {
+                serde_json::json!({
+                    "type":"ms_rssi", "issi":issi, "rssi_dbfs":rssi_dbfs,
+                    "rssi_dbm":reading.rssi_dbm, "rssi_dbm_mode":reading.rssi_dbm_mode,
+                    "rssi_offset_db":reading.rssi_offset_db,
+                })
+            } else {
+                serde_json::json!({"type":"ms_rssi","issi":issi,"rssi_dbfs":rssi_dbfs})
+            }
+        }
         TelemetryEvent::MsEnergySaving { issi, mode } => serde_json::json!({"type":"ms_energy_saving","issi":issi,"mode":mode}),
         TelemetryEvent::MsSecurity { issi, authenticated, encrypting } => {
             serde_json::json!({"type":"ms_security","issi":issi,"authenticated":authenticated,"encrypting":encrypting})
@@ -3281,8 +3296,14 @@ fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
         // Emergency add/remove are broadcast explicitly (transition-gated) from handle_telemetry,
         // so the generic path stays silent — otherwise every periodic re-send would re-broadcast.
         TelemetryEvent::EmergencyAlarm { .. } | TelemetryEvent::EmergencyCancel { .. } => return None,
-        // The Cells card polls /api/cells; this snapshot is for remote telemetry consumers.
-        TelemetryEvent::CellsSnapshot { .. } | TelemetryEvent::StationVersion { .. } | TelemetryEvent::SiteLocation { .. } => return None,
+        // The Cells card polls /api/cells. Remote reports do not enter the dashboard socket.
+        TelemetryEvent::CellsSnapshot { .. }
+        | TelemetryEvent::StationVersion { .. }
+        | TelemetryEvent::SiteLocation { .. }
+        | TelemetryEvent::RadioStateSnapshot { .. }
+        | TelemetryEvent::CellControlSnapshot { .. }
+        | TelemetryEvent::TelemetryLinkLatency { .. }
+        | TelemetryEvent::SysResourceSnapshot { .. } => return None,
         TelemetryEvent::DapnetLog {
             direction,
             id,

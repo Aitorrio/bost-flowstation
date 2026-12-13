@@ -75,6 +75,7 @@ impl CellCallIds {
 #[derive(Clone)]
 pub struct TelemetrySink {
     tx: Sender<TelemetryEvent>,
+    snapshot_requests: Arc<AtomicU64>,
     /// Multi-cell: the cell whose stack sends through this sink (None = single-cell station).
     cell: Option<u8>,
     /// Shared by every clone of the stream; only used for additional cells' call events.
@@ -88,9 +89,20 @@ impl TelemetrySink {
     pub fn for_cell(&self, cell: u8) -> Self {
         Self {
             tx: self.tx.clone(),
+            snapshot_requests: self.snapshot_requests.clone(),
             cell: Some(cell),
             call_ids: self.call_ids.clone(),
         }
+    }
+
+    /// Each cell owner tracks this generation independently; reading it never touches MM state.
+    pub fn radio_snapshot_generation(&self) -> u64 {
+        self.snapshot_requests.load(Ordering::Relaxed)
+    }
+
+    /// Cell identity placed on the wire, with cell zero for a standalone station.
+    pub fn cell_id(&self) -> u8 {
+        self.cell.unwrap_or(0)
     }
 
     /// Push a telemetry event. Lock‑free and never blocks — the core loop must not be paced by a
@@ -165,6 +177,7 @@ impl TelemetrySink {
 
 pub struct TelemetrySource {
     rx: Receiver<TelemetryEvent>,
+    snapshot_requests: Arc<AtomicU64>,
 }
 
 /// Result of a receive-with-timeout operation.
@@ -204,13 +217,30 @@ impl TelemetrySource {
 
 /// Create a linked (sink, source) pair. Bounded — see [`TELEMETRY_QUEUE_CAP`].
 pub fn telemetry_channel() -> (TelemetrySink, TelemetrySource) {
+    channel_with_snapshot_requests(Arc::new(AtomicU64::new(0)))
+}
+
+/// A fan-out channel must relay reconnect requests back to the original MM producers too.
+pub fn telemetry_channel_with_snapshot_requests(source: &TelemetrySource) -> (TelemetrySink, TelemetrySource) {
+    channel_with_snapshot_requests(source.snapshot_requests.clone())
+}
+
+fn channel_with_snapshot_requests(snapshot_requests: Arc<AtomicU64>) -> (TelemetrySink, TelemetrySource) {
     let (tx, rx) = bounded(TELEMETRY_QUEUE_CAP);
     let sink = TelemetrySink {
         tx,
+        snapshot_requests: snapshot_requests.clone(),
         cell: None,
         call_ids: Arc::new(Mutex::new(CellCallIds::default())),
     };
-    (sink, TelemetrySource { rx })
+    (sink, TelemetrySource { rx, snapshot_requests })
+}
+
+impl TelemetrySource {
+    /// Signal only. MM/UMAC emit fresh snapshots on their owner threads; no stale replay/cache.
+    pub fn request_radio_snapshot(&self) -> u64 {
+        self.snapshot_requests.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +250,21 @@ pub fn telemetry_channel() -> (TelemetrySink, TelemetrySource) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_snapshot_request_reaches_all_cells_through_network_tee() {
+        let (sink, source) = telemetry_channel();
+        let primary = sink.for_cell(0);
+        let secondary = sink.for_cell(1);
+        let (_, network_source) = telemetry_channel_with_snapshot_requests(&source);
+        assert_eq!(primary.radio_snapshot_generation(), 0);
+        network_source.request_radio_snapshot();
+        assert_eq!(primary.radio_snapshot_generation(), 1);
+        assert_eq!(secondary.radio_snapshot_generation(), 1);
+        network_source.request_radio_snapshot();
+        assert_eq!(primary.radio_snapshot_generation(), 2);
+        assert_eq!(secondary.radio_snapshot_generation(), 2);
+    }
 
     #[test]
     fn test_send_two_events() {

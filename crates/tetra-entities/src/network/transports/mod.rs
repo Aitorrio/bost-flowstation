@@ -77,6 +77,11 @@ pub trait NetworkTransport: Send {
         true
     }
 
+    /// Take the latest round trip measured by this transport's heartbeat, if supported.
+    fn take_heartbeat_rtt(&mut self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Return the Brew protocol version advertised by the server in the last connect response.
     /// Default is 0 (v0 / unknown). WebSocketTransport overrides this.
     fn server_brew_version(&self) -> u8 {

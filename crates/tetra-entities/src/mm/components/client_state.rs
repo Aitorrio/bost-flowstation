@@ -61,12 +61,16 @@ pub struct MmClientProperties {
     /// did not answer an unsolicited D-LOCATION-UPDATE-COMMAND (e.g. an energy-economy radio
     /// asleep when the COMMAND was sent) — which made present stations vanish from the dashboard.
     pub last_uplink_time: std::time::Instant,
+    /// Last accepted registration observed over RF, independent of local registration timer resets.
+    pub last_registration_uplink_time: Option<std::time::Instant>,
     /// Timestamp (system time) when this MS last registered or re-registered.
     /// Used to enforce periodic registration expiry (T351).
     pub last_registration_time: std::time::Instant,
     pub class_of_ms: Option<ClassOfMs>,
     /// Air interface encryption agreed at the last registration; `None` = clear (class 1).
     pub ciphering: Option<CipheringParameters>,
+    /// A ciphering decision has been committed after the registration acknowledgement.
+    pub ciphering_known: bool,
     /// Layer-2 handle from the last successful location update.
     /// Required for sending downlink MM PDUs (D-LOCATION-UPDATE-COMMAND etc.)
     /// to this MS. Set to 0 until the first location update is received.
@@ -96,12 +100,14 @@ impl MmClientProperties {
             monitoring_multiframe: None,
             last_rssi: None,
             last_uplink_time: std::time::Instant::now(),
+            last_registration_uplink_time: None,
             pending_command_sent: false,
             command_sent_at: None,
             grace_expires_at: None,
             last_registration_time: std::time::Instant::now(),
             class_of_ms: None,
             ciphering: None,
+            ciphering_known: false,
             last_handle: 0,
             tei: None,
             // last_seen: TdmaTime::default(),
@@ -316,6 +322,13 @@ impl MmClientMgr {
         }
     }
 
+    /// Record RF contact for telemetry without changing registration or inactivity timers.
+    pub fn record_registration_uplink(&mut self, issi: u32, at: std::time::Instant) {
+        if let Some(client) = self.clients.get_mut(&issi) {
+            client.last_registration_uplink_time = Some(at);
+        }
+    }
+
     /// True if an uplink burst from this MS was heard within `within` — a direct sign the radio
     /// is still on the air, independent of whether it answered an unsolicited
     /// D-LOCATION-UPDATE-COMMAND. Used to keep a present radio from being torn down at T351
@@ -491,6 +504,7 @@ impl MmClientMgr {
     pub fn set_client_ciphering(&mut self, issi: u32, ciphering: Option<CipheringParameters>) -> Result<(), ClientMgrErr> {
         if let Some(client) = self.clients.get_mut(&issi) {
             client.ciphering = ciphering;
+            client.ciphering_known = true;
             Ok(())
         } else {
             Err(ClientMgrErr::ClientNotFound { issi })

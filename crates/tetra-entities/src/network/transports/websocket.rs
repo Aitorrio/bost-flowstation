@@ -358,6 +358,7 @@ pub struct WebSocketTransport {
     last_ping_at: Instant,
     last_ping_sent_at: Option<Instant>,
     last_ping_id: Option<u64>,
+    heartbeat_rtt: Option<Duration>,
     ping_seq: u64,
     /// Brew protocol version reported by server in last HTTP connect response (0 = v0/unknown)
     server_brew_version: u8,
@@ -375,6 +376,7 @@ impl WebSocketTransport {
             last_ping_at: now,
             last_ping_sent_at: None,
             last_ping_id: None,
+            heartbeat_rtt: None,
             ping_seq: 0,
             server_brew_version: 0,
             server_brew_extensions: Vec::new(),
@@ -648,6 +650,7 @@ impl NetworkTransport for WebSocketTransport {
         self.ping_seq = 0;
         self.last_ping_id = None;
         self.last_ping_sent_at = None;
+        self.heartbeat_rtt = None;
 
         Ok(())
     }
@@ -735,8 +738,9 @@ impl NetworkTransport for WebSocketTransport {
                         buf.copy_from_slice(&payload[..8]);
                         let pong_id = u64::from_be_bytes(buf);
                         if Some(pong_id) == self.last_ping_id {
-                            if let Some(sent_at) = self.last_ping_sent_at {
+                            if let Some(sent_at) = self.last_ping_sent_at.take() {
                                 let rtt = rx_at.duration_since(sent_at);
+                                self.heartbeat_rtt = Some(rtt);
                                 tracing::trace!("WebSocketTransport: ping rtt_ms={:.1}", rtt.as_secs_f64() * 1000.0);
                             }
                         }
@@ -807,6 +811,11 @@ impl NetworkTransport for WebSocketTransport {
 
     fn is_connected(&self) -> bool {
         self.ws.is_some()
+    }
+
+    fn take_heartbeat_rtt(&mut self) -> Option<Duration> {
+        let rtt = self.heartbeat_rtt.take();
+        if self.is_connected() { rtt } else { None }
     }
 
     fn server_brew_version(&self) -> u8 {
