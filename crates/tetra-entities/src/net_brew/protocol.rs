@@ -1159,6 +1159,79 @@ pub fn parse_ms_disable(json: &str) -> Result<(u32, bool), String> {
     Ok((issi, disable))
 }
 
+/// Service type the server sends when it is being updated or restarted, so the station reports a
+/// planned interruption and not an outage:
+/// `{"seq":1797171822000,"started_ms":1797171700000,"kind":"update","phase":"restarting","from":"2.0.4","to":"2.0.5"}`
+/// (brew-server)
+pub const BREW_SERVICE_SERVER_NOTICE: u8 = 0x30;
+
+/// Brew extension a server offers (`X-Brew-Extensions`) when it can send
+/// [`BREW_SERVICE_SERVER_NOTICE`]; the station then names it in its `SERVICE_BTS_INFO`
+/// capabilities to get them
+pub const BREW_EXT_SERVER_NOTICE: &str = "server-notice";
+
+/// Step of a server update or restart ([`BREW_SERVICE_SERVER_NOTICE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerNoticePhase {
+    /// The new version is being built; the server still runs.
+    Building = 0,
+    /// The server stops now.
+    Restarting = 1,
+    /// The server is back.
+    Done = 2,
+    /// The update stopped before the restart; the server kept running.
+    Failed = 3,
+    /// The new version did not start; the old one runs again.
+    RolledBack = 4,
+}
+
+impl ServerNoticePhase {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        [Self::Building, Self::Restarting, Self::Done, Self::Failed, Self::RolledBack].into_iter().find(|p| *p as u8 == v)
+    }
+}
+
+/// A [`BREW_SERVICE_SERVER_NOTICE`] message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerNotice {
+    /// Changes with every step; a repeated step carries the same value.
+    pub seq: u64,
+    /// The same for all steps of one update or restart (server clock, ms).
+    pub started_ms: u64,
+    /// An update; `false`: only a restart.
+    pub update: bool,
+    pub phase: ServerNoticePhase,
+    /// Version before and after ("" = not told).
+    pub from: String,
+    pub to: String,
+}
+
+/// Parse a [`BREW_SERVICE_SERVER_NOTICE`] payload (unknown fields ignored; a version is at most
+/// 32 characters of `A-Z a-z 0-9 . - + _`, anything else is dropped).
+pub fn parse_server_notice(json_data: &str) -> Result<ServerNotice, String> {
+    let v: serde_json::Value = serde_json::from_str(json_data).map_err(|e| e.to_string())?;
+    let num = |k: &str| v.get(k).and_then(|x| x.as_u64()).ok_or(format!("{k} missing"));
+    let update = match v.get("kind").and_then(|k| k.as_str()) {
+        Some("update") => true,
+        Some("restart") => false,
+        other => return Err(format!("unknown kind {other:?}")),
+    };
+    let phase = match v.get("phase").and_then(|p| p.as_str()) {
+        Some("building") => ServerNoticePhase::Building,
+        Some("restarting") => ServerNoticePhase::Restarting,
+        Some("done") => ServerNoticePhase::Done,
+        Some("failed") => ServerNoticePhase::Failed,
+        Some("rolled_back") => ServerNoticePhase::RolledBack,
+        other => return Err(format!("unknown phase {other:?}")),
+    };
+    let version = |k: &str| {
+        let s = v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        let ok = s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'));
+        if ok { s.to_string() } else { String::new() }
+    };
+    Ok(ServerNotice { seq: num("seq")?, started_ms: num("started_ms")?, update, phase, from: version("from"), to: version("to") })
+}
+
 /// Service type the server sends to the station a radio was registered on when it registered on
 /// another station without a handover prepared through the server: `{"issi":2320001}`
 /// (brew-server)

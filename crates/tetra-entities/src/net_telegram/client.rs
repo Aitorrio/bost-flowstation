@@ -35,6 +35,8 @@ pub struct DetectedChat {
 
 pub struct TelegramClient {
     http: reqwest::blocking::Client,
+    /// The Bot API's address; only tests point it elsewhere.
+    base: String,
 }
 
 impl Default for TelegramClient {
@@ -52,16 +54,21 @@ impl TelegramClient {
             .user_agent(USER_AGENT)
             .build()
             .unwrap_or_default();
-        Self { http }
+        Self { http, base: API_BASE.to_string() }
     }
 
-    fn method_url(token: &str, method: &str) -> String {
-        format!("{API_BASE}/bot{token}/{method}")
+    #[cfg(test)]
+    pub(crate) fn with_base(base: &str) -> Self {
+        Self { base: base.to_string(), ..Self::new() }
+    }
+
+    fn method_url(&self, token: &str, method: &str) -> String {
+        format!("{}/bot{token}/{method}", self.base)
     }
 
     /// Validate `token` and return the bot's identity. Err carries a human-readable reason.
     pub fn get_me(&self, token: &str) -> Result<BotInfo, String> {
-        let url = Self::method_url(token, "getMe");
+        let url = self.method_url(token, "getMe");
         let json = self.get_json(&url)?;
         let result = ok_result(&json)?;
         let username = result.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -71,7 +78,7 @@ impl TelegramClient {
     /// List the distinct chats that have recently messaged the bot. Telegram buffers updates
     /// for ~24h when no webhook is set, so the owner messages the bot once, then clicks detect.
     pub fn get_updates(&self, token: &str) -> Result<Vec<DetectedChat>, String> {
-        let url = format!("{}?timeout=0&limit=100", Self::method_url(token, "getUpdates"));
+        let url = format!("{}?timeout=0&limit=100", self.method_url(token, "getUpdates"));
         let json = self.get_json(&url)?;
         let result = ok_result(&json)?;
         let updates = result.as_array().ok_or_else(|| "unexpected getUpdates response".to_string())?;
@@ -93,7 +100,7 @@ impl TelegramClient {
 
     /// Send an HTML-formatted message to `chat_id`. Used for both alerts and the test button.
     pub fn send_message_html(&self, token: &str, chat_id: i64, html: &str) -> Result<(), String> {
-        let url = Self::method_url(token, "sendMessage");
+        let url = self.method_url(token, "sendMessage");
         let body = serde_json::json!({
             "chat_id": chat_id,
             "text": html,
@@ -108,6 +115,39 @@ impl TelegramClient {
             .map_err(|e| format!("request failed: {e}"))?;
         let json: serde_json::Value = resp.json().map_err(|e| format!("read failed: {e}"))?;
         ok_result(&json).map(|_| ())
+    }
+
+    /// Like [`Self::send_message_html`], and returns the new message's id so it can be edited.
+    pub fn send_message_html_id(&self, token: &str, chat_id: i64, html: &str) -> Result<i64, String> {
+        let body = serde_json::json!({
+            "chat_id": chat_id,
+            "text": html,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+        });
+        let result = self.post_json(&self.method_url(token, "sendMessage"), &body)?;
+        result
+            .get("message_id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "no message_id in the answer".to_string())
+    }
+
+    /// Replace the text of a message this bot sent (Bot API `editMessageText`).
+    pub fn edit_message_html(&self, token: &str, chat_id: i64, message_id: i64, html: &str) -> Result<(), String> {
+        let body = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": html,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+        });
+        self.post_json(&self.method_url(token, "editMessageText"), &body).map(|_| ())
+    }
+
+    fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let resp = self.http.post(url).json(body).send().map_err(|e| format!("request failed: {e}"))?;
+        let json: serde_json::Value = resp.json().map_err(|e| format!("read failed: {e}"))?;
+        ok_result(&json)
     }
 
     fn get_json(&self, url: &str) -> Result<serde_json::Value, String> {
@@ -163,7 +203,7 @@ mod tests {
     #[test]
     fn method_url_builds() {
         assert_eq!(
-            TelegramClient::method_url("123:ABC", "getMe"),
+            TelegramClient::new().method_url("123:ABC", "getMe"),
             "https://api.telegram.org/bot123:ABC/getMe"
         );
     }

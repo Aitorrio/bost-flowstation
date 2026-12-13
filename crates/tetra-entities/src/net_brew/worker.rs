@@ -133,6 +133,10 @@ pub enum BrewEvent {
     /// (`SERVICE_MS_MOVED`, only from a server that offered `ms-moved`)
     MsMoved { issi: u32 },
 
+    /// The server is being updated or restarted (`SERVICE_SERVER_NOTICE`, only from a server
+    /// that offered `server-notice`)
+    ServerNotice(ServerNotice),
+
     /// The server stuns or unstuns a radio (`ms-disable`)
     MsDisable { issi: u32, disable: bool },
 
@@ -331,6 +335,10 @@ fn bts_info_message(config: &StackConfig, server_extensions: &[String]) -> Optio
     // Stun / unstun of a radio from the server.
     if server_extensions.iter().any(|e| e == BREW_EXT_MS_DISABLE) {
         capabilities.push(BREW_EXT_MS_DISABLE);
+    }
+    // Told when the server is updated or restarted (Telegram: planned, not an outage).
+    if server_extensions.iter().any(|e| e == BREW_EXT_SERVER_NOTICE) {
+        capabilities.push(BREW_EXT_SERVER_NOTICE);
     }
     // Pre-coded status marked as such in both directions.
     if server_extensions.iter().any(|e| e == BREW_EXT_STATUS_MSG) {
@@ -1548,6 +1556,15 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         self.send_event(BrewEvent::CallHandoffRequest { issi, peer });
                     }
                     Err(e) => tracing::warn!("BrewWorker: malformed call handoff request: {}", e),
+                }
+            }
+            BREW_SERVICE_SERVER_NOTICE if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_SERVER_NOTICE) => {
+                match parse_server_notice(&svc.json_data) {
+                    Ok(notice) => {
+                        tracing::info!("BrewWorker: server notice: {:?}", notice);
+                        self.send_event(BrewEvent::ServerNotice(notice));
+                    }
+                    Err(e) => tracing::warn!("BrewWorker: malformed server notice: {}", e),
                 }
             }
             BREW_SERVICE_MS_MOVED
@@ -2978,6 +2995,48 @@ password = "x"
         let (mut plain, events) = worker_with_events(MockTransport::new().with_brew_extensions(&HANDOVER));
         plain.transport.connect().unwrap();
         plain.handle_incoming_binary(&ms_moved(r#"{"issi":2320001}"#));
+        assert!(events.try_recv().is_err());
+    }
+
+    fn server_notice(json: &str) -> Vec<u8> {
+        let mut msg = vec![BREW_CLASS_SERVICE, BREW_SERVICE_SERVER_NOTICE];
+        msg.extend_from_slice(json.as_bytes());
+        msg.push(0);
+        msg
+    }
+
+    #[test]
+    fn server_notice_is_asked_for_and_taken_only_where_offered() {
+        let offered = vec!["bts-info".to_string(), BREW_EXT_SERVER_NOTICE.to_string()];
+        let info = bts_info_message(&config("").config(), &offered).unwrap();
+        assert_eq!(json_of(&info)["capabilities"], serde_json::json!(["server-notice"]));
+        let plain = bts_info_message(&config("").config(), &["bts-info".to_string()]).unwrap();
+        assert_eq!(json_of(&plain)["capabilities"], serde_json::json!([]));
+
+        let notice = r#"{"seq":1797171701000,"started_ms":1797171700000,"kind":"update","phase":"restarting","from":"2.0.4","to":"2.0.5","later":1}"#;
+        let (mut w, events) = worker_with_events(MockTransport::new().with_brew_extensions(&[BREW_EXT_SERVER_NOTICE]));
+        w.transport.connect().unwrap();
+        w.handle_incoming_binary(&server_notice(notice));
+        match events.try_recv() {
+            Ok(BrewEvent::ServerNotice(n)) => {
+                assert_eq!((n.seq, n.started_ms, n.update), (1_797_171_701_000, 1_797_171_700_000, true));
+                assert_eq!(n.phase, ServerNoticePhase::Restarting);
+                assert_eq!((n.from.as_str(), n.to.as_str()), ("2.0.4", "2.0.5"));
+            }
+            other => panic!("no notice: {other:?}"),
+        }
+        for bad in [r#"{"seq":1,"started_ms":1,"kind":"x","phase":"done"}"#, r#"{"seq":1,"started_ms":1,"kind":"update","phase":"x"}"#, r#"{"kind":"update","phase":"done"}"#, "not json"] {
+            w.handle_incoming_binary(&server_notice(bad));
+            assert!(events.try_recv().is_err(), "malformed {bad} is dropped");
+        }
+        // A version that is not a plain version string is left out, not shown.
+        w.handle_incoming_binary(&server_notice(r#"{"seq":2,"started_ms":1,"kind":"restart","phase":"done","to":"<b>x</b>"}"#));
+        assert!(matches!(events.try_recv(), Ok(BrewEvent::ServerNotice(n)) if n.to.is_empty() && !n.update));
+
+        // A server that did not offer the extension cannot have meant it.
+        let (mut plain, events) = worker_with_events(MockTransport::new().with_brew_extensions(&HANDOVER));
+        plain.transport.connect().unwrap();
+        plain.handle_incoming_binary(&server_notice(notice));
         assert!(events.try_recv().is_err());
     }
 

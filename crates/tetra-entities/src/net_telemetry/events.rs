@@ -317,6 +317,9 @@ pub enum TelemetryEvent {
         #[serde(default)]
         memory_installed_bytes: Option<u64>,
     },
+    /// The Brew server is being updated or restarted (extension `server-notice`). `phase`:
+    /// `net_brew::protocol::ServerNoticePhase`. Stays on the station (Telegram, dashboard); appended last for bitcode variant stability.
+    BrewServerNotice { seq: u64, started_ms: u64, update: bool, phase: u8, from: String, to: String },
 }
 
 /// One scheduler's explicit MCCH role, not an RF-power or packet-occupancy measurement.
