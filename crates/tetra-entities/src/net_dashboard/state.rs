@@ -177,6 +177,9 @@ pub struct DashboardStateInner {
     pub lip_positions: HashMap<u32, LipPosition>,
     pub config_path: String,
     pub brew_online: bool,
+    /// Last planned update or restart the Brew server announced (extension `server-notice`),
+    /// as sent to the page, and when it arrived.
+    pub brew_notice: Option<(serde_json::Value, std::time::Instant)>,
     pub brew_version: u8,
     /// Per-ISSI security flags (authenticated, encrypting). Kept beside `ms_map` because
     /// authentication completes *before* the registration that creates the MS entry.
@@ -384,6 +387,7 @@ impl DashboardStateInner {
             lip_positions: HashMap::new(),
             config_path,
             brew_online: false,
+            brew_notice: None,
             ms_security: HashMap::new(),
             ms_home: HashMap::new(),
             brew_version: 0,

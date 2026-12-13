@@ -19,6 +19,7 @@
 pub mod alerter;
 pub mod client;
 pub mod format;
+pub mod server_notice;
 
 pub use alerter::TelegramAlerter;
 pub use client::{DetectedChat, TelegramClient};

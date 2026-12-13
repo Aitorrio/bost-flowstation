@@ -439,13 +439,19 @@ impl BrewEntity {
                         state.brew_link_up = true;
                     }
                     // Blip shorter than hysteresis: cancel deferred site-trunking announcement.
-                    if self.pending_sysinfo_disconnect_at.take().is_some() {
+                    let blip = self.pending_sysinfo_disconnect_at.take().is_some();
+                    if blip {
                         tracing::info!(
                             "BrewEntity: backhaul restored before hysteresis — keeping system_wide_services"
                         );
                     }
                     self.resync_subscribers();
                     self.set_network_connected(true, server_version);
+                    // SYSINFO did not change during the hysteresis, so nothing was reported: the
+                    // link itself is back, and whoever heard "disconnected" hears that too.
+                    if blip && let Some(ref sink) = self.telemetry_sink {
+                        let _ = sink.send(TelemetryEvent::BrewConnected { connected: true, server_version });
+                    }
                     // After the registrations: the server knows the senders again.
                     self.send_kept_sds();
                     // Soft recovery only after a real prior disconnect (not first boot connect).
@@ -714,6 +720,18 @@ impl BrewEntity {
                 BrewEvent::HandoverRequest(req) => self.handle_handover_request(queue, req),
                 BrewEvent::HandoverResult(res) => self.handle_handover_result(queue, res),
                 BrewEvent::MsMoved { issi } => self.handle_ms_moved(queue, issi),
+                BrewEvent::ServerNotice(n) => {
+                    if let Some(ref sink) = self.telemetry_sink {
+                        let _ = sink.send(TelemetryEvent::BrewServerNotice {
+                            seq: n.seq,
+                            started_ms: n.started_ms,
+                            update: n.update,
+                            phase: n.phase as u8,
+                            from: n.from,
+                            to: n.to,
+                        });
+                    }
+                }
                 BrewEvent::MsDisable { issi, disable } => queue.push_back(SapMsg {
                     sap: Sap::Control,
                     src: TetraEntity::Brew,

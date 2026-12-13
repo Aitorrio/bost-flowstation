@@ -2810,6 +2810,9 @@ impl DashboardServer {
                         s.brew_version = s.brew_version.max(*server_version);
                     }
                 }
+                TelemetryEvent::BrewServerNotice { update, phase, from, to, .. } => {
+                    s.brew_notice = Some((brew_notice_json(*update, *phase, from, to, 0), std::time::Instant::now()));
+                }
                 TelemetryEvent::SdsActivity { source_issi, dest_issi } => {
                     s.push_last_heard(*source_issi, "sds", *dest_issi);
                 }
@@ -3129,6 +3132,12 @@ fn serve_security_generate(stream: PrefixedConn, body: &str) {
 }
 
 
+/// The page's message for a planned update or restart of the Brew server. `phase` as in
+/// `net_brew::protocol::ServerNoticePhase`; `age_secs` lets a page that loads later hide an old one.
+fn brew_notice_json(update: bool, phase: u8, from: &str, to: &str, age_secs: u64) -> serde_json::Value {
+    serde_json::json!({"type":"brew_notice","update":update,"phase":phase,"from":from,"to":to,"age_secs":age_secs})
+}
+
 fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
     let v = match event {
         TelemetryEvent::MsRegistration { issi } => serde_json::json!({"type":"ms_registered","issi":issi}),
@@ -3202,6 +3211,7 @@ fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
         TelemetryEvent::BrewConnected { connected, server_version } => {
             serde_json::json!({"type":"brew_status","connected":connected,"brew_version":server_version})
         }
+        TelemetryEvent::BrewServerNotice { update, phase, from, to, .. } => brew_notice_json(*update, *phase, from, to, 0),
         TelemetryEvent::SdsActivity { source_issi, dest_issi } => {
             serde_json::json!({"type":"last_heard","issi":source_issi,"activity":"sds","dest":dest_issi})
         }
@@ -5393,6 +5403,11 @@ fn handle_ws(
         let last_heard: Vec<_> = s.last_heard.iter().cloned().collect();
         let brew_online = s.brew_online;
         let brew_version = s.brew_version;
+        let brew_notice = s.brew_notice.as_ref().map(|(v, at)| {
+            let mut v = v.clone();
+            v["age_secs"] = serde_json::json!(at.elapsed().as_secs());
+            v
+        });
         let fallback_active = s.fallback_config_active;
         let fallback_reason = s.fallback_config_reason.clone();
         let last_tx_visual = s.last_tx_visual.clone();
@@ -5424,6 +5439,7 @@ fn handle_ws(
             "type": "snapshot", "ms": ms, "calls": calls, "emergencies": emergencies, "log": logs,
             "cell_security": cell_security,
             "brew_online": brew_online, "brew_version": brew_version, "last_heard": last_heard,
+            "brew_notice": brew_notice,
             "fallback_config_active": fallback_active, "fallback_config_reason": fallback_reason,
             "last_tx_visual": last_tx_visual,
             "last_tx_quality": last_tx_quality,
@@ -11124,6 +11140,36 @@ dest_issi = 2632585
             server_version: 0,
         });
         assert_eq!(v(), 1, "reconnect reporting v0 must not downgrade a confirmed v1");
+    }
+
+    /// The menu tile "Brew server update in progress": the page gets each step as it comes,
+    /// and a page that loads later gets the last one with its age.
+    #[test]
+    fn brew_server_notice_reaches_the_page_and_the_snapshot() {
+        let event = TelemetryEvent::BrewServerNotice {
+            seq: 2,
+            started_ms: 1,
+            update: true,
+            phase: 1,
+            from: "2.0.4".to_string(),
+            to: "2.0.5".to_string(),
+        };
+        let msg: serde_json::Value = serde_json::from_str(&event_to_ws_msg(&event).unwrap()).unwrap();
+        assert_eq!(
+            msg,
+            serde_json::json!({"type":"brew_notice","update":true,"phase":1,"from":"2.0.4","to":"2.0.5","age_secs":0})
+        );
+        assert_eq!(super::brew_notice_json(false, 2, "", "", 7)["age_secs"], 7);
+        let server = DashboardServer::new("/tmp/fs_brew_notice_test_config.toml".to_string());
+        assert!(server.state.read().unwrap().brew_notice.is_none());
+        server.handle_telemetry(event);
+        let kept = server.state.read().unwrap().brew_notice.clone().unwrap().0;
+        assert_eq!((kept["phase"].clone(), kept["to"].clone()), (serde_json::json!(1), serde_json::json!("2.0.5")));
+        assert!(crate::net_dashboard::html::DASHBOARD_HTML.contains("case 'brew_notice':") && crate::net_dashboard::html::DASHBOARD_HTML.contains("id=\"srv-notice\""));
+        for lang in ["en", "es"] {
+            let block = crate::net_dashboard::html::DASHBOARD_HTML.split(&format!("\n  {lang}:{{")).nth(1).unwrap();
+            assert!(block[..block.len().min(120_000)].contains("srvn_run:"), "{lang}");
+        }
     }
 
     #[test]

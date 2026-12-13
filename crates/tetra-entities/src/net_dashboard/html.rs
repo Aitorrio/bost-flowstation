@@ -300,6 +300,25 @@ body{
 .update-badge:hover{filter:brightness(1.08);transform:translateY(-1px);}
 #sidebar.collapsed .update-badge{display:none!important;}
 
+/* ── Brew server update / restart in progress (sidebar notice, below the update badge) ── */
+.srv-notice{
+  display:none;
+  margin:6px 12px 2px;
+  padding:8px 11px;
+  background:rgba(245,166,35,0.16);
+  border:1px solid rgba(245,166,35,0.55);
+  color:var(--text);
+  border-radius:8px;
+  font-size:11px;font-weight:700;line-height:1.35;letter-spacing:0.01em;
+  text-align:left;white-space:normal;word-break:break-word;
+}
+.srv-notice.is-ok{background:rgba(0,212,168,0.14);border-color:rgba(0,212,168,0.5);}
+.srv-notice.is-bad{background:rgba(255,92,92,0.14);border-color:rgba(255,92,92,0.55);}
+.srv-notice .srv-notice-ver{display:block;margin-top:2px;font-weight:600;opacity:0.8;font-family:var(--mono);}
+.srv-notice .srv-notice-spin{display:inline-block;margin-right:5px;animation:srvNoticeSpin 1.6s linear infinite;}
+@keyframes srvNoticeSpin{to{transform:rotate(360deg);}}
+#sidebar.collapsed .srv-notice{display:none!important;}
+
 /* ── Callsign (indicativ) shown next to an ISSI ── */
 .callsign{
   display:inline-block;
@@ -4264,6 +4283,7 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
   <div id="update-badge" class="update-badge"
        onclick="showPage('system',document.getElementById('nav-system'))"
        title="Go to System to update"></div>
+  <div id="srv-notice" class="srv-notice" role="status"></div>
 
   <div class="sidebar-nav">
     <!-- MONITOR — live, read-mostly surfaces (ordered by glance-frequency). -->
@@ -8754,6 +8774,7 @@ const LANGS={
     cfg_apply_confirm:'Apply selected Cell × Brew profiles and restart? Current config.toml will be backed up.',
     cfg_need_name:'Enter a profile name.',cfg_need_select:'Select a profile first.',cfg_deleted:'✓ Deleted',cfg_applied:'✓ Applied — restarting…',cfg_applied_live:'✓ Applied live — no restart needed',cfg_needs_restart:'Needs a restart:',cfg_updated:'✓ Profile saved',
 
+    srvn_run:'Brew server update is running',srvn_rst:'Brew server is restarting',srvn_done:'Brew server update finished',srvn_rdone:'Brew server restart finished',srvn_fail:'Brew server update failed',srvn_roll:'Brew server update rolled back',
     update:'Update',update_available:'Update available',update_title:'OTA Update',
     update_confirm:'Pull latest from the {channel} channel (branch {branch}) and rebuild?\nThe service will restart automatically if a new build is needed.',
     ota_channel_title:'OTA channel',
@@ -8928,6 +8949,7 @@ const LANGS={
     confirm_shutdown:'Oprire Bost FlowStation?\nServiciul se va opri și trebuie repornit manual.',
     confirm_logout:'Deconectare?',
     saved:'✓ Salvat — repornire pentru aplicare.',save_fail:'✗ Salvare eșuată',conn_error:'Eroare de conexiune.',
+    srvn_run:'Actualizarea serverului Brew este în curs',srvn_rst:'Serverul Brew repornește',srvn_done:'Actualizarea serverului Brew s-a încheiat',srvn_rdone:'Repornirea serverului Brew s-a încheiat',srvn_fail:'Actualizarea serverului Brew a eșuat',srvn_roll:'Actualizarea serverului Brew a fost anulată',
     update:'Update',update_available:'Actualizare disponibilă',update_title:'Update OTA',
     update_confirm:'Descarcă ultima versiune din ramura bost și recompilează?\nServiciul va reporni automat.',
     cr_enhanced:'Versiune îmbunătățită de Aitor, EA4HBL',
@@ -9115,6 +9137,7 @@ const LANGS={
     confirm_shutdown:'Bost FlowStation herunterfahren?\nDer Dienst wird gestoppt und muss manuell neu gestartet werden.',
     confirm_logout:'Abmelden?',
     saved:'✓ Gespeichert — Neustart zum Anwenden.',save_fail:'✗ Fehler beim Speichern',conn_error:'Verbindungsfehler.',
+    srvn_run:'Brew-Server-Update läuft',srvn_rst:'Brew-Server wird neu gestartet',srvn_done:'Brew-Server-Update abgeschlossen',srvn_rdone:'Brew-Server-Neustart abgeschlossen',srvn_fail:'Brew-Server-Update fehlgeschlagen',srvn_roll:'Brew-Server-Update zurückgerollt',
     update:'Update',update_available:'Update verfügbar',update_title:'OTA-Update',
     update_confirm:'Neueste Version vom bost-Branch holen und neu bauen?\nDer Dienst startet automatisch neu.',
     cr_enhanced:'Verbesserte Version von Aitor, EA4HBL',
@@ -9499,6 +9522,7 @@ const LANGS={
     cfg_help_brew_lip:'Reenvía cada informe LIP UL a Brew hacia el ISSI de abajo, digan lo que digan las radios como destino.',
     cfg_help_brew_lip_issi:'ISSI de destino en Brew para LIP capturado (1–16777215).',
     cfg_brew_sds:'Reenvío SDS',cfg_brew_rssi:'Exportar RSSI',cfg_brew_lip:'Reenvío de LIP',cfg_brew_lip_issi:'ISSI de destino de LIP a través de Brew',
+    srvn_run:'Actualización del servidor Brew en curso',srvn_rst:'El servidor Brew se está reiniciando',srvn_done:'Actualización del servidor Brew terminada',srvn_rdone:'Reinicio del servidor Brew terminado',srvn_fail:'La actualización del servidor Brew ha fallado',srvn_roll:'Actualización del servidor Brew revertida',
     update:'Actualizar',update_available:'Actualización disponible',update_title:'Actualización OTA',
     update_confirm:'¿Obtener lo último del canal {channel} (rama {branch}) y recompilar?\nEl servicio se reiniciará automáticamente si hace falta una build nueva.',
     ota_channel_title:'Canal OTA',
@@ -9627,6 +9651,7 @@ const LANGS={
     confirm_shutdown:'Leállítja a Bost FlowStation-t?\nA szolgáltatást kézzel kell újraindítani.',
     confirm_logout:'Kijelentkezik?',
     saved:'✓ Mentve — újraindítás szükséges az alkalmazáshoz.',save_fail:'✗ Mentési hiba',conn_error:'Kapcsolódási hiba.',
+    srvn_run:'A Brew szerver frissítése folyamatban',srvn_rst:'A Brew szerver újraindul',srvn_done:'A Brew szerver frissítése befejeződött',srvn_rdone:'A Brew szerver újraindítása befejeződött',srvn_fail:'A Brew szerver frissítése nem sikerült',srvn_roll:'A Brew szerver frissítése visszavonva',
     update:'Frissítés',update_available:'Elérhető frissítés',update_title:'OTA frissítés',
     update_confirm:'Letölti a legújabb verziót a bost ágból és újraépíti?\nA szolgáltatás automatikusan újraindul.',
     cr_enhanced:'Fejlesztett verzió: Aitor, EA4HBL',
@@ -9719,6 +9744,7 @@ const LANGS={
     confirm_shutdown:'确定关闭 Bost FlowStation？\n服务将停止，需要手动重启。',
     confirm_logout:'确定注销吗？',
     saved:'✓ 已保存 — 重启后生效',save_fail:'✗ 保存失败',conn_error:'连接错误',
+    srvn_run:'Brew 服务器正在更新',srvn_rst:'Brew 服务器正在重启',srvn_done:'Brew 服务器更新完成',srvn_rdone:'Brew 服务器重启完成',srvn_fail:'Brew 服务器更新失败',srvn_roll:'Brew 服务器更新已回滚',
     update:'更新',update_available:'有可用更新',update_title:'OTA 在线更新',
     update_confirm:'是否从 bost 分支拉取最新代码并重新构建？\n服务将自动重启。',
     cr_enhanced:'改进版本：Aitor, EA4HBL',
@@ -10495,6 +10521,12 @@ const LANGS={
     "cfg_applied": "✓ Aplicado — a reiniciar…",
     "cfg_updated": "✓ Perfil guardado",
     "update": "Atualizar",
+    "srvn_run": "Atualização do servidor Brew em curso",
+    "srvn_rst": "O servidor Brew está a reiniciar",
+    "srvn_done": "Atualização do servidor Brew concluída",
+    "srvn_rdone": "Reinício do servidor Brew concluído",
+    "srvn_fail": "A atualização do servidor Brew falhou",
+    "srvn_roll": "Atualização do servidor Brew revertida",
     "update_available": "Atualização disponível",
     "update_title": "Atualização OTA",
     "update_confirm": "Obter a versão mais recente do canal {channel} (branch {branch}) e recompilar?\nO serviço reiniciará automaticamente se for necessária uma nova compilação.",
@@ -11781,6 +11813,12 @@ const LANGS={
     "cfg_applied": "✓ Appliqué — redémarrage…",
     "cfg_updated": "✓ Profil enregistré",
     "update": "Mettre à jour",
+    "srvn_run": "Mise à jour du serveur Brew en cours",
+    "srvn_rst": "Le serveur Brew redémarre",
+    "srvn_done": "Mise à jour du serveur Brew terminée",
+    "srvn_rdone": "Redémarrage du serveur Brew terminé",
+    "srvn_fail": "Échec de la mise à jour du serveur Brew",
+    "srvn_roll": "Mise à jour du serveur Brew annulée",
     "update_available": "Mise à jour disponible",
     "update_title": "Mise à jour OTA",
     "update_confirm": "Récupérer la dernière version du canal {channel} (branche {branch}) et recompiler ?\nLe service redémarrera automatiquement si une nouvelle compilation est nécessaire.",
@@ -12693,6 +12731,7 @@ function showPage(name,el){
     // Avoid a fresh GitHub stampede on every System visit — badge uses cache ≤90s.
     if(!otaLastCheck||otaLastCheck.check_failed)checkUpdate();
     else applyUpdateCheckUi(otaLastCheck);
+    if(brewNotice)setBrewNotice({...brewNotice,age_secs:Math.round((Date.now()-brewNotice.at)/1000)});
   }
   else if(sysAutoRefreshTimer){clearInterval(sysAutoRefreshTimer);sysAutoRefreshTimer=null;const cb=document.getElementById('sys-autorefresh');if(cb)cb.checked=false;}
   if(name==='network')networkRefresh();
@@ -15260,6 +15299,7 @@ function handleMsg(msg){
       });
       if(msg.log&&msg.log.length){document.getElementById('log-container').innerHTML='';msg.log.forEach(e=>appendLog(e));}
       setBrewStatus(!!msg.brew_online,Math.max(1,msg.brew_version||0));
+      setBrewNotice(msg.brew_notice||null);
       state.secByIssi={};(msg.ms||[]).forEach(m=>{state.secByIssi[m.issi]={authenticated:!!m.authenticated,encrypting:!!m.encrypting};});
       state.homeByIssi={};(msg.ms||[]).forEach(m=>{if(m.home)state.homeByIssi[m.issi]=m.home;});
       setCellSecurity(msg.cell_security||null);
@@ -15277,6 +15317,8 @@ function handleMsg(msg){
       renderAll();renderEmergencyBanner();refreshCallsigns();break;
     case 'brew_status':
       setBrewStatus(!!msg.connected,Math.max(1,msg.brew_version||0));break;
+    case 'brew_notice':
+      setBrewNotice(msg);break;
     case 'ms_registered':
       // Defaults include selected_group:null so a re-register event doesn't strip the
       // property off an existing entry (Object.assign with a defaults object that omits the
@@ -20647,7 +20689,7 @@ function roamRenderBrew(){
   if(!b.configured){el.innerHTML=escHtml(t('roam_brew_off'))+fleetRow();return;}
   const wasOpen=!!el.querySelector('details[open]');
   const on=b.extensions.filter(x=>x.offered).length;
-  const cat={'fleet-control':'roam_feat_fleet','bts-info':'roam_feat_roam','handover-v1':'roam_feat_roam','ms-cell':'roam_feat_roam','ms-moved':'roam_feat_roam','ms-reselection':'roam_feat_roam','call-restore':'roam_feat_calls','call-handoff':'roam_feat_calls','cell-directory':'roam_feat_cells','group-access':'roam_feat_groups','group-sds':'roam_feat_groups','dgna-report':'roam_feat_groups','issi-check':'roam_feat_net','mni':'roam_feat_net','sds-time':'roam_feat_other','emergency-end':'roam_feat_other','status-msg':'roam_feat_other','ms-disable':'roam_feat_other'};
+  const cat={'fleet-control':'roam_feat_fleet','bts-info':'roam_feat_roam','handover-v1':'roam_feat_roam','ms-cell':'roam_feat_roam','ms-moved':'roam_feat_roam','ms-reselection':'roam_feat_roam','call-restore':'roam_feat_calls','call-handoff':'roam_feat_calls','cell-directory':'roam_feat_cells','group-access':'roam_feat_groups','group-sds':'roam_feat_groups','dgna-report':'roam_feat_groups','issi-check':'roam_feat_net','mni':'roam_feat_net','sds-time':'roam_feat_other','emergency-end':'roam_feat_other','status-msg':'roam_feat_other','ms-disable':'roam_feat_other','server-notice':'roam_feat_other'};
   const order=['roam_feat_fleet','roam_feat_roam','roam_feat_calls','roam_feat_cells','roam_feat_groups','roam_feat_net','roam_feat_other'];
   const ext=order.map(k=>{
     const xs=b.extensions.filter(x=>(cat[x.name]||'roam_feat_other')===k);
@@ -23048,6 +23090,36 @@ window.addEventListener('resize', () => {
 // Best-effort: query GitHub for the latest OTA tip once at boot (and when System
 // is opened). If a newer version exists, show the sidebar glance badge + System
 // banner and highlight the Update button. Failures are silent.
+// The Brew server announced an update or a restart of itself (extension server-notice): a tile
+// in the menu while it runs (15 minutes at most), and for one minute its result. phase: 0 building, 1 restarting,
+// 2 done, 3 failed, 4 rolled back.
+let brewNotice=null,brewNoticeTimer=null;
+function setBrewNotice(n){
+  const el=document.getElementById('srv-notice');
+  if(brewNoticeTimer){clearTimeout(brewNoticeTimer);brewNoticeTimer=null;}
+  brewNotice=n?{...n,at:Date.now()-(n.age_secs||0)*1000}:null;
+  if(!el)return;
+  const hide=()=>{brewNotice=null;el.style.display='none';};
+  if(!brewNotice)return hide();
+  const running=n.phase===0||n.phase===1;
+  const left=(running?900:60)*1000-(Date.now()-brewNotice.at);
+  if(left<=0)return hide();
+  const key=n.phase===0?'srvn_run':n.phase===1?(n.update?'srvn_run':'srvn_rst'):n.phase===2?(n.update?'srvn_done':'srvn_rdone'):n.phase===3?'srvn_fail':'srvn_roll';
+  el.classList.toggle('is-ok',n.phase===2);
+  el.classList.toggle('is-bad',n.phase===3||n.phase===4);
+  el.textContent='';
+  if(running){const sp=document.createElement('span');sp.className='srv-notice-spin';sp.textContent='⟳';el.appendChild(sp);}
+  el.appendChild(document.createTextNode((n.phase===2?'✓ ':'')+t(key)));
+  if(n.update&&n.to&&n.from!==n.to){
+    const v=document.createElement('span');v.className='srv-notice-ver';
+    v.textContent=(n.from?n.from+' → ':'')+n.to;el.appendChild(v);
+  }
+  if(n.phase===1&&n.update){
+    const v=document.createElement('span');v.className='srv-notice-ver';v.textContent=t('srvn_rst');el.appendChild(v);
+  }
+  el.style.display='block';
+  brewNoticeTimer=setTimeout(hide,left);
+}
 let otaChannelCache={channel:'installed',branch:'main'};
 let otaLastCheck=null;
 function applyUpdateCheckUi(d){
