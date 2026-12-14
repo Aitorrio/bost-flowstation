@@ -4311,6 +4311,9 @@ fn handle_connection(
         let mut s = stream;
         drain_http_headers(&mut s);
         let _ = crate::net_dashboard::profiles::ensure_seeded(&config_path);
+        if let Err(e) = crate::net_dashboard::profiles::sync_active_with_live(&config_path) {
+            tracing::warn!("Dashboard: active profiles not synced with the live config: {}", e);
+        }
         let active = crate::net_dashboard::profiles::read_active(&config_path);
         let mut v = serde_json::to_value(&active).unwrap_or_else(|_| serde_json::json!({}));
         if let Some(obj) = v.as_object_mut() {
@@ -4391,6 +4394,7 @@ fn handle_connection(
     } else if let Some(name) = profile_path_name(&req_line, "GET /api/profiles/cell/") {
         let mut s = stream;
         drain_http_headers(&mut s);
+        let _ = crate::net_dashboard::profiles::sync_active_with_live(&config_path);
         match crate::net_dashboard::profiles::get_cell_profile(&config_path, &name) {
             Ok(v) => http_json_response(s, 200, &v.to_string()),
             Err(e) => http_response(s, 404, &e),
@@ -4398,6 +4402,7 @@ fn handle_connection(
     } else if let Some(name) = profile_path_name(&req_line, "GET /api/profiles/brew/") {
         let mut s = stream;
         drain_http_headers(&mut s);
+        let _ = crate::net_dashboard::profiles::sync_active_with_live(&config_path);
         match crate::net_dashboard::profiles::get_brew_profile(&config_path, &name, true) {
             Ok(v) => http_json_response(s, 200, &v.to_string()),
             Err(e) => http_response(s, 404, &e),
