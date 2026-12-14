@@ -400,6 +400,20 @@ A radio whose home network (MCC/MNC) differs from the cell's can register here b
 
 Whether a radio migrates or attaches with an identity of its own in the other network is set in the radio, per network: with "ITSI attach" it registers as a radio of that network (on a `via` cell the brew-server sends it there, e.g. to TetraPack); with "Migration" it keeps its home network and gets a (V)ASSI here. On a Motorola MTP6650 this is *Netzwerke → Registrierungsmethode* per network plus *Grundfunktionen → Migration*; details in [`Docs/networks.md`](Docs/networks.md) ("Radio configuration").
 
+## RX alignment: levels in dBm and as S value
+
+> **Status:** tested and in use on our network since 3 December 2026.
+
+A measuring table per cell turns the receiver's dBFS into dBm at the RX input. On the RF page, card **RX alignment (dBm)**: feed a continuous TETRA test signal of a known level into the RX input of the SDR (transmitter on a dummy load), enter the level and press *Take over*; repeat in 1 dB steps. From two points on, the radio list shows each radio's level in dBm and as S value (IARU Region 1, S9 = -93 dBm), values outside the measured range marked with ≈. A table remembers the receive settings it was measured with and is not used once they change; a correction for a cable or filter in front of the SDR can be entered. Tables can be exported and imported as CSV. A brew-server that offers the `rssi-dbm` extension (2.0.6 or newer) gets the level in dBm too and shows it in its radio list, call log and coverage map. Details: [`Docs/rssi-reference.md`](Docs/rssi-reference.md).
+
+<p align="center">
+  <img src="Docs/screenshots/14-rx-alignment.png" alt="RF page — RX alignment (dBm): measuring table with live level" width="720"/>
+</p>
+
+<p align="center">
+  <img src="Docs/screenshots/15-radios-dbm.png" alt="Radio list — signal in dBm and S value" width="720"/>
+</p>
+
 ## Fleet Control: managed from the Brew server *(new in v0.5.11)*
 
 With a brew-server that offers Fleet Control, the station can be managed from the server over the existing control channel (`[command]`, WebSocket, works behind NAT, no new port). Nothing changes until the station's own administrator turns it on: Infrastructure page, Brew line → **Fleet Control** ("Station management by SwMI (BrewServer)"), default off, stored as `[command] fleet_control = true`. Switching it off asks twice and the server logs it for its admins and fleet managers.

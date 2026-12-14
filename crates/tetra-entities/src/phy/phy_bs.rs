@@ -55,6 +55,49 @@ fn may_warn(next: &mut std::time::Instant) -> bool {
     }
 }
 
+/// What stands for the receive settings of a cell's SDR for the RX alignment table: the uplink
+/// frequency, the device, the receive antenna, the receive gains and the sample rate.
+fn rx_ref(sdr: Option<&tetra_config::bluestation::CfgSoapySdr>) -> u32 {
+    let Some(s) = sdr else {
+        return 0;
+    };
+    let mut gains: Vec<String> = s.rx_gains.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    gains.sort();
+    let mut parts = vec![
+        format!("{}", s.ul_freq),
+        format!("{:?}", s.rx_center_freq),
+        format!("{:?}", s.device),
+        format!("{:?}", s.rx_ant),
+        format!("{:?}", s.fs),
+        format!("{:?}", s.rx_ch),
+    ];
+    parts.extend(gains);
+    tetra_core::rx_level::rx_ref_of(&parts)
+}
+
+/// The same settings in words, for the operator of the RX alignment (`tetra_core::rx_level`).
+fn rx_desc(sdr: Option<&tetra_config::bluestation::CfgSoapySdr>) -> String {
+    let Some(s) = sdr else {
+        return String::new();
+    };
+    let mut gains: Vec<String> = s.rx_gains.iter().map(|(k, v)| format!("{k} {v} dB")).collect();
+    gains.sort();
+    let mut parts = vec![format!("uplink {:.4} MHz", s.ul_freq / 1e6)];
+    if !gains.is_empty() {
+        parts.push(format!("RX gain {}", gains.join(" / ")));
+    }
+    if let Some(a) = &s.rx_ant {
+        parts.push(format!("antenna {a}"));
+    }
+    if let Some(fs) = s.fs {
+        parts.push(format!("sample rate {:.0} kHz", fs / 1e3));
+    }
+    if let Some(d) = &s.device {
+        parts.push(format!("device {d}"));
+    }
+    parts.join(" · ")
+}
+
 impl<D: RxTxDev> PhyBs<D> {
     pub fn new(config: SharedConfig, rxtxdev: D) -> Self {
         let c = &config.config().phy_io;
@@ -318,8 +361,22 @@ impl<D: RxTxDev> PhyBs<D> {
             }
         };
 
+        // The uplink slot just received: its level on the main carrier is what the cell receives
+        // right now, for the RX alignment (`tetra_core::rx_level`).
+        let (rxl_cell, main_carrier) = {
+            let c = self.config.config();
+            if self.tick % 1024 == 1 {
+                // About every 14 s: the receive settings a measuring table belongs to.
+                tetra_core::rx_level::set_rx_ref(c.cell_id.0, rx_ref(c.phy_io.soapysdr.as_ref()));
+                tetra_core::rx_level::set_rx_desc(c.cell_id.0, rx_desc(c.phy_io.soapysdr.as_ref()));
+            }
+            (c.cell_id.0, c.cell.main_carrier)
+        };
         for rx_slot in rx {
             if let Some(rx_slot) = rx_slot {
+                if rx_slot.carrier_num == main_carrier {
+                    tetra_core::rx_level::note_slot(rxl_cell, rx_slot.slot.rssi_dbfs);
+                }
                 let mut slot_sent = false;
                 if rx_slot.slot.train_type != TrainingSequence::NotFound {
                     tracing::debug!(ts=%self.dltime, carrier=rx_slot.carrier_num, "rx_tpsap_prim got {:?} in fullslot", rx_slot.slot.train_type);
@@ -388,5 +445,54 @@ impl<D: RxTxDev + Send + 'static> TetraEntityTrait for PhyBs<D> {
         self.dltime = ts;
         let _ = &self.config;
         let _ = &self.ul_input_file;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rx_ref;
+    use std::collections::HashMap;
+    use tetra_config::bluestation::CfgSoapySdr;
+
+    fn sdr() -> CfgSoapySdr {
+        CfgSoapySdr {
+            ul_freq: 433_200_000.0,
+            dl_freq: 438_200_000.0,
+            rx_center_freq: None,
+            tx_center_freq: None,
+            ppm_err: 0.0,
+            device: Some("plutosdr".into()),
+            rx_ant: None,
+            tx_ant: None,
+            rx_gains: HashMap::from([("PGA".to_string(), 40.0), ("LNA".to_string(), 10.0)]),
+            tx_gains: HashMap::from([("PGA".to_string(), 80.0)]),
+            fs: None,
+            rx_ch: None,
+            tx_ch: None,
+        }
+    }
+
+    /// A measuring table stops applying when this number changes: it follows what the received
+    /// level depends on, and nothing else.
+    #[test]
+    fn rx_ref_follows_the_receive_settings_only() {
+        let base = rx_ref(Some(&sdr()));
+        assert_ne!(base, 0);
+        assert_eq!(base, rx_ref(Some(&sdr())), "the same settings, the same number (gain order does not matter)");
+        let mut s = sdr();
+        s.rx_gains.insert("PGA".into(), 45.0);
+        assert_ne!(rx_ref(Some(&s)), base, "another receive gain");
+        let mut s = sdr();
+        s.ul_freq += 25_000.0;
+        assert_ne!(rx_ref(Some(&s)), base, "another uplink frequency");
+        let mut s = sdr();
+        s.rx_ant = Some("RX2".into());
+        assert_ne!(rx_ref(Some(&s)), base, "another receive antenna");
+        let mut s = sdr();
+        s.tx_gains.insert("PGA".into(), 60.0);
+        s.dl_freq += 25_000.0;
+        s.tx_ant = Some("TX1".into());
+        assert_eq!(rx_ref(Some(&s)), base, "transmit settings do not count");
+        assert_eq!(rx_ref(None), 0, "no SDR configured");
     }
 }

@@ -2227,6 +2227,7 @@ impl DashboardServer {
     }
 
     pub fn start(&mut self, bind: &str, http_port: u16, https_port: u16) {
+        crate::net_dashboard::rx_level::load(&self.config_path);
         // Fleet Control may start the same OTA as the Update button (`ota_remote`).
         crate::net_dashboard::ota_remote::register(
             self.config_path.clone(),
@@ -4601,6 +4602,16 @@ fn handle_connection(
     } else if req_line.contains("POST /api/fleet-control") {
         let (inner, body_str) = read_post_body(stream);
         serve_fleet_control(inner, &config_path, shared_config.as_ref(), &body_str);
+    } else if req_line.contains("GET /api/rf/rx-level") {
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        http_json_response(s, 200, &crate::net_dashboard::rx_level::state_json().to_string());
+    } else if req_line.contains("POST /api/rf/rx-level") {
+        let (inner, body_str) = read_post_body(stream);
+        match crate::net_dashboard::rx_level::change(&body_str) {
+            Ok(v) => http_json_response(inner, 200, &v.to_string()),
+            Err(e) => http_response(inner, 400, &e),
+        }
     } else if req_line.contains("GET /api/rf/calibration") {
         let mut s = stream;
         drain_http_headers(&mut s);
