@@ -114,6 +114,21 @@ pub fn ensure_seeded(config_path: &str) -> Result<(), String> {
     let toml_txt = fs::read_to_string(config_path).map_err(|e| e.to_string())?;
     let table: toml::Table = toml::from_str(&toml_txt).map_err(|e| format!("parse config: {e}"))?;
 
+    save_json_profile(&cell, "Default", &cell_profile_from_table(&table))?;
+
+    let mut active = ActiveProfiles::default();
+    if let Some(brew_val) = table.get("brew") {
+        let name = default_brew_profile_name(brew_val);
+        save_json_profile(&brew, &name, &brew_profile_from_toml(brew_val))?;
+        active.brew = Some(name);
+    }
+    write_active(config_path, &active)?;
+    Ok(())
+}
+
+/// The Cell profile part of a live config: RF + network/cell identity, Cell-bound access
+/// control and restart recovery, plus `config_version` / `stack_mode`.
+fn cell_profile_from_table(table: &toml::Table) -> JsonValue {
     let mut cell_json = Map::new();
     for key in ["phy_io", "net_info", "cell_info"] {
         if let Some(v) = table.get(key) {
@@ -136,36 +151,104 @@ pub fn ensure_seeded(config_path: &str) -> Result<(), String> {
     if let Some(v) = table.get("stack_mode") {
         cell_json.insert("stack_mode".into(), toml_to_json(v));
     }
-
-    save_json_profile(&cell, "Default", &JsonValue::Object(cell_json))?;
-
-    let mut active = ActiveProfiles::default();
-    if let Some(brew_val) = table.get("brew") {
-        let mut brew_obj = match toml_to_json(brew_val) {
-            JsonValue::Object(m) => m,
-            other => {
-                let mut m = Map::new();
-                m.insert("value".into(), other);
-                m
-            }
-        };
-        // Prefer a friendly default name from host when present.
-        let name = brew_obj
-            .get("host")
-            .and_then(|h| h.as_str())
-            .map(|h| format!("Brew {h}"))
-            .unwrap_or_else(|| "Default Brew".to_string());
-        let name = sanitize_name(&name).unwrap_or_else(|_| "Default Brew".into());
-        if let Some(JsonValue::String(p)) = brew_obj.get("password").cloned() {
-            if p.is_empty() {
-                brew_obj.insert("password".into(), JsonValue::String(String::new()));
-            }
-        }
-        save_json_profile(&brew, &name, &JsonValue::Object(brew_obj))?;
-        active.brew = Some(name);
+    if let Some(ci) = cell_json.get_mut("cell_info") {
+        strip_sds_command_control_json(ci);
     }
-    write_active(config_path, &active)?;
-    Ok(())
+    JsonValue::Object(cell_json)
+}
+
+/// A friendly Brew profile name for a live `[brew]` section ("Brew <host>").
+fn default_brew_profile_name(brew_val: &TomlValue) -> String {
+    let name = brew_val
+        .get("host")
+        .and_then(|h| h.as_str())
+        .map(|h| format!("Brew {h}"))
+        .unwrap_or_else(|| "Default Brew".to_string());
+    sanitize_name(&name).unwrap_or_else(|_| "Default Brew".into())
+}
+
+fn brew_profile_from_toml(brew_val: &TomlValue) -> JsonValue {
+    match toml_to_json(brew_val) {
+        JsonValue::Object(m) => JsonValue::Object(m),
+        other => {
+            let mut m = Map::new();
+            m.insert("value".into(), other);
+            JsonValue::Object(m)
+        }
+    }
+}
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Keep the active profiles in step with the live config.
+///
+/// The Default Cell profile is seeded once, often from the installer's first-boot config
+/// (backend None, placeholder frequencies and network code), and Setup, the Config forms, the
+/// raw editor, the Security page or a hand edit change only `config.toml`. "Apply & Restart"
+/// with that stale active profile then put the first-boot values back. So when `config.toml`
+/// was written after the active Cell profile, the profile is taken from the live config again;
+/// a profile saved after the config (edited on its sheet, not applied yet) is kept. The same
+/// for the Brew selection when the config was written after `active.json`. Returns whether
+/// anything was updated.
+pub fn sync_active_with_live(config_path: &str) -> Result<bool, String> {
+    let Some(cfg_time) = modified(Path::new(config_path)) else {
+        return Ok(false);
+    };
+    let toml_txt = fs::read_to_string(config_path).map_err(|e| e.to_string())?;
+    let table: toml::Table = toml::from_str(&toml_txt).map_err(|e| format!("parse config: {e}"))?;
+    let mut active: ActiveProfiles = fs::read_to_string(active_path(config_path))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut changed = false;
+
+    let cell_name = sanitize_name(&active.cell)?;
+    let cell_file = profile_file(&cell_dir(config_path), &cell_name);
+    if modified(&cell_file).is_none_or(|t| cfg_time > t) {
+        let live = cell_profile_from_table(&table);
+        let stored: Option<JsonValue> = fs::read_to_string(&cell_file).ok().and_then(|s| serde_json::from_str(&s).ok());
+        if stored.as_ref() != Some(&live) {
+            save_json_profile(&cell_dir(config_path), &cell_name, &live)?;
+            changed = true;
+        }
+    }
+
+    let active_time = modified(&active_path(config_path));
+    if !networks_managed(&table) && active_time.is_none_or(|t| cfg_time > t) {
+        let lst_on = table
+            .get("lst_dispatch")
+            .and_then(|l| l.get("enabled"))
+            .and_then(|e| e.as_bool())
+            .unwrap_or(false);
+        let brew_pick = match table.get("brew") {
+            Some(brew_val) => {
+                let name = match active.brew.as_deref() {
+                    Some(n) if n != LST_DISPATCH_PROFILE => sanitize_name(n)?,
+                    _ => default_brew_profile_name(brew_val),
+                };
+                let file = profile_file(&brew_dir(config_path), &name);
+                if modified(&file).is_none_or(|t| cfg_time > t) {
+                    let live = brew_profile_from_toml(brew_val);
+                    let stored: Option<JsonValue> = fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok());
+                    if stored.as_ref() != Some(&live) {
+                        save_json_profile(&brew_dir(config_path), &name, &live)?;
+                        changed = true;
+                    }
+                }
+                Some(name)
+            }
+            None if lst_on => Some(LST_DISPATCH_PROFILE.to_string()),
+            None => None,
+        };
+        if active.brew != brew_pick {
+            active.brew = brew_pick;
+            write_active(config_path, &active)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 fn save_json_profile(dir: &Path, name: &str, value: &JsonValue) -> Result<(), String> {
@@ -216,6 +299,7 @@ fn list_names(dir: &Path) -> Vec<String> {
 
 pub fn list_cell_profiles(config_path: &str) -> Result<Vec<ProfileListItem>, String> {
     let _ = ensure_seeded(config_path);
+    let _ = sync_active_with_live(config_path);
     let active = read_active(config_path);
     Ok(list_names(&cell_dir(config_path))
         .into_iter()
@@ -228,6 +312,7 @@ pub fn list_cell_profiles(config_path: &str) -> Result<Vec<ProfileListItem>, Str
 
 pub fn list_brew_profiles(config_path: &str) -> Result<Vec<ProfileListItem>, String> {
     let _ = ensure_seeded(config_path);
+    let _ = sync_active_with_live(config_path);
     let active = read_active(config_path);
     Ok(list_names(&brew_dir(config_path))
         .into_iter()
@@ -864,6 +949,10 @@ pub fn networks_managed_at(config_path: &str) -> bool {
 /// - `Some("__lst_dispatch__")` → LST Dispatch (remove `[brew]`, enable `[lst_dispatch]`)
 /// - `Some(name)` → named Brew profile (remove `[lst_dispatch]`, set `[brew]`)
 pub fn apply_profiles(config_path: &str, cell_name: &str, brew_name: Option<&str>) -> Result<(), String> {
+    // A live config newer than the active profile is the truth: re-applying the active profile
+    // must not put older values back, and switching away from it keeps it as it was live.
+    let _ = ensure_seeded(config_path);
+    sync_active_with_live(config_path)?;
     let cell = get_cell_profile(config_path, cell_name)?;
     let current = fs::read_to_string(config_path).map_err(|e| e.to_string())?;
     let mut table: toml::Table = toml::from_str(&current).map_err(|e| format!("parse config: {e}"))?;
@@ -1700,6 +1789,139 @@ password = "secret"
         let (carrier, rx) = auto_main_carrier_rx(438_025_000.0, 5_000_000.0, 0.0, 4, false).unwrap();
         assert_eq!(carrier, 1521);
         assert_eq!(rx, 433_025_000.0);
+    }
+
+    /// The installer's first-boot config (`contrib/install/install-bost.sh`).
+    const FIRST_BOOT_TOML: &str = r#"
+config_version = "0.6"
+stack_mode = "Bs"
+service_name = "bluestation-bs"
+
+[phy_io]
+backend = "None"
+
+[phy_io.soapysdr]
+tx_freq = 438025000.0
+rx_freq = 433025000.0
+
+[net_info]
+mcc = 204
+mnc = 1337
+
+[cell_info]
+freq_band = 4
+main_carrier = 1521
+duplex_spacing = 4
+freq_offset = 0
+reverse_operation = false
+location_area = 2
+colour_code = 1
+local_ssi_ranges = [[0, 90]]
+system_wide_services = true
+voice_service = true
+"#;
+
+    /// The station after Setup: real RF, network code and a Brew link.
+    fn set_up_toml() -> String {
+        minimal_toml()
+            .replace("mcc = 204", "mcc = 901")
+            .replace("mnc = 1337", "mnc = 9999")
+            .replace("main_carrier = 1521", "main_carrier = 1569")
+            .replace("tx_freq = 438025000.0", "tx_freq = 439225000.0")
+            .replace("rx_freq = 433025000.0", "rx_freq = 434225000.0")
+    }
+
+    /// Wait so the next write gets a later modification time than the previous one.
+    fn tick() {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+
+    /// Seeded on the first-boot config, then set up: "Apply & Restart" with the (stale) Default
+    /// profile kept putting backend None, 204/1337 and carrier 1521 back (Isaac, 2026-12-12/14).
+    #[test]
+    fn apply_after_setup_keeps_the_live_values() {
+        let dir = tempfile_dir();
+        let cfg = dir.join("config.toml");
+        let path = cfg.to_str().unwrap();
+        fs::write(&cfg, FIRST_BOOT_TOML).unwrap();
+        ensure_seeded(path).unwrap();
+        tick();
+        validate_and_write_toml(path, &set_up_toml()).unwrap();
+
+        apply_profiles(path, "Default", None).unwrap();
+        let t: toml::Table = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(t["phy_io"]["backend"].as_str(), Some("SoapySdr"));
+        assert_eq!(t["net_info"]["mcc"].as_integer(), Some(901));
+        assert_eq!(t["net_info"]["mnc"].as_integer(), Some(9999));
+        assert_eq!(t["cell_info"]["main_carrier"].as_integer(), Some(1569));
+    }
+
+    /// What the dashboard shows after Setup: the active Brew is the live link, not Offline, so
+    /// "Apply & Restart" with the shown selection keeps it.
+    #[test]
+    fn sync_after_setup_selects_the_live_brew() {
+        let dir = tempfile_dir();
+        let cfg = dir.join("config.toml");
+        let path = cfg.to_str().unwrap();
+        fs::write(&cfg, FIRST_BOOT_TOML).unwrap();
+        ensure_seeded(path).unwrap();
+        assert!(read_active(path).brew.is_none());
+        tick();
+        validate_and_write_toml(path, &set_up_toml()).unwrap();
+
+        assert!(sync_active_with_live(path).unwrap());
+        let active = read_active(path);
+        assert_eq!(active.brew.as_deref(), Some("Brew core.example"));
+        let cell = get_cell_profile(path, "Default").unwrap();
+        assert_eq!(cell["phy_io"]["backend"].as_str(), Some("SoapySdr"));
+        // Nothing new since: a second sync changes nothing.
+        assert!(!sync_active_with_live(path).unwrap());
+
+        apply_profiles(path, &active.cell, active.brew.as_deref()).unwrap();
+        let t: toml::Table = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(t["brew"]["host"].as_str(), Some("core.example"));
+        assert_eq!(t["brew"]["password"].as_str(), Some("secret"));
+        assert_eq!(t["cell_info"]["main_carrier"].as_integer(), Some(1569));
+    }
+
+    /// A profile edited on its sheet after the last config write is still what Apply applies.
+    #[test]
+    fn apply_uses_a_profile_edited_after_the_config() {
+        let dir = tempfile_dir();
+        let cfg = dir.join("config.toml");
+        let path = cfg.to_str().unwrap();
+        fs::write(&cfg, set_up_toml()).unwrap();
+        ensure_seeded(path).unwrap();
+        tick();
+        let mut cell = get_cell_profile(path, "Default").unwrap();
+        cell["cell_info"]["main_carrier"] = JsonValue::from(1570);
+        cell["phy_io"]["soapysdr"]["tx_freq"] = JsonValue::from(439_250_000.0);
+        cell["phy_io"]["soapysdr"]["rx_freq"] = JsonValue::from(434_250_000.0);
+        put_cell_profile(path, "Default", &cell).unwrap();
+
+        apply_profiles(path, "Default", read_active(path).brew.as_deref()).unwrap();
+        let t: toml::Table = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(t["cell_info"]["main_carrier"].as_integer(), Some(1570));
+    }
+
+    /// Switching to another profile first keeps the active one as it was live.
+    #[test]
+    fn switching_profiles_keeps_the_live_values_in_the_old_one() {
+        let dir = tempfile_dir();
+        let cfg = dir.join("config.toml");
+        let path = cfg.to_str().unwrap();
+        fs::write(&cfg, FIRST_BOOT_TOML).unwrap();
+        ensure_seeded(path).unwrap();
+        duplicate_cell_profile(path, "Default", "Other").unwrap();
+        tick();
+        validate_and_write_toml(path, &set_up_toml()).unwrap();
+
+        apply_profiles(path, "Other", None).unwrap();
+        let t: toml::Table = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(t["net_info"]["mcc"].as_integer(), Some(204));
+        let old = get_cell_profile(path, "Default").unwrap();
+        assert_eq!(old["net_info"]["mcc"].as_i64(), Some(901));
+        assert_eq!(old["phy_io"]["backend"].as_str(), Some("SoapySdr"));
     }
 
     fn tempfile_dir() -> PathBuf {
