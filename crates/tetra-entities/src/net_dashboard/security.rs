@@ -138,6 +138,12 @@ pub fn ksg_catalogue() -> serde_json::Value {
          "note": "Export public-safety algorithm. A non-bijective S-box is a theoretical weakness only."},
         {"id": "tea4", "name": "TEA4", "available": true, "weak": false,
          "note": "Export algorithm of set A (ETSI TS 104 053-1 clause 8). Fitted to commercial Hytera terminals among others. No public weakness analysis; its key register holds 56 bits of state."},
+        {"id": "tea5", "name": "TEA5", "available": false, "weak": false,
+         "note": "Set B (ETSI TS 104 053-2), 192-bit keys, Rijndael-256 based; commercial. Generator implemented; the air interface (SCKX, 80-bit IV, address encryption, K2 authentication) is not yet."},
+        {"id": "tea6", "name": "TEA6", "available": false, "weak": false,
+         "note": "Set B, 192-bit keys; European public safety, replaces TEA2. Generator implemented; air interface pending."},
+        {"id": "tea7", "name": "TEA7", "available": false, "weak": false,
+         "note": "Set B, 192-bit keys; export public safety, replaces TEA3. Generator implemented; air interface pending."},
     ])
 }
 
