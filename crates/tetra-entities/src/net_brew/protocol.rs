@@ -759,7 +759,30 @@ pub const BREW_SERVICE_RSSI: u8 = 0x10;
 /// Service type 0x10 is used to distinguish RSSI messages from subscriber
 /// query messages (type 0x01). The JSON is NULL-terminated per SmartConnect convention.
 pub fn build_service_rssi(issi: u32, rssi_dbfs: f32) -> Vec<u8> {
-    let json = format!("{{\"issi\":{},\"rssi_dbfs\":{:.1}}}", issi, rssi_dbfs);
+    build_service_rssi_dbm(issi, rssi_dbfs, None)
+}
+
+/// Brew extension `rssi-dbm`: the RSSI message also carries the level in dBm from the cell's
+/// measuring table (RX alignment, `tetra_core::rx_level`). Only sent to a server that offers it,
+/// and only while a table applies; `rssi_dbfs` is always there.
+pub const BREW_EXT_RSSI_DBM: &str = "rssi-dbm";
+
+/// The RSSI message, with `dbm` also the level in dBm:
+/// `{"issi":2260570,"rssi_dbfs":-42.3,"rssi_dbm":-85.0}` plus, only when true, `"dbm_cont":true`
+/// (outside the measured range, continued), `"dbm_ant":true` (a correction for the path in front
+/// of the SDR is included) and `"dbm_type":true` (table of the device type, not measured on
+/// this device).
+pub fn build_service_rssi_dbm(issi: u32, rssi_dbfs: f32, dbm: Option<tetra_core::rx_level::Level>) -> Vec<u8> {
+    let mut json = format!("{{\"issi\":{},\"rssi_dbfs\":{:.1}", issi, rssi_dbfs);
+    if let Some(l) = dbm.filter(|l| l.dbm.is_finite()) {
+        json.push_str(&format!(",\"rssi_dbm\":{:.1}", l.dbm));
+        for (key, on) in [("dbm_cont", l.continued), ("dbm_ant", l.at_antenna), ("dbm_type", l.type_table)] {
+            if on {
+                json.push_str(&format!(",\"{key}\":true"));
+            }
+        }
+    }
+    json.push('}');
     let mut buf = Vec::with_capacity(3 + json.len());
     buf.push(BREW_CLASS_SERVICE);
     buf.push(BREW_SERVICE_RSSI);

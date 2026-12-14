@@ -1,5 +1,12 @@
 # Optional receive-level reference
 
+> **A measured table comes first.** The RX alignment card on the RF page
+> (`tetra_core::rx_level`) turns dBFS into dBm with a table measured in 1 dB
+> steps per cell and receive setting, also on multi-cell stations. Where such a
+> table applies, the radio list and the Brew server (extension `rssi-dbm`) use
+> it, and the one-point reference below is not used. The reference is only
+> shown where no table applies.
+
 The registered-radio table can show an estimated RSSI in **dBm** when the
 operator has measured a suitable reference for the receiver. The same RSSI
 cell shows **dBFS** by default and whenever a reference cannot be applied.

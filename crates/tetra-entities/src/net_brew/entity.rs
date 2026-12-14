@@ -883,7 +883,10 @@ impl BrewEntity {
 
         if should_send {
             self.rssi_last_sent.insert(issi, now);
-            let _ = self.command_sender.send(BrewCommand::SendRssiUpdate { issi, rssi_dbfs });
+            // In dBm too, where the radio's cell has a measuring table for its receive settings.
+            let cell = ms_cell(self.site_directory.as_ref(), issi, brew_cfg.cell_id);
+            let dbm = tetra_core::rx_level::level(cell.0, rssi_dbfs);
+            let _ = self.command_sender.send(BrewCommand::SendRssiUpdate { issi, rssi_dbfs, dbm });
             tracing::debug!("Brew: queued RSSI export issi={} rssi={:.1}dBFS", issi, rssi_dbfs);
         }
     }

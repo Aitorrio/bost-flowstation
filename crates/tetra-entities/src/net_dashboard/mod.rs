@@ -13,6 +13,7 @@ pub mod ota_channel;
 pub mod ota_remote;
 pub mod profiles;
 pub mod roaming;
+pub mod rx_level;
 pub mod radioid;
 pub mod sdrs;
 pub mod sds_commands;
