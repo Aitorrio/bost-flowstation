@@ -104,6 +104,7 @@ pub mod freqs;
 pub mod pdu_parse_error;
 pub mod phy_types;
 pub mod ranges;
+pub mod rx_level;
 pub mod sap_fields;
 pub mod tdma_time;
 pub mod tetra_common;

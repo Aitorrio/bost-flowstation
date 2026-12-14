@@ -272,7 +272,7 @@ pub enum BrewCommand {
     SendDtmf { uuid: Uuid, length_bits: u16, data: Vec<u8> },
 
     /// MM → Brew: send RSSI measurement for an MS to the Brew server (Service 0xf4)
-    SendRssiUpdate { issi: u32, rssi_dbfs: f32 },
+    SendRssiUpdate { issi: u32, rssi_dbfs: f32, dbm: Option<tetra_core::rx_level::Level> },
 
     /// Answer a handover request the server relayed to this station (only to a server that
     /// offered `handover-v1`)
@@ -1389,9 +1389,11 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             tracing::debug!("BrewWorker: sent MS reselection issi={} type={}", issi, reselection_name(reselection));
                         }
                     }
-                    BrewCommand::SendRssiUpdate { issi, rssi_dbfs } => {
+                    BrewCommand::SendRssiUpdate { issi, rssi_dbfs, dbm } => {
                         let Some(issi) = self.mni_outbound_ssi(issi) else { continue };
-                        let msg = build_service_rssi(issi, rssi_dbfs);
+                        // dBm only to a server that offers the extension: others get the message as before.
+                        let offered = self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_RSSI_DBM);
+                        let msg = build_service_rssi_dbm(issi, rssi_dbfs, dbm.filter(|_| offered));
                         if let Err(e) = self.transport.send_reliable(&msg) {
                             tracing::error!("BrewWorker: failed to send RSSI update for ISSI {}: {}", issi, e);
                         } else {
@@ -3079,13 +3081,38 @@ password = "x"
             &tx,
             vec![
                 BrewCommand::ReportReselection { issi: VASSI, reselection: tetra_saps::control::call_control::CellReselection::Undeclared },
-                BrewCommand::SendRssiUpdate { issi: VASSI, rssi_dbfs: -30.0 },
+                BrewCommand::SendRssiUpdate { issi: VASSI, rssi_dbfs: -30.0, dbm: None },
             ],
         );
         let reselection = sent.iter().find(|m| m[0] == BREW_CLASS_SERVICE && m[1] == BREW_SERVICE_MS_RESELECTION).expect("reselection sent");
         assert_eq!(service_body(reselection)["issi"], 2320972);
         let rssi = sent.iter().find(|m| m[0] == BREW_CLASS_SERVICE && m[1] == BREW_SERVICE_RSSI).expect("RSSI sent");
         assert_eq!(service_body(rssi)["issi"], 2320972);
+    }
+
+    // ── Level in dBm (rssi-dbm) ──
+
+    #[test]
+    fn rssi_carries_dbm_only_for_a_server_that_offers_it() {
+        let level = tetra_core::rx_level::Level { dbm: -85.04, continued: true, at_antenna: false, type_table: false };
+        let rssi_of = |extensions: &[&str], dbm| {
+            let (mut w, _events, tx) = mni_worker(extensions);
+            let sent = run(&mut w, &tx, vec![BrewCommand::SendRssiUpdate { issi: 2320973, rssi_dbfs: -30.0, dbm }]);
+            let msg = sent.iter().find(|m| m[0] == BREW_CLASS_SERVICE && m[1] == BREW_SERVICE_RSSI).expect("RSSI sent");
+            service_body(msg)
+        };
+
+        let with = rssi_of(&[BREW_EXT_RSSI_DBM], Some(level));
+        assert_eq!(with["rssi_dbfs"], -30.0);
+        assert_eq!(with["rssi_dbm"], -85.0);
+        assert_eq!(with["dbm_cont"], true);
+        assert!(with.get("dbm_ant").is_none() && with.get("dbm_type").is_none(), "flags only when true");
+
+        // A server that did not offer the extension gets the message it always got.
+        let without = rssi_of(&[], Some(level));
+        assert_eq!(without, serde_json::json!({"issi": 2320973, "rssi_dbfs": -30.0}));
+        // And with no table there is nothing to add.
+        assert_eq!(rssi_of(&[BREW_EXT_RSSI_DBM], None), serde_json::json!({"issi": 2320973, "rssi_dbfs": -30.0}));
     }
 
     // ── Individual call restore (call-restore) ──

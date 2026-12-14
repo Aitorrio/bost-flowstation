@@ -5314,6 +5314,48 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
         </details>
       </div>
 
+      <!-- RX alignment: receive levels in dBm from a measuring table per cell (tetra_core::rx_level). -->
+      <div class="section-label" data-i18n="rxl_title">RX alignment (dBm)</div>
+      <div class="rf-quality-card" id="rxl-card">
+        <div class="rf-panel-title">
+          <span data-i18n="rxl_title">RX alignment (dBm)</span>
+          <span class="rf-hint" id="rxl-status">—</span>
+        </div>
+        <div class="help-text" data-i18n="rxl_help">Feed a continuous TETRA test signal of a known level into the RX input of the SDR (transmitter on a dummy load, after a warm-up of about 25 minutes), enter the level and press Take over. Repeat in 1 dB steps. From two points on, levels are shown in dBm. The table must be measured again after every change of the RX gain or of the SDR; a change of hardware cannot be detected.</div>
+        <div class="rf-cal-grid">
+          <label class="field"><span data-i18n="rxl_cell">Cell</span><select id="rxl-cell" class="form-input" onchange="rxlCell=+this.value;rxlRender()"></select></label>
+          <label class="field"><span data-i18n="rxl_table">Table</span><select id="rxl-table" class="form-input" onchange="rxlSelect(+this.value)"></select></label>
+          <label class="field"><span><span data-i18n="rxl_offset">Correction in front of the SDR (dB)</span> <span role="button" tabindex="0" aria-label="Info" data-i18n-title="rxl_offset_help" title="Everything between your reference point and the RX input of the SDR as one measured value in dB." onclick="event.preventDefault();rxlMsg(t('rxl_offset_help'))" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();rxlMsg(t('rxl_offset_help'));}" style="display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border:1px solid currentColor;border-radius:50%;font-size:11px;font-style:italic;font-family:serif;line-height:1;cursor:pointer;opacity:.75;vertical-align:middle">i</span></span>
+            <span class="rf-cal-range"><input type="text" inputmode="decimal" id="rxl-offset" class="form-input" placeholder="0"><button type="button" class="btn" onclick="rxlOffset()"><span data-i18n="rxl_set">Set</span></button></span>
+          </label>
+        </div>
+        <div class="help-text" id="rxl-settings"></div>
+        <div class="rf-cal-actions" style="flex-wrap:wrap">
+          <button type="button" class="btn" onclick="rxlNew()"><span data-i18n="rxl_new">New table</span></button>
+          <button type="button" class="btn" onclick="rxlRename()"><span data-i18n="rxl_rename">Rename</span></button>
+          <button type="button" class="btn" onclick="rxlExport()"><span data-i18n="rxl_export">Export</span></button>
+          <button type="button" class="btn" onclick="document.getElementById('rxl-file').click()"><span data-i18n="rxl_import">Import</span></button>
+          <input type="file" id="rxl-file" accept=".csv,text/csv,text/plain" style="display:none" onchange="rxlImport(this)">
+          <button type="button" class="btn btn-warn" onclick="rxlClear()"><span data-i18n="rxl_clear">Clear table</span></button>
+          <button type="button" class="btn btn-warn" onclick="rxlDelTable()"><span data-i18n="rxl_del_table">Delete table</span></button>
+        </div>
+        <div class="rf-cal-result" id="rxl-live-box">
+          <div class="rf-cal-actions" style="flex-wrap:wrap;align-items:baseline">
+            <span class="rf-qmetric-label" data-i18n="rxl_live">Measured now</span>
+            <span id="rxl-live" style="font-family:var(--mono);font-size:20px">—</span>
+            <span class="rf-hint" id="rxl-live-hint"></span>
+          </div>
+          <div class="rf-cal-actions" style="flex-wrap:wrap;align-items:center">
+            <label class="field" style="margin:0"><span data-i18n="rxl_level_in">Level at the RX input (dBm)</span><input type="text" inputmode="decimal" id="rxl-dbm" class="form-input" placeholder="-90" onkeydown="if(event.key==='Enter')rxlTake()"></label>
+            <button type="button" class="btn btn-primary" id="rxl-take" onclick="rxlTake()"><span data-i18n="rxl_take">Take over</span></button>
+            <label class="field" style="margin:0"><span><span data-i18n="rxl_step">Then lower the field by (dB)</span> <span role="button" tabindex="0" aria-label="Info" data-i18n-title="rxl_step_help" title="Only a typing aid: after every Take over the level field above is lowered by this many dB." onclick="rxlMsg(t('rxl_step_help'))" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();rxlMsg(t('rxl_step_help'));}" style="display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border:1px solid currentColor;border-radius:50%;font-size:11px;font-style:italic;font-family:serif;line-height:1;cursor:pointer;opacity:.75;vertical-align:middle">i</span></span><input type="text" inputmode="decimal" id="rxl-step" class="form-input" value="0" style="max-width:90px"></label>
+          </div>
+        </div>
+        <div id="rxl-msg" class="help-text"></div>
+        <div style="overflow-x:auto"><table class="table" id="rxl-points"></table></div>
+        <div class="help-text" id="rxl-range"></div>
+      </div>
+
     </div>
 
     <!-- ── ASTERISK SIP ── -->
@@ -8019,6 +8061,7 @@ function paintIcons(root){
 // ── i18n ─────────────────────────────────────────────────────────────────
 const LANGS={
   en:{
+    rxl_title:'RX alignment (dBm)',rxl_help:'Feed a continuous TETRA test signal of a known level into the RX input of the SDR (transmitter on a dummy load, after a warm-up of about 25 minutes), enter the level and press Take over. Repeat in 1 dB steps. From two points on, levels are shown in dBm. The table must be measured again after every change of the RX gain or of the SDR; a change of hardware cannot be detected.',rxl_cell:'Cell',rxl_table:'Table',rxl_offset:'Correction in front of the SDR (dB)',rxl_set:'Set',rxl_new:'New table',rxl_rename:'Rename',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Clear table',rxl_del_table:'Delete table',rxl_live:'Measured now',rxl_level_in:'Level at the RX input (dBm)',rxl_take:'Take over',rxl_step:'Then lower the field by (dB)',rxl_step_help:'Only a typing aid: after every Take over, the level field is lowered by this many dB, so a row of steps needs only the generator and one key. Example: 1 and a start at -40 gives -41, -42 and so on. 0 leaves the field as it is, a negative value counts upwards. It changes nothing about the measurement.',rxl_live_hint:'mean over 1 s · moving ±{s} dB',rxl_no_live:'no level: the receiver of this cell is not running',rxl_settings:'Applies to: {s}',rxl_no_rx:'The receive settings of this cell are not known yet.',rxl_st_valid:'Table valid: {n}',rxl_st_type:'Type table in use: {n}',rxl_st_invalid:'Table not valid: measured at other receive settings',rxl_st_not_rising:'Points do not fit: a higher level measured lower. Delete the wrong point.',rxl_st_none:'No table: levels stay in dBFS',rxl_coarse:'coarse steps',rxl_coarse_long:'Steps wider than 1 dB: reduced validity between the points.',rxl_kind_imported:'imported',rxl_kind_type:'type table',rxl_other_settings:'other receive settings',rxl_no_table:'no table yet',rxl_start:'Create a table first (New table).',rxl_few:'At least two points are needed.',rxl_range:'Measured from {lo} to {hi} dBm ({n} points). Outside, the curve is continued and the value marked with ≈.',rxl_type_long:'Table of the device type, not measured on this device: values are marked with ≈ until you measure your own.',rxl_measured_at:'Measured at: {s}.',rxl_th_dbm:'Level at the input (dBm)',rxl_th_s:'S value',rxl_th_dbfs:'Measured (dBFS)',rxl_offset_help:'The table is measured at the RX input of the SDR. Everything between your reference point (for example the antenna socket or the duplexer input) and the SDR goes into this one value: cable, duplexer, filter, preamplifier. A loss is positive (3 dB of cable and duplexer loss: 3), a gain negative (preamplifier with 15 dB: -15); the level shown is the one at the SDR plus this value. Measure it, do not estimate it. 0: levels are shown at the RX input of the SDR. The S value is shown either way.',rxl_th_diff:'Difference (dB)',rxl_th_spread:'Moving',rxl_th_at:'Measured at',rxl_del:'Delete',rxl_name_prompt:'Name of the table (for example SDR and RX gain):',rxl_need_level:'Enter a level in dB (for example -90 or -90,5).',rxl_clear_confirm:'Remove all points of this table?',rxl_del_table_confirm:'Delete this table with all its points?',rxl_import_confirm:'An imported table applies to the current receive settings of this cell. Only a table measured on this very hardware is an alignment; a table of another device is a type table at best. Import?',rxl_err:'Not done: {e}',rxl_ref_sdr:'at the RX input of the SDR',rxl_ref_ant:'at the reference point (correction set)',rxl_continued:'outside the measured range',rxl_type_note:'type table, not measured on this device',
     presence_notice_title:'Presence check is on: please switch it off!',presence_notice_body:'This station sends every radio that was silent for {secs} s a D-LOCATION UPDATE COMMAND. That causes trouble with many radios: some show a short loss of signal or register anew at every check, and with authentication a check can start a new authentication. We strongly recommend switching it off.',presence_notice_off:'Switch off now (recommended)',presence_notice_keep:'Keep it on',presence_notice_ack:'I know what I am doing: the presence check can cause errors. If errors occur, I switch it off first.',presence_notice_done_title:'Presence check off',presence_notice_done:'The presence check is now off on every cell (checked on the running station).',presence_notice_still:'The presence check is still on: running {run} s, saved {cfg} s. Set it to 0 on the Infrastructure page.',presence_notice_gone:'When it is off, a radio that loses the connection without signing off stays active on this station until the next periodic registration check signs it off (every {period}).',presence_notice_gone_never:'When it is off, a radio that loses the connection without signing off stays active on this station, because the periodic registration check is off as well (periodic_registration_secs = 0).',presence_period_h:'{n} h',presence_period_min:'{n} min',
     cp_title:'SDRs and their cells',cp_help:'Every cell of this station on one page: which SDR carries it, its carriers, network, location area and encryption. Click a cell to edit it. Networks themselves are set up in the Multi Network card on the Infrastructure page. Saving checks the whole config first and restarts the station.',cp_fs:'Sample rate',cp_hw_edit:'SDR settings',cp_hw_hide:'Hide SDR settings',cp_new:'new',cp_primary:'primary',cp_sec:'Encryption',cp_sec_c1:'Clear (class 1)',cp_sec_c2:'Class 2 · TEA{ksg} · SCK {n}',cp_sec_c3:'Class 3 · TEA{ksg}',cp_sec_station:'station [security]',cp_sec_own:'own settings',cp_sec_inherit:'as cell 0',cp_unsaved:'Changed, not saved yet.',cp_ck_title:'Checks',cp_ck_mixed:'Network {net}: {cells} run different security classes. Cells of one network share the class: put them on different networks or give them the same class.',cp_ck_sc3:'Network {net}: class 3 needs its cell alone in its network ({cells}). Put it on its own network or choose class 1 or 2.',cp_ck_net:'Network {net}: {cells} all run class {c} (keys may differ per cell).',cp_ck_alone:'Network {net}: {cells}, class {c}.',cp_ck_la:'Network {net}: {cells} have different location areas, so radios register on every change between them (TS 100 392-2 clause 18.3.4.7.1a).',cp_ck_unused:'Network {net} is used by no cell: kept in the config, inactive (no Brew link).',cp_ck_fits:'The whole config passes the check and all carriers fit their SDR.',cp_station_title:'Set for the whole station (not per cell)',cp_st_sec:'Subscriber keys, E2EE, registration limits',cp_st_infra:'Networks, Brew links, Multi Network, reselection values',cp_st_cfg:'Band plan, TX power, Brew features, timers',cp_t_radio:'Radio',cp_t_net:'Network & area',cp_t_sec:'Encryption & access',cp_t_nb:'Neighbours',cp_f_sdr:'SDR',cp_f_second:'2nd carrier (optional)',cp_f_la:'Location area (empty = as cell 0)',cp_net_as_primary:'as cell 0 ({net})',cp_unused:'unused',cp_net_hint:'MCC/MNC of the network; one network per cell (TS 100 392-2 table 18.17). Networks no cell uses are kept in the config but stay inactive (no Brew link) until a cell selects them.',cp_net_single:'This station runs one network. More networks are added in the Multi Network card on the Infrastructure page.',cp_la_hint:'Same location area on all cells: radios change cell without registering. Own location area per cell: radios register on every change and station and server always know the exact cell (TS 100 392-2 clause 18.3.4.7.1a).',cp_sec_primary:'Cell 0 uses the station\'s [security] settings. Subscriber keys and E2EE stay on the Security page.',cp_nb_hint:'The same neighbour list as on the Infrastructure page; it is saved on its own (Save neighbours). Reselection values stay on the Infrastructure page.',cp_nb_new:'Save the new cell first; then its neighbours can be edited here.',cp_nb_save:'Save neighbours',cp_apply:'Apply',cp_need_carrier:'A main carrier is needed.',cp_carrier_busy:'Carrier {c} is already used by another cell.',cp_freqs_hint:'The frequencies follow from the band plan; they are shown on the cell tile after the check.',cp_open:'Open the Cells page',cp_infra_cells_help:'Cells are added, moved and edited on the Cells page (carriers, network, location area, encryption, neighbours).',cp_cfg_moved:'Colour code, location area and second carrier of each cell are set on the Cells page. The band plan and the TX/RX frequencies of cell 0 stay here.',cp_sec_moved:'Encryption and access of each cell, cell 0 included, are set on the Cells page. This card edits the station\'s [security]: cell 0 and every cell without its own settings use it.',
     home_mc_dc:'MultiCell / DualCarrier',home_mc_cells:'{n} cells',rf_sdrs_cells:'{s} SDRs · {c} cells',rf_sdrs_title:'SDRs',rf_sdr_tab:'SDR #{n} (Cell {cells})',cp_on:'On',cp_off:'Off',cp_off_title:'Switched off',cp_off_sdr:'SDR (off)',cp_onoff_h:'Switch this SDR and its cells off or on. Applied at once without a restart: only this SDR closes or opens, the station and its other cells keep running.',cp_onoff_dirty:'Save or reload the page first: there are unsaved changes.',cp_off_confirm:'Switch off cell(s) {cells}? Calls on them end and their {n} radio(s) move to another cell or register again. Only this SDR closes; everything else keeps running. The settings are kept.',cp_on_confirm:'Switch cell(s) {cells} on again? Only this SDR opens; everything else keeps running.',cp_onoff_restart:'This cannot be applied live and needs a restart of the station: {why}. Restart now?',sdrs:'Cells',sdr_title:'SDRs and the cells on them',sdr_help:'Pick for every SDR how it runs: one cell, one cell on two carriers (multi-carrier, one cell identity) or several cells (multi-cell, each with its own colour code, location area and network). SDRs in different modes can be combined. The centre frequencies are computed from the carriers. Saving checks the whole config first and restarts the station.',sdr_save:'Save and apply',sdr_add_sdr:'Add SDR',sdr_remove_sdr:'Remove SDR',sdr_scan_found:'{n} SDR(s) found',sdr_mode_single:'One cell',sdr_mode_single_h:'one carrier',sdr_mode_mc:'Multi-carrier',sdr_mode_mc_h:'one cell on two carriers',sdr_mode_cells:'Multi-cell',sdr_mode_cells_h:'several cells, each its own identity',sdr_device:'Device',sdr_rate:'Sample rate (MHz)',sdr_ppm:'Frequency correction (ppm)',sdr_rx_ant:'RX antenna',sdr_tx_ant:'TX antenna',sdr_rx_gains:'RX gains (name=dB, …)',sdr_tx_gains:'TX gains (name=dB, …)',sdr_th_cell:'Cell',sdr_th_main:'Main carrier',sdr_th_second:'2nd carrier',sdr_th_move:'Move to',sdr_second_none:'none',sdr_la_inherit:'as cell 0',sdr_cell_primary:'Cell 0 (primary)',sdr_cell_new:'New cell',sdr_n:'SDR {n}',sdr_has_primary:'primary cell',sdr_confirm_drop:'Keep only one cell on this SDR? {n} cell(s) will be removed when you save.',sdr_max_cells:'At most {n} cells per station.',sdr_problem:'Not saved yet: {e}',sdr_centres:'{n} carriers · TX centre {tx} MHz · RX centre {rx} MHz',sdr_centre_single:'one carrier, the SDR tunes to it',sdr_fits:'fits',sdr_not_ok:'see the message above',sdr_confirm_save:'Save the SDRs and cells? What can change at run time applies at once (a cell with a new colour code, network or carrier is rebuilt, its radios register again); anything else restarts the station.',
@@ -9011,6 +9054,7 @@ const LANGS={
     tg_cat_system_ip:'Info IP sistem',tg_cat_system_ip_hint:'După pornire și la schimbarea unei adrese: nume gazdă, LAN, WAN și Wi-Fi',
   },
   de:{
+    rxl_title:'RX-Abgleich (dBm)',rxl_help:'Ein TETRA-Dauersignal mit bekanntem Pegel am RX-Eingang des SDR einspeisen (Sender an der Dummyload, nach etwa 25 Minuten Einlaufphase), den Pegel eintragen und Übernehmen drücken. In 1-dB-Schritten wiederholen. Ab zwei Punkten werden Pegel in dBm angezeigt. Nach jeder Änderung der RX-Verstärkung oder des SDR muss die Tabelle neu gemessen werden; eine geänderte Hardware kann nicht erkannt werden.',rxl_cell:'Zelle',rxl_table:'Tabelle',rxl_offset:'Korrekturwert vor dem SDR (dB)',rxl_set:'Setzen',rxl_new:'Neue Tabelle',rxl_rename:'Umbenennen',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Tabelle leeren',rxl_del_table:'Tabelle löschen',rxl_live:'Gemessen jetzt',rxl_level_in:'Pegel am RX-Eingang (dBm)',rxl_take:'Übernehmen',rxl_step:'Danach Feld verringern um (dB)',rxl_step_help:'Nur eine Tipphilfe: nach jedem Übernehmen wird das Pegelfeld um so viele dB kleiner gestellt, damit eine Messreihe nur den Generator und eine Taste braucht. Beispiel: 1 und Start bei -40 ergibt -41, -42 und so weiter. 0 lässt das Feld, wie es ist, ein negativer Wert zählt nach oben. An der Messung ändert es nichts.',rxl_live_hint:'Mittel über 1 s · Schwankung ±{s} dB',rxl_no_live:'kein Pegel: der Empfänger dieser Zelle läuft nicht',rxl_settings:'Gilt für: {s}',rxl_no_rx:'Die Empfangseinstellungen dieser Zelle sind noch nicht bekannt.',rxl_st_valid:'Tabelle gültig: {n}',rxl_st_type:'Typ-Tabelle in Verwendung: {n}',rxl_st_invalid:'Tabelle ungültig: bei anderen Empfangseinstellungen gemessen',rxl_st_not_rising:'Punkte passen nicht zusammen: ein höherer Pegel wurde niedriger gemessen. Den falschen Punkt löschen.',rxl_st_none:'Keine Tabelle: Pegel bleiben in dBFS',rxl_coarse:'grobe Schritte',rxl_coarse_long:'Schritte größer als 1 dB: reduzierte Aussagekraft zwischen den Punkten.',rxl_kind_imported:'importiert',rxl_kind_type:'Typ-Tabelle',rxl_other_settings:'andere Empfangseinstellungen',rxl_no_table:'noch keine Tabelle',rxl_start:'Zuerst eine Tabelle anlegen (Neue Tabelle).',rxl_few:'Es braucht mindestens zwei Punkte.',rxl_range:'Gemessen von {lo} bis {hi} dBm ({n} Punkte). Außerhalb wird die Kurve fortgesetzt und der Wert mit ≈ gekennzeichnet.',rxl_type_long:'Tabelle des Gerätetyps, nicht an diesem Gerät gemessen: Werte tragen ≈, bis selbst gemessen wurde.',rxl_measured_at:'Gemessen bei: {s}.',rxl_th_dbm:'Pegel am Eingang (dBm)',rxl_th_s:'S-Stufe',rxl_th_dbfs:'Gemessen (dBFS)',rxl_offset_help:'Die Tabelle wird am RX-Eingang des SDR gemessen. Alles zwischen deinem Bezugspunkt (zum Beispiel Antennenbuchse oder Duplexer-Eingang) und dem SDR kommt in diesen einen Wert: Kabel, Duplexer, Filter, Vorverstärker. Eine Dämpfung ist positiv (3 dB Kabel und Duplexer: 3), eine Verstärkung negativ (Vorverstärker mit 15 dB: -15); angezeigt wird der Pegel am SDR plus dieser Wert. Den Wert messen, nicht schätzen. 0: Pegel gelten am RX-Eingang des SDR. Die S-Stufe wird in beiden Fällen angezeigt.',rxl_th_diff:'Differenz (dB)',rxl_th_spread:'Schwankung',rxl_th_at:'Gemessen am',rxl_del:'Löschen',rxl_name_prompt:'Name der Tabelle (zum Beispiel SDR und RX-Verstärkung):',rxl_need_level:'Einen Pegel in dB eintragen (zum Beispiel -90 oder -90,5).',rxl_clear_confirm:'Alle Punkte dieser Tabelle entfernen?',rxl_del_table_confirm:'Diese Tabelle mit allen Punkten löschen?',rxl_import_confirm:'Eine importierte Tabelle gilt für die aktuellen Empfangseinstellungen dieser Zelle. Ein Abgleich ist nur eine Tabelle, die an genau dieser Hardware gemessen wurde; die Tabelle eines anderen Geräts ist höchstens eine Typ-Tabelle. Importieren?',rxl_err:'Nicht ausgeführt: {e}',rxl_ref_sdr:'am RX-Eingang des SDR',rxl_ref_ant:'am Bezugspunkt (Korrekturwert gesetzt)',rxl_continued:'außerhalb des gemessenen Bereichs',rxl_type_note:'Typ-Tabelle, nicht an diesem Gerät gemessen',
     presence_notice_title:'Präsenz-Check ist an: bitte ausschalten!',presence_notice_body:'Diese Station schickt jedem Funkgerät, das {secs} s still war, ein D-LOCATION UPDATE COMMAND. Das macht mit vielen Funkgeräten Probleme: manche zeigen bei jedem Check kurz keinen Empfang oder melden sich neu an, und mit Authentisierung kann ein Check eine neue Authentisierung auslösen. Wir empfehlen dringend, ihn auszuschalten.',presence_notice_off:'Jetzt ausschalten (empfohlen)',presence_notice_keep:'Eingeschaltet lassen',presence_notice_ack:'Ich weiß, was ich tue: Der Präsenz-Check kann Fehler verursachen. Wenn Fehler auftreten, schalte ich ihn als Erstes aus.',presence_notice_done_title:'Präsenz-Check aus',presence_notice_done:'Der Präsenz-Check ist jetzt auf allen Zellen aus (an der laufenden Station geprüft).',presence_notice_still:'Der Präsenz-Check ist noch an: laufend {run} s, gespeichert {cfg} s. Stell ihn auf der Seite Infrastructure auf 0.',presence_notice_gone:'Ist er aus, bleibt ein Funkgerät, das die Verbindung verliert, ohne sich abzumelden, auf dieser Station aktiv, bis es die nächste periodische Registrierungsprüfung abmeldet (Intervall: {period}).',presence_notice_gone_never:'Ist er aus, bleibt ein Funkgerät, das die Verbindung verliert, ohne sich abzumelden, auf dieser Station aktiv, weil auch die periodische Registrierungsprüfung aus ist (periodic_registration_secs = 0).',presence_period_h:'{n} Std.',presence_period_min:'{n} Min.',
     cfg_hw_fs:'Sample Rate (MHz)',cfg_hw_fs_ph:'leer = {fs} (Geräte-Default)',cfg_hw_fs_invalid:'Sample Rate muss zwischen 0,2 und 61,44 MHz liegen, oder leer für den Geräte-Default.',
     cfg_help_sample_rate:'Sample Rate des SDR in MHz. Leer = Default des Treibers: Pluto+ 1 MHz, SXceiver/MuCell 0,6 MHz, LimeSDR/USRP 0,512 MHz. Bei Dual Carrier müssen beide Träger hineinpassen (25 kHz pro Trägerschritt). Zellen auf einem SDR brauchen denselben Wert; die Zellen-Seite setzt ihn für sie.',
@@ -9185,6 +9229,7 @@ const LANGS={
     sys_bts:'BTS-Verbindung',
   },
   es:{
+    rxl_title:'Ajuste de RX (dBm)',rxl_help:'Inyecta una señal de prueba TETRA continua de nivel conocido en la entrada RX del SDR (transmisor en carga artificial, tras unos 25 minutos de calentamiento), escribe el nivel y pulsa Aceptar. Repite en pasos de 1 dB. A partir de dos puntos los niveles se muestran en dBm. La tabla debe medirse de nuevo tras cada cambio de la ganancia RX o del SDR; un cambio de hardware no se puede detectar.',rxl_cell:'Celda',rxl_table:'Tabla',rxl_offset:'Corrección antes del SDR (dB)',rxl_set:'Fijar',rxl_new:'Tabla nueva',rxl_rename:'Renombrar',rxl_export:'Exportar',rxl_import:'Importar',rxl_clear:'Vaciar tabla',rxl_del_table:'Borrar tabla',rxl_live:'Medido ahora',rxl_level_in:'Nivel en la entrada RX (dBm)',rxl_take:'Aceptar',rxl_step:'Después bajar el campo en (dB)',rxl_step_help:'Solo una ayuda para escribir: tras cada Aceptar el campo de nivel baja estos dB, para que una serie de pasos solo necesite el generador y una tecla. Ejemplo: 1 y un inicio en -40 da -41, -42, etc. 0 deja el campo como está, un valor negativo cuenta hacia arriba. No cambia nada en la medida.',rxl_live_hint:'media de 1 s · variación ±{s} dB',rxl_no_live:'sin nivel: el receptor de esta celda no está en marcha',rxl_settings:'Válido para: {s}',rxl_no_rx:'Aún no se conocen los ajustes de recepción de esta celda.',rxl_st_valid:'Tabla válida: {n}',rxl_st_type:'Tabla de tipo en uso: {n}',rxl_st_invalid:'Tabla no válida: medida con otros ajustes de recepción',rxl_st_not_rising:'Los puntos no encajan: un nivel más alto se midió más bajo. Borra el punto erróneo.',rxl_st_none:'Sin tabla: los niveles siguen en dBFS',rxl_coarse:'pasos gruesos',rxl_coarse_long:'Pasos de más de 1 dB: validez reducida entre los puntos.',rxl_kind_imported:'importada',rxl_kind_type:'tabla de tipo',rxl_other_settings:'otros ajustes de recepción',rxl_no_table:'aún sin tabla',rxl_start:'Crea primero una tabla (Tabla nueva).',rxl_few:'Hacen falta al menos dos puntos.',rxl_range:'Medido de {lo} a {hi} dBm ({n} puntos). Fuera de ese margen la curva se prolonga y el valor se marca con ≈.',rxl_type_long:'Tabla del tipo de dispositivo, no medida en este equipo: los valores llevan ≈ hasta que midas la tuya.',rxl_measured_at:'Medida con: {s}.',rxl_th_dbm:'Nivel en la entrada (dBm)',rxl_th_s:'Valor S',rxl_th_dbfs:'Medido (dBFS)',rxl_offset_help:'La tabla se mide en la entrada RX del SDR. Todo lo que hay entre tu punto de referencia (por ejemplo el conector de antena o la entrada del duplexor) y el SDR entra en este único valor: cable, duplexor, filtro, preamplificador. Una pérdida es positiva (3 dB de cable y duplexor: 3), una ganancia negativa (preamplificador de 15 dB: -15); se muestra el nivel en el SDR más este valor. Mídelo, no lo estimes. 0: los niveles valen en la entrada RX del SDR. El valor S se muestra en ambos casos.',rxl_th_diff:'Diferencia (dB)',rxl_th_spread:'Variación',rxl_th_at:'Medido el',rxl_del:'Borrar',rxl_name_prompt:'Nombre de la tabla (por ejemplo SDR y ganancia RX):',rxl_need_level:'Escribe un nivel en dB (por ejemplo -90 o -90,5).',rxl_clear_confirm:'¿Quitar todos los puntos de esta tabla?',rxl_del_table_confirm:'¿Borrar esta tabla con todos sus puntos?',rxl_import_confirm:'Una tabla importada vale para los ajustes de recepción actuales de esta celda. Solo es un ajuste una tabla medida en este mismo hardware; la tabla de otro equipo es como mucho una tabla de tipo. ¿Importar?',rxl_err:'No realizado: {e}',rxl_ref_sdr:'en la entrada RX del SDR',rxl_ref_ant:'en el punto de referencia (corrección fijada)',rxl_continued:'fuera del margen medido',rxl_type_note:'tabla de tipo, no medida en este equipo',
     presence_notice_title:'La comprobación de presencia está activa: ¡apágala, por favor!',presence_notice_body:'Esta estación envía a cada radio que lleva {secs} s en silencio un D-LOCATION UPDATE COMMAND. Eso causa problemas con muchas radios: algunas muestran una pérdida breve de señal o se registran de nuevo en cada comprobación, y con autenticación una comprobación puede iniciar una nueva autenticación. Recomendamos encarecidamente apagarla.',presence_notice_off:'Apagar ahora (recomendado)',presence_notice_keep:'Dejarla activa',presence_notice_ack:'Sé lo que hago: la comprobación de presencia puede causar errores. Si aparecen errores, la apago lo primero.',presence_notice_done_title:'Comprobación de presencia apagada',presence_notice_done:'La comprobación de presencia está ahora apagada en todas las celdas (comprobado en la estación en marcha).',presence_notice_still:'La comprobación de presencia sigue activa: en marcha {run} s, guardada {cfg} s. Ponla a 0 en la página Infraestructura.',presence_notice_gone:'Si está apagada, una radio que pierde la conexión sin darse de baja sigue activa en esta estación hasta que la siguiente comprobación de registro periódico la da de baja (cada {period}).',presence_notice_gone_never:'Si está apagada, una radio que pierde la conexión sin darse de baja sigue activa en esta estación, porque la comprobación de registro periódico también está apagada (periodic_registration_secs = 0).',presence_period_h:'{n} h',presence_period_min:'{n} min',
     tg_cat_system_ip:'Info IP del sistema',tg_cat_system_ip_hint:'Tras arrancar y cuando cambia una dirección: nombre de host, LAN, WAN y Wi-Fi',
     cp_title:'Los SDR y sus celdas',cp_help:'Todas las celdas de esta estación en una página: qué SDR la lleva, sus portadoras, red, área de localización y cifrado. Pulsa una celda para editarla. Las redes se crean en la tarjeta Multi Network de la página Infraestructura. Al guardar se comprueba toda la configuración y la estación se reinicia.',cp_fs:'Frecuencia de muestreo',cp_hw_edit:'Ajustes del SDR',cp_hw_hide:'Ocultar ajustes del SDR',cp_new:'nueva',cp_primary:'principal',cp_sec:'Cifrado',cp_sec_c1:'En claro (clase 1)',cp_sec_c2:'Clase 2 · TEA{ksg} · SCK {n}',cp_sec_c3:'Clase 3 · TEA{ksg}',cp_sec_station:'[security] de la estación',cp_sec_own:'ajustes propios',cp_sec_inherit:'como la celda 0',cp_unsaved:'Cambiado, aún sin guardar.',cp_ck_title:'Comprobación',cp_ck_mixed:'Red {net}: {cells} usan clases de seguridad distintas. Las celdas de una red comparten la clase: ponlas en redes distintas o dales la misma clase.',cp_ck_sc3:'Red {net}: la clase 3 necesita su celda sola en la red ({cells}). Ponla en su propia red o elige la clase 1 o 2.',cp_ck_net:'Red {net}: {cells} usan todas la clase {c} (las claves pueden variar por celda).',cp_ck_alone:'Red {net}: {cells}, clase {c}.',cp_ck_la:'Red {net}: {cells} tienen áreas de localización distintas, así que los terminales se registran en cada cambio entre ellas (TS 100 392-2 cláusula 18.3.4.7.1a).',cp_ck_unused:'La red {net} no la usa ninguna celda: se guarda en la configuración, inactiva (sin enlace Brew).',cp_ck_fits:'Toda la configuración pasa la comprobación y todas las portadoras caben en su SDR.',cp_station_title:'Para toda la estación (no por celda)',cp_st_sec:'Claves de abonado, E2EE, límites de registro',cp_st_infra:'Redes, enlaces Brew, Multi Network, valores de reselección',cp_st_cfg:'Plan de banda, potencia TX, funciones Brew, temporizadores',cp_t_radio:'Radio',cp_t_net:'Red y área',cp_t_sec:'Cifrado y acceso',cp_t_nb:'Vecinas',cp_f_sdr:'SDR',cp_f_second:'2.ª portadora (opcional)',cp_f_la:'Área de localización (vacío = como la celda 0)',cp_net_as_primary:'como la celda 0 ({net})',cp_unused:'sin usar',cp_net_hint:'MCC/MNC de la red; una red por celda (TS 100 392-2 tabla 18.17). Las redes que ninguna celda usa se guardan en la configuración pero quedan inactivas (sin enlace Brew) hasta que una celda las elige.',cp_net_single:'Esta estación tiene una red. Más redes se añaden en la tarjeta Multi Network de la página Infraestructura.',cp_la_hint:'Misma área de localización en todas las celdas: los terminales cambian de celda sin registrarse. Área propia por celda: se registran en cada cambio y la estación y el servidor conocen siempre la celda exacta (TS 100 392-2 cláusula 18.3.4.7.1a).',cp_sec_primary:'La celda 0 usa los ajustes [security] de la estación. Claves de abonado y E2EE siguen en la página Seguridad.',cp_nb_hint:'La misma lista de vecinas que en la página Infraestructura; se guarda aparte (Guardar vecinas). Los valores de reselección siguen en la página Infraestructura.',cp_nb_new:'Guarda primero la celda nueva; después se pueden editar aquí sus vecinas.',cp_nb_save:'Guardar vecinas',cp_apply:'Aplicar',cp_need_carrier:'Hace falta una portadora principal.',cp_carrier_busy:'La portadora {c} ya la usa otra celda.',cp_freqs_hint:'Las frecuencias salen del plan de banda; tras la comprobación aparecen en la tarjeta de la celda.',cp_open:'Abrir la página Celdas',cp_infra_cells_help:'Las celdas se añaden, mueven y editan en la página Celdas (portadoras, red, área de localización, cifrado, vecinas).',cp_cfg_moved:'Código de color, área de localización y segunda portadora de cada celda se ajustan en la página Celdas. El plan de banda y las frecuencias TX/RX de la celda 0 siguen aquí.',cp_sec_moved:'El cifrado y el acceso de cada celda, también la celda 0, se ajustan en la página Celdas. Esta tarjeta edita el [security] de la estación: lo usan la celda 0 y toda celda sin ajustes propios.',
@@ -12707,7 +12752,7 @@ function showPage(name,el){
   if(name==='stations'){loadBtsInfoLegacy();loadCells();loadDualCarrier();refreshProfileSelects();}
   if(name==='dgna'){syncDgnaAttachmentModePicker();renderDgnaPage();}
   if(name==='sdslog'){loadSdsLog();}
-  if(name==='rf'){loadCells();calRefresh();
+  if(name==='rf'){loadCells();calRefresh();rxlRefresh();
     requestAnimationFrame(()=>{
       try{
         rfResizeCanvas('rf-spectrum');
@@ -15522,9 +15567,165 @@ function activityBadge(activity){
   if(activity==='sds')return`<span class="pill pill-info">${t('act_sds')}</span>`;
   return`<span class="pill pill-idle">${activity}</span>`;
 }
+// ── RX alignment: receive levels in dBm from a measuring table per cell ─────────
+// The arithmetic mirrors tetra_core::rx_level (convert, s_value): keep them in step.
+let rxlState=null,rxlCell=0,rxlTimer=null,rxlBusy=false;
+function rxlNum(v){const n=parseFloat(String(v).trim().replace(',','.'));return isFinite(n)?n:null;}
+function rxlFmt(v){return(v==null||!isFinite(v))?'—':(Math.round(v*10)/10).toFixed(1);}
+// dBFS to dBm: pairs [[dbfs,dbm],…] lowest dBFS first. Straight line between neighbours; outside
+// the measured range the outermost line is continued and marked.
+function rxlConvert(pairs,dbfs){
+  if(!pairs||pairs.length<2||!isFinite(dbfs))return null;
+  const line=(a,b)=>a[1]+(dbfs-a[0])*(b[1]-a[1])/(b[0]-a[0]),last=pairs.length-1;
+  if(dbfs<pairs[0][0])return{dbm:line(pairs[0],pairs[1]),continued:true};
+  if(dbfs>pairs[last][0])return{dbm:line(pairs[last-1],pairs[last]),continued:true};
+  let i=0;while(i<last-1&&dbfs>pairs[i+1][0])i++;
+  return{dbm:line(pairs[i],pairs[i+1]),continued:false};
+}
+// S value above 30 MHz (IARU Region 1 R.1): S9 = -93 dBm, 6 dB per S unit.
+function rxlS(dbm){
+  if(dbm>=-93){const o=Math.round(dbm+93);return o>=1?'S9 + '+o+' dB':'S9';}
+  return'S'+Math.max(0,9+Math.floor((dbm+93)/6));
+}
+function rxlCellState(cell){return rxlState&&(rxlState.cells||[]).find(c=>c.cell===cell)||null;}
+// The level of a cell in dBm, or null without a usable table for its receive settings.
+function rxlLevel(cell,dbfs){
+  const c=rxlCellState(cell);
+  if(!c||c.active==null||dbfs==null)return null;
+  const tb=c.tables[c.active];
+  const pairs=tb.points.map(p=>[p.dbfs,p.dbm]).sort((a,b)=>a[0]-b[0]);
+  const v=rxlConvert(pairs,dbfs);
+  if(!v)return null;
+  return{dbm:v.dbm+(c.offset_db||0),continued:v.continued,ant:!!c.offset_db,type:tb.kind==='type'};
+}
+// "-85.0 dBm · S9 + 8 dB" (with ≈ when continued or from a type table), or '' without a table.
+function rxlText(cell,dbfs){
+  const l=rxlLevel(cell,dbfs);
+  if(!l)return'';
+  return((l.continued||l.type)?'≈ ':'')+rxlFmt(l.dbm)+' dBm · '+rxlS(l.dbm);
+}
+function rxlNote(cell,dbfs){
+  const l=rxlLevel(cell,dbfs);
+  if(!l)return'';
+  const n=[rxlFmt(dbfs)+' dBFS',t(l.ant?'rxl_ref_ant':'rxl_ref_sdr')];
+  if(l.continued)n.push(t('rxl_continued'));
+  if(l.type)n.push(t('rxl_type_note'));
+  return n.join(' · ');
+}
+async function rxlRefresh(){
+  if(rxlTimer){clearTimeout(rxlTimer);rxlTimer=null;}
+  try{
+    const r=await fetch('/api/rf/rx-level',{credentials:'same-origin'});
+    if(r.ok){rxlState=await r.json();rxlRender();}
+  }catch{}
+  // The live level every second while the RF page shows, else only the tables now and then.
+  const on=document.getElementById('page-rf')?.classList.contains('active');
+  rxlTimer=setTimeout(rxlRefresh,on?1000:30000);
+}
+function rxlMsg(s,bad){const e=document.getElementById('rxl-msg');if(e){e.textContent=s||'';e.style.color=bad?'var(--danger)':'';}}
+async function rxlPost(o){
+  if(rxlBusy)return null;
+  rxlBusy=true;
+  try{
+    const r=await fetch('/api/rf/rx-level',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({cell:rxlCell},o))});
+    if(!r.ok){rxlMsg(t('rxl_err',{e:await r.text()}),true);return null;}
+    const d=await r.json();
+    if(d.state){rxlState=d.state;rxlRender();}
+    rxlMsg('');
+    return d;
+  }catch(e){rxlMsg(t('rxl_err',{e:String(e)}),true);return null;}
+  finally{rxlBusy=false;}
+}
+function rxlShown(){const c=rxlCellState(rxlCell);if(!c)return null;const i=c.selected!=null&&c.selected<c.tables.length?c.selected:c.active;return i==null?null:i;}
+function rxlRender(){
+  const card=document.getElementById('rxl-card');
+  if(!card||!rxlState)return;
+  const cells=rxlState.cells||[];
+  if(!cells.some(c=>c.cell===rxlCell)&&cells.length)rxlCell=cells[0].cell;
+  const c=rxlCellState(rxlCell);
+  const sel=document.getElementById('rxl-cell');
+  const opts=cells.map(x=>'<option value="'+x.cell+'">'+escHtml(t('cells_cell',{n:x.cell}))+'</option>').join('');
+  if(sel.dataset.o!==opts){sel.innerHTML=opts;sel.dataset.o=opts;}
+  sel.value=String(rxlCell);
+  if(!c)return;
+  const shown=rxlShown(),tb=shown==null?null:c.tables[shown];
+  const tsel=document.getElementById('rxl-table');
+  const kinds={measured:'',imported:' · '+t('rxl_kind_imported'),type:' · '+t('rxl_kind_type')};
+  const topts=c.tables.map((x,i)=>'<option value="'+i+'">'+escHtml(x.name+(kinds[x.kind]||'')+(x.fits?'':' · '+t('rxl_other_settings')))+'</option>').join('')||'<option value="">'+escHtml(t('rxl_no_table'))+'</option>';
+  if(tsel.dataset.o!==topts){tsel.innerHTML=topts;tsel.dataset.o=topts;}
+  if(shown!=null)tsel.value=String(shown);
+  const off=document.getElementById('rxl-offset');
+  if(document.activeElement!==off)off.value=rxlFmt(c.offset_db||0);
+  setText('rxl-settings',c.rx_desc?t('rxl_settings',{s:c.rx_desc}):t('rxl_no_rx'));
+  // Status: valid, or why not.
+  let st;
+  if(c.active!=null){const a=c.tables[c.active];st=t(a.kind==='type'?'rxl_st_type':'rxl_st_valid',{n:a.name})+(a.coarse?' · '+t('rxl_coarse'):'');}
+  else if(tb&&!tb.fits)st=t('rxl_st_invalid');
+  else if(tb&&tb.problem==='not_rising')st=t('rxl_st_not_rising');
+  else st=t('rxl_st_none');
+  setText('rxl-status',st);
+  const lv=c.live;
+  setText('rxl-live',lv?rxlFmt(lv.dbfs)+' dBFS':'—');
+  let hint=lv?t('rxl_live_hint',{s:rxlFmt(lv.spread)}):t('rxl_no_live');
+  if(lv){const x=rxlText(rxlCell,lv.dbfs);if(x)hint+=' · '+x;}
+  setText('rxl-live-hint',hint);
+  document.getElementById('rxl-take').disabled=!(lv&&tb&&tb.fits);
+  const pts=document.getElementById('rxl-points');
+  if(!tb){pts.innerHTML='';setText('rxl-range',t('rxl_start'));return;}
+  const rows=tb.points.map(p=>'<tr><td>'+rxlFmt(p.dbm)+'</td><td>'+rxlS(p.dbm)+'</td><td>'+rxlFmt(p.dbfs)+'</td><td>'+rxlFmt(p.dbm-p.dbfs)+'</td><td>±'+rxlFmt(p.spread)+'</td><td>'+escHtml(p.at||'')+'</td><td><button type="button" class="btn btn-sm" onclick="rxlDelPoint('+p.dbm+')">'+escHtml(t('rxl_del'))+'</button></td></tr>').join('');
+  const html='<thead><tr><th>'+escHtml(t('rxl_th_dbm'))+'</th><th>'+escHtml(t('rxl_th_s'))+'</th><th>'+escHtml(t('rxl_th_dbfs'))+'</th><th>'+escHtml(t('rxl_th_diff'))+'</th><th>'+escHtml(t('rxl_th_spread'))+'</th><th>'+escHtml(t('rxl_th_at'))+'</th><th></th></tr></thead><tbody>'+rows+'</tbody>';
+  if(pts.dataset.h!==html){pts.innerHTML=html;pts.dataset.h=html;}
+  let rg=tb.range?t('rxl_range',{lo:rxlFmt(tb.range[0]),hi:rxlFmt(tb.range[1]),n:tb.points.length}):t('rxl_start');
+  if(tb.problem==='few_points')rg+=' '+t('rxl_few');
+  if(tb.problem==='not_rising')rg+=' '+t('rxl_st_not_rising');
+  if(tb.coarse)rg+=' '+t('rxl_coarse_long');
+  if(tb.kind==='type')rg+=' '+t('rxl_type_long');
+  if(tb.rx_desc&&!tb.fits)rg+=' '+t('rxl_measured_at',{s:tb.rx_desc});
+  setText('rxl-range',rg);
+}
+function rxlAskName(def){const n=window.prompt(t('rxl_name_prompt'),def||'');return n==null?null:n.trim();}
+async function rxlNew(){const n=rxlAskName('');if(n==null)return;await rxlPost({op:'new',name:n});}
+async function rxlRename(){const i=rxlShown();if(i==null)return;const n=rxlAskName(rxlCellState(rxlCell).tables[i].name);if(!n)return;await rxlPost({op:'rename',table:i,name:n});}
+async function rxlSelect(i){if(isFinite(i))await rxlPost({op:'select',table:i});}
+async function rxlTake(){
+  const i=rxlShown(),f=document.getElementById('rxl-dbm'),dbm=rxlNum(f.value);
+  if(i==null){rxlMsg(t('rxl_start'),true);return;}
+  if(dbm==null){rxlMsg(t('rxl_need_level'),true);return;}
+  const d=await rxlPost({op:'take',table:i,dbm:dbm});
+  // The next level, so that a row of steps needs only the generator and one key.
+  const step=rxlNum(document.getElementById('rxl-step').value);
+  if(d&&step){f.value=rxlFmt(dbm-step);}
+}
+async function rxlDelPoint(dbm){const i=rxlShown();if(i!=null)await rxlPost({op:'delete_point',table:i,dbm:dbm});}
+async function rxlClear(){const i=rxlShown();if(i!=null&&confirm(t('rxl_clear_confirm')))await rxlPost({op:'clear',table:i});}
+async function rxlDelTable(){const i=rxlShown();if(i!=null&&confirm(t('rxl_del_table_confirm')))await rxlPost({op:'delete_table',table:i});}
+async function rxlOffset(){const v=rxlNum(document.getElementById('rxl-offset').value);if(v==null){rxlMsg(t('rxl_need_level'),true);return;}document.getElementById('rxl-offset').blur();await rxlPost({op:'offset',offset_db:v});}
+async function rxlExport(){
+  const i=rxlShown();if(i==null)return;
+  const d=await rxlPost({op:'export',table:i,station:location.hostname});
+  if(!d||!d.csv)return;
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([d.csv],{type:'text/csv'}));a.download=d.filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+async function rxlImport(inp){
+  const f=inp.files&&inp.files[0];inp.value='';
+  if(!f)return;
+  if(!confirm(t('rxl_import_confirm')))return;
+  const csv=await f.text();
+  await rxlPost({op:'import',csv:csv});
+}
+// The tables are needed on every page that shows a level (radios list).
+setTimeout(rxlRefresh,1500);
+
 function rssiColor(v){if(v==null)return'var(--text3)';if(v>-20)return'var(--accent)';if(v>-30)return'var(--accent2)';if(v>-40)return'var(--warn)';return'var(--danger)';}
 function rssiPct(v){if(v==null)return 0;return Math.max(0,Math.min(100,(v+60)/50*100));}
 function rssiDisplay(m){
+  // A measuring table of the radio's cell (RX alignment) comes first; the one-point estimate
+  // (FLOWSTATION_RSSI_REFERENCE_*) only where no table applies.
+  if(Number.isFinite(m.rssi_dbfs)){
+    const c=m.cell!=null?m.cell:0,x=rxlText(c,m.rssi_dbfs);
+    // Level and S value on two lines, so the column keeps its width.
+    if(x)return {text:x.split(' · ').map(escHtml).join('<br>'),title:rxlNote(c,m.rssi_dbfs)};
+  }
   if(Number.isFinite(m.rssi_dbm)&&m.rssi_dbm_mode==='one-point-reference'){
     return {text:`${m.rssi_dbm.toFixed(1)} dBm`,title:t('rssi_reference_label')};
   }
@@ -20689,7 +20890,7 @@ function roamRenderBrew(){
   if(!b.configured){el.innerHTML=escHtml(t('roam_brew_off'))+fleetRow();return;}
   const wasOpen=!!el.querySelector('details[open]');
   const on=b.extensions.filter(x=>x.offered).length;
-  const cat={'fleet-control':'roam_feat_fleet','bts-info':'roam_feat_roam','handover-v1':'roam_feat_roam','ms-cell':'roam_feat_roam','ms-moved':'roam_feat_roam','ms-reselection':'roam_feat_roam','call-restore':'roam_feat_calls','call-handoff':'roam_feat_calls','cell-directory':'roam_feat_cells','group-access':'roam_feat_groups','group-sds':'roam_feat_groups','dgna-report':'roam_feat_groups','issi-check':'roam_feat_net','mni':'roam_feat_net','sds-time':'roam_feat_other','emergency-end':'roam_feat_other','status-msg':'roam_feat_other','ms-disable':'roam_feat_other','server-notice':'roam_feat_other'};
+  const cat={'fleet-control':'roam_feat_fleet','bts-info':'roam_feat_roam','handover-v1':'roam_feat_roam','ms-cell':'roam_feat_roam','ms-moved':'roam_feat_roam','ms-reselection':'roam_feat_roam','call-restore':'roam_feat_calls','call-handoff':'roam_feat_calls','cell-directory':'roam_feat_cells','group-access':'roam_feat_groups','group-sds':'roam_feat_groups','dgna-report':'roam_feat_groups','issi-check':'roam_feat_net','mni':'roam_feat_net','sds-time':'roam_feat_other','emergency-end':'roam_feat_other','status-msg':'roam_feat_other','ms-disable':'roam_feat_other','server-notice':'roam_feat_other','rssi-dbm':'roam_feat_other'};
   const order=['roam_feat_fleet','roam_feat_roam','roam_feat_calls','roam_feat_cells','roam_feat_groups','roam_feat_net','roam_feat_other'];
   const ext=order.map(k=>{
     const xs=b.extensions.filter(x=>(cat[x.name]||'roam_feat_other')===k);
