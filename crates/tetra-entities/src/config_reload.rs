@@ -36,7 +36,7 @@ fn differs<T: std::fmt::Debug>(a: &T, b: &T) -> bool {
 }
 
 /// The SDR settings that cannot change live: everything but the gains, the antennas (while
-/// set) and the ppm correction; on an SDR of its own (`own`) also the frequencies, which follow
+/// set), the ppm correction, the TX DC offset and the ETSI TX measurement; on an SDR of its own (`own`) also the frequencies, which follow
 /// the cell's carrier.
 fn soapy_fixed_for(s: &tetra_config::bluestation::sec_phy_soapy::CfgSoapySdr, own: bool) -> String {
     let mut s = s.clone();
@@ -51,6 +51,8 @@ fn soapy_fixed_for(s: &tetra_config::bluestation::sec_phy_soapy::CfgSoapySdr, ow
     s.rx_ant = s.rx_ant.as_ref().map(|_| String::new());
     s.tx_ant = s.tx_ant.as_ref().map(|_| String::new());
     s.ppm_err = 0.0;
+    s.tx_dc_offset = (0.0, 0.0);
+    s.etsi_tx_measurement = false;
     debug_with_secrets(&s)
 }
 
@@ -764,6 +766,20 @@ mod tests {
         let mut device = old.clone();
         device.phy_io.soapysdr.as_mut().unwrap().device = Some("driver=other".into());
         assert!(!restart_reasons(&old, &device).is_empty());
+    }
+
+    /// The RF page's ETSI TX measurement switch and TX DC offset apply live, both ways.
+    #[test]
+    fn the_tx_measurement_switch_and_dc_offset_apply_live() {
+        let old = base();
+        let mut new = old.clone();
+        {
+            let s = new.phy_io.soapysdr.as_mut().unwrap();
+            s.etsi_tx_measurement = true;
+            s.tx_dc_offset = (0.002, -0.001);
+        }
+        assert!(restart_reasons(&old, &new).is_empty(), "{:?}", restart_reasons(&old, &new));
+        assert!(restart_reasons(&new, &old).is_empty(), "{:?}", restart_reasons(&new, &old));
     }
 
     #[test]

@@ -34,6 +34,14 @@ pub struct CfgSoapySdr {
     pub rx_ch: Option<usize>,
     /// TX channel number
     pub tx_ch: Option<usize>,
+    /// Constant added to every TX sample (I, Q), in parts of DAC full scale. Set against the
+    /// SDR's own carrier (LO) leakage, measured at the antenna: an equal and opposite offset
+    /// cancels it. 0 = off.
+    pub tx_dc_offset: (f64, f64),
+    /// Measure the generated TX signal's vector error and residual carrier as ETSI TS 100 392-2
+    /// clause 6.6.1.2 (receive filter, whole burst) for the RF page. Off = the snapshot
+    /// readings as before.
+    pub etsi_tx_measurement: bool,
 }
 
 impl CfgSoapySdr {
@@ -90,6 +98,9 @@ pub struct SoapySdrDto {
     pub sample_rate: Option<f64>,
     pub rx_channel: Option<usize>,
     pub tx_channel: Option<usize>,
+    pub tx_dc_offset_i: Option<f64>,
+    pub tx_dc_offset_q: Option<f64>,
+    pub etsi_tx_measurement: Option<bool>,
 
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,

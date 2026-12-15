@@ -14,6 +14,7 @@ use crate::net_telemetry::events::TelemetryEvent;
 use crate::phy::components::soapy_dev;
 
 use super::calibration::{self, CalControl, CalEngine, PhyDevice};
+use super::tx_vector_error;
 use super::demodulator;
 use super::dsp_types::*;
 use super::fcfb;
@@ -237,6 +238,8 @@ impl RxTxDevSoapySdr {
         // A later ppm change retunes and rebuilds the channelizer live (`follow_config`).
         let (bs_carrier_numbers, bs_dl_frequencies, bs_ul_frequencies) =
             carrier_frequencies(&config_guard, soapy_cfg, extra_carriers);
+        let tx_dc_offset = soapy_cfg.tx_dc_offset;
+        let etsi_tx_measurement = soapy_cfg.etsi_tx_measurement;
         let live = LiveSdr {
             cfg: cfg.clone(),
             generation: cfg.config_generation(),
@@ -284,7 +287,12 @@ impl RxTxDevSoapySdr {
             },
 
             tx_dsp: if sdr.tx_enabled() {
-                Some(TxDsp::new(&mut fft_planner, &mut sdr, &phy_config, telemetry))
+                let mut tx = TxDsp::new(&mut fft_planner, &mut sdr, &phy_config, telemetry, etsi_tx_measurement);
+                tx.set_dc_offset(tx_dc_offset);
+                if tx_dc_offset != (0.0, 0.0) {
+                    tracing::info!("PHY: TX DC offset I {:+.5} Q {:+.5}", tx_dc_offset.0, tx_dc_offset.1);
+                }
+                Some(tx)
             } else {
                 None
             },
@@ -313,6 +321,18 @@ impl RxTxDevSoapySdr {
         let config = self.live.cfg.config();
         let Some(new) = config.phy_io.soapysdr.clone() else { return };
         let Some(old) = self.live.applied.replace(new.clone()) else { return };
+        if old.tx_dc_offset != new.tx_dc_offset
+            && let Some(tx) = self.tx_dsp.as_mut()
+        {
+            tx.set_dc_offset(new.tx_dc_offset);
+            tracing::info!("PHY: TX DC offset I {:+.5} Q {:+.5} (live configuration)", new.tx_dc_offset.0, new.tx_dc_offset.1);
+        }
+        if old.etsi_tx_measurement != new.etsi_tx_measurement
+            && let Some(monitor) = self.tx_dsp.as_mut().and_then(|tx| tx.monitor.as_mut())
+        {
+            monitor.set_etsi(new.etsi_tx_measurement);
+            tracing::info!("PHY: ETSI TX measurement {} (live configuration)", if new.etsi_tx_measurement { "on" } else { "off" });
+        }
         let mut changes = sdr_changes(&old, &new);
         // A cell on its own SDR may move to another carrier (same number of carriers): retune
         // like a ppm change. On a shared SDR the reload restarts instead.
@@ -377,7 +397,7 @@ impl RxTxDevSoapySdr {
                 self.rx_dsp = Some(rx);
             }
             if let Some(old_tx) = self.tx_dsp.take() {
-                let mut tx = TxDsp::new(&mut planner, sdr, &phy_config, self.live.telemetry.clone());
+                let mut tx = TxDsp::new(&mut planner, sdr, &phy_config, self.live.telemetry.clone(), new.etsi_tx_measurement);
                 tx.continue_from(old_tx);
                 self.tx_dsp = Some(tx);
             }
@@ -761,10 +781,12 @@ struct TxDsp {
     tx_signal_scratch: Vec<ComplexSample>,
     /// Rate limit for the "too late" warning.
     late_log_next: std::time::Instant,
+    /// Added to every TX sample (`tx_dc_offset_i` / `_q`): cancels the SDR's carrier leakage.
+    dc_offset: ComplexSample,
 }
 
 impl TxDsp {
-    fn new(fft_planner: &mut FftPlanner, sdr: &mut soapyio::SoapyIo, phy_config: &PhyConfig, telemetry: Option<TelemetrySink>) -> Self {
+    fn new(fft_planner: &mut FftPlanner, sdr: &mut soapyio::SoapyIo, phy_config: &PhyConfig, telemetry: Option<TelemetrySink>, etsi_tx_measurement: bool) -> Self {
         let sdr_sample_rate = sdr.tx_sample_rate();
         let fcfb_params = fcfb::SynthesisOutputParameters {
             ifft_size: (sdr_sample_rate / 500.0).round() as usize,
@@ -793,6 +815,7 @@ impl TxDsp {
                 sdr_sample_rate as RealSample,
                 sdr.tx_center_frequency().unwrap(),
                 carriers,
+                etsi_tx_measurement,
             )
         });
 
@@ -804,13 +827,20 @@ impl TxDsp {
             monitor,
             tx_signal_scratch: Vec::new(),
             late_log_next: std::time::Instant::now(),
+            dc_offset: ComplexSample::ZERO,
         }
+    }
+
+    /// Set the TX DC offset (I, Q in parts of full scale).
+    fn set_dc_offset(&mut self, (i, q): (f64, f64)) {
+        self.dc_offset = ComplexSample { re: i as RealSample, im: q as RealSample };
     }
 
     /// Take over the stream position of the synthesizer this one replaces (live ppm change).
     fn continue_from(&mut self, old: TxDsp) {
         self.block_count = old.block_count;
         self.initial_time = old.initial_time;
+        self.dc_offset = old.dc_offset;
     }
 
     /// How many timeslots the stack's next TX slot lies before the earliest slot the SDR can
@@ -913,6 +943,8 @@ impl TxDsp {
         // block N" warnings every few seconds. See FH-BUG (ES4TIX) for the
         // v0.2.2 regression report.
         let want_monitor = self.monitor.as_ref().map(|m| m.should_emit()).unwrap_or(false);
+        // A DC offset changes the samples, so it goes through the scratch copy like the monitor.
+        let use_scratch = want_monitor || self.dc_offset != ComplexSample::ZERO;
 
         // Compute sample count using the (still-current) block_count before we
         // bump it, otherwise sdr.transmit gets a count that's one block ahead.
@@ -923,10 +955,11 @@ impl TxDsp {
         // call it exactly once. When the monitor is active, we copy into the
         // scratch buffer (reused across blocks, allocates once); otherwise we
         // hand the &[ComplexSample] straight to sdr.transmit.
-        if want_monitor {
+        if use_scratch {
             self.tx_signal_scratch.clear();
             self.tx_signal_scratch.extend_from_slice(self.fcfb.process());
-            if let Some(monitor) = self.monitor.as_mut() {
+            add_dc_offset(&mut self.tx_signal_scratch, self.dc_offset);
+            if want_monitor && let Some(monitor) = self.monitor.as_mut() {
                 monitor.observe(&self.tx_signal_scratch, tx_slot, self.block_count);
             }
         }
@@ -935,7 +968,7 @@ impl TxDsp {
         // so we do not end up producing the same block again even if transmit fails.
         self.block_count += 1;
 
-        if want_monitor {
+        if use_scratch {
             let sdr_sample_count = self.tx_signal_scratch.len() as SampleCount * block_count_now;
             sdr.transmit(&self.tx_signal_scratch, Some(sdr_sample_count))?;
         } else {
@@ -950,6 +983,23 @@ impl TxDsp {
         // );
 
         Ok(true)
+    }
+}
+
+/// The last `max` points as interleaved I/Q integers for the dashboard (clamped to ±1.5).
+fn encode_constellation(points: &[ComplexSample], max: usize, scale: RealSample) -> Vec<i16> {
+    let from = points.len().saturating_sub(max);
+    let enc = |v: RealSample| (v.clamp(-1.5, 1.5) * scale).round().clamp(i16::MIN as RealSample, i16::MAX as RealSample) as i16;
+    points[from..].iter().flat_map(|p| [enc(p.re), enc(p.im)]).collect()
+}
+
+/// Add the TX DC offset to every sample (nothing to do for zero).
+fn add_dc_offset(samples: &mut [ComplexSample], dc: ComplexSample) {
+    if dc == ComplexSample::ZERO {
+        return;
+    }
+    for s in samples.iter_mut() {
+        *s += dc;
     }
 }
 
@@ -1120,6 +1170,94 @@ struct TxSignalMonitor {
     /// natural human-readable rate; combined with the front-end smoothing window
     /// it ends up looking rock-stable.
     quality_interval: std::time::Duration,
+    /// Vector error measurement (ETSI TS 100 392-2 clause 6.6.1.2) over one burst of
+    /// consecutive blocks, once per `quality_interval`, computed on its own thread.
+    /// `None` when `etsi_tx_measurement` is off: then nothing of it runs.
+    burst: Option<BurstCapture>,
+}
+
+/// Latest vector error measurement: when, the result, and the carrier it was measured on.
+type BurstResult = Option<(std::time::Instant, tx_vector_error::VectorError, Option<(u16, f64)>)>;
+
+/// Collects consecutive TX blocks for one burst and hands them to the measuring thread, so the
+/// TX path only copies samples.
+struct BurstCapture {
+    samples: Vec<ComplexSample>,
+    len: usize,
+    collecting: bool,
+    next: std::time::Instant,
+    carrier: Option<(u16, f64)>,
+    tx: Option<std::sync::mpsc::SyncSender<(Vec<ComplexSample>, f64, Option<(u16, f64)>)>>,
+    result: std::sync::Arc<std::sync::Mutex<BurstResult>>,
+}
+
+impl BurstCapture {
+    /// A result older than this is not shown (the measuring thread fell behind or stopped).
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3);
+
+    fn new(sample_rate: RealSample, carrier: Option<(u16, f64)>) -> Self {
+        let sps = sample_rate / tx_vector_error::SYMBOL_RATE;
+        let symbols = tx_vector_error::BURST_SYMBOLS + 2 * (tx_vector_error::FILTER_SPAN_SYMBOLS + 1) + 4;
+        let len = (symbols as RealSample * sps).ceil() as usize;
+        let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<ComplexSample>, f64, Option<(u16, f64)>)>(1);
+        let out = result.clone();
+        let spawned = std::thread::Builder::new().name("tx-vector-error".into()).spawn(move || {
+            let taps = tx_vector_error::rrc_taps(sample_rate, tx_vector_error::FILTER_SPAN_SYMBOLS);
+            while let Ok((samples, offset_hz, carrier)) = rx.recv() {
+                let mixed;
+                let input = if offset_hz.abs() > 1.0 {
+                    mixed = tx_vector_error::downconvert(&samples, offset_hz, sample_rate);
+                    &mixed
+                } else {
+                    &samples
+                };
+                if let Some(ve) = tx_vector_error::measure(input, sample_rate, &taps)
+                    && let Ok(mut g) = out.lock()
+                {
+                    *g = Some((std::time::Instant::now(), ve, carrier));
+                }
+            }
+        });
+        Self {
+            samples: Vec::new(),
+            len,
+            collecting: false,
+            next: std::time::Instant::now(),
+            carrier,
+            tx: spawned.ok().map(|_| tx),
+            result,
+        }
+    }
+
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.tx.is_some() && (self.collecting || now >= self.next)
+    }
+
+    /// Take the block if a burst is being collected (or one is due), and send a complete one.
+    fn push(&mut self, block: &[ComplexSample], now: std::time::Instant, center_frequency: f64) {
+        let Some(tx) = self.tx.as_ref() else { return };
+        if !self.collecting {
+            if now < self.next {
+                return;
+            }
+            self.collecting = true;
+            self.samples.clear();
+            self.next = now + std::time::Duration::from_secs(1);
+        }
+        self.samples.extend_from_slice(block);
+        if self.samples.len() >= self.len {
+            self.collecting = false;
+            let offset = self.carrier.map_or(0.0, |(_, f)| f - center_frequency);
+            // A busy measuring thread just skips this burst.
+            let _ = tx.try_send((std::mem::take(&mut self.samples), offset, self.carrier));
+        }
+    }
+
+    fn latest(&self) -> BurstResult {
+        let g = self.result.lock().ok()?;
+        g.as_ref().filter(|(t, _, _)| t.elapsed() < Self::MAX_AGE).cloned()
+    }
 }
 
 impl TxSignalMonitor {
@@ -1133,6 +1271,7 @@ impl TxSignalMonitor {
         sample_rate: RealSample,
         center_frequency: f64,
         carriers: Vec<(u16, f64)>,
+        etsi_tx_measurement: bool,
     ) -> Self {
         let fft = fft_planner.plan_fft_forward(Self::FFT_LEN);
         let window = (0..Self::FFT_LEN)
@@ -1141,6 +1280,7 @@ impl TxSignalMonitor {
                 0.5 - 0.5 * phase.cos()
             })
             .collect();
+        let burst = etsi_tx_measurement.then(|| BurstCapture::new(sample_rate, carriers.first().copied()));
         Self {
             sink,
             sample_rate,
@@ -1155,6 +1295,16 @@ impl TxSignalMonitor {
             next_quality_emit: std::time::Instant::now(),
             visual_interval: std::time::Duration::from_millis(200),
             quality_interval: std::time::Duration::from_millis(1000),
+            burst,
+        }
+    }
+
+    /// Switch the burst measurement on or off (off drops it and ends its thread).
+    fn set_etsi(&mut self, on: bool) {
+        if on && self.burst.is_none() {
+            self.burst = Some(BurstCapture::new(self.sample_rate, self.carriers.first().copied()));
+        } else if !on {
+            self.burst = None;
         }
     }
 
@@ -1163,11 +1313,14 @@ impl TxSignalMonitor {
     /// no telemetry is due.
     fn should_emit(&self) -> bool {
         let now = std::time::Instant::now();
-        now >= self.next_visual_emit || now >= self.next_quality_emit
+        now >= self.next_visual_emit || now >= self.next_quality_emit || self.burst.as_ref().is_some_and(|b| b.due(now))
     }
 
     fn observe(&mut self, samples: &[ComplexSample], _tx_slots: &[TxSlotBits], _block_count: fcfb::BlockCount) {
         let now = std::time::Instant::now();
+        if let Some(burst) = self.burst.as_mut() {
+            burst.push(samples, now, self.center_frequency);
+        }
         let need_visual = now >= self.next_visual_emit;
         let need_quality = now >= self.next_quality_emit;
         if (!need_visual && !need_quality) || samples.len() < Self::FFT_LEN {
@@ -1237,6 +1390,11 @@ impl TxSignalMonitor {
         // ring and produce bogus EVM. Pick the strongest configured carrier and
         // mix it down before doing symbol-rate IQ/EVM.
         let constellation_carrier = self.select_constellation_carrier(&mag2);
+        if constellation_carrier.is_some()
+            && let Some(burst) = self.burst.as_mut()
+        {
+            burst.carrier = constellation_carrier;
+        }
         let mixed_samples;
         let constellation_samples = if let Some((_, carrier_freq_hz)) = constellation_carrier {
             let offset_hz = (carrier_freq_hz - self.center_frequency) as RealSample;
@@ -1250,7 +1408,17 @@ impl TxSignalMonitor {
             samples
         };
         self.reset_constellation_history_if_needed(constellation_carrier.map(|(carrier_num, _)| carrier_num));
-        let (constellation_iq, evm_pct) = self.measured_constellation_with_evm(constellation_samples);
+        let (constellation_iq, snapshot_evm_pct) = self.measured_constellation_with_evm(constellation_samples);
+        // The burst measurement (receive filter, clause 6.6.1.2) replaces the snapshot
+        // constellation once it has a result: the snapshot samples the transmit-filtered signal
+        // without a receive filter, so its points scatter by inter-symbol interference.
+        let latest = self.burst.as_ref().and_then(|b| b.latest());
+        let etsi = self.burst.is_some();
+        let constellation_iq = match &latest {
+            Some((_, ve, _)) => encode_constellation(&ve.points, Self::CONSTELLATION_POINTS, Self::CONSTELLATION_ENCODE_SCALE),
+            None => constellation_iq,
+        };
+        let constellation_carrier = latest.as_ref().map_or(constellation_carrier, |(_, _, c)| *c);
 
         // ── Fast visual emit ─────────────────────────────────────────────
         if need_visual {
@@ -1296,10 +1464,20 @@ impl TxSignalMonitor {
             };
             let iq_phase_imbalance_deg = phase_sin.asin().to_degrees();
 
-            // Carrier leakage: DC-bin power vs total.
-            let dc_power = mag2[0];
-            let total_power: RealSample = mag2.iter().sum::<RealSample>().max(1.0e-12);
-            let carrier_leakage_db = 10.0 * (dc_power / total_power).max(1.0e-12).log10();
+            // With `etsi_tx_measurement`: vector error and residual carrier (|C0/C1|, in dB)
+            // from the last burst, NaN (no value on the page) until the first one. Without it:
+            // the snapshot readings exactly as before.
+            let (evm_pct, evm_peak_pct, carrier_leakage_db) = if etsi {
+                match latest.as_ref() {
+                    Some((_, ve, _)) => (ve.rms * 100.0, ve.peak * 100.0, 20.0 * ve.residual_carrier.max(1.0e-6).log10()),
+                    None => (RealSample::NAN, RealSample::NAN, RealSample::NAN),
+                }
+            } else {
+                // Carrier leakage: DC-bin power vs total.
+                let dc_power = mag2[0];
+                let total_power: RealSample = mag2.iter().sum::<RealSample>().max(1.0e-12);
+                (snapshot_evm_pct, RealSample::NAN, 10.0 * (dc_power / total_power).max(1.0e-12).log10())
+            };
 
             // Occupied bandwidth (ETSI 99%).
             let occupied_bandwidth_hz = occupied_bandwidth(&mag2, self.sample_rate, 0.99);
@@ -1307,6 +1485,7 @@ impl TxSignalMonitor {
             self.sink.send(TelemetryEvent::TxQuality {
                 papr_db,
                 evm_pct,
+                evm_peak_pct,
                 evm_carrier: constellation_carrier,
                 dc_offset_i,
                 dc_offset_q,
@@ -1686,6 +1865,103 @@ impl SdrHealthMonitor {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+
+    /// Our own downlink chain (modulator, 4-sample pulse filter, synthesis filter bank at
+    /// 600 kHz) measured as ETSI TS 100 392-2 clause 6.6.1.2: well inside the 10 % RMS and 30 %
+    /// peak vector error and the 5 % residual carrier. The snapshot EVM the RF page showed
+    /// before (no receive filter, a few symbols) reads far higher on the same signal.
+    #[test]
+    fn our_tx_chain_meets_the_etsi_vector_error_limits() {
+        let fs = 600_000.0;
+        let carrier = 438_025_000.0;
+        let mut planner = FftPlanner::new();
+        let params = fcfb::SynthesisOutputParameters {
+            ifft_size: (fs / 500.0) as usize,
+            center_frequency: carrier,
+            sample_rate: fs,
+            overlap: fcfb::Overlap::O1_4,
+        };
+        let mut fcfb = fcfb::SynthesisOutputProcessor::new(&mut planner, params);
+        let mut chan = ModulatorChannel::new(&mut planner, params, carrier, modulator::Mode::Dl);
+        // Pseudo-random bits for every slot.
+        let mut lfsr: u32 = 0x1234_5678;
+        let mut slot_bits = || -> Vec<u8> {
+            (0..510)
+                .map(|_| {
+                    lfsr ^= lfsr << 13;
+                    lfsr ^= lfsr >> 17;
+                    lfsr ^= lfsr << 5;
+                    (lfsr & 1) as u8
+                })
+                .collect()
+        };
+        let mut time = tetra_core::TdmaTime::default();
+        let mut bits = slot_bits();
+        let mut out = Vec::new();
+        let mut block: fcfb::BlockCount = 0;
+        while out.len() < 30_000 {
+            let tx = TxSlotBits { carrier_num: 1521, time, slot: Some(&bits) };
+            if !chan.prepare(block, &tx) {
+                time = time.add_timeslots(1);
+                bits = slot_bits();
+                continue;
+            }
+            chan.commit(&mut fcfb, block);
+            out.extend_from_slice(fcfb.process());
+            block += 1;
+        }
+        // Skip the start-up (filters filling, silence before the first slot).
+        let signal = &out[10_000..];
+        let taps = tx_vector_error::rrc_taps(fs as RealSample, tx_vector_error::FILTER_SPAN_SYMBOLS);
+        let ve = tx_vector_error::measure(signal, fs as RealSample, &taps).expect("measured");
+        eprintln!("our chain: RMS {:.2} %, peak {:.2} %, C0 {:.1} dB", ve.rms * 100.0, ve.peak * 100.0, 20.0 * ve.residual_carrier.max(1e-6).log10());
+        assert!(ve.rms < 0.05, "RMS vector error {}", ve.rms);
+        assert!(ve.peak < 0.15, "peak vector error {}", ve.peak);
+        assert!(ve.residual_carrier < 0.01, "residual carrier {}", ve.residual_carrier);
+
+        // A carrier off the SDR centre (ppm correction) must read the same.
+        for hz in [20.0f64, 200.0, -500.0] {
+            let shifted = tx_vector_error::downconvert(signal, -hz, fs as RealSample);
+            let off = tx_vector_error::measure(&shifted, fs as RealSample, &taps).expect("measured");
+            assert!(off.rms < 0.05 && off.peak < 0.15, "{hz} Hz off centre: RMS {} peak {}", off.rms, off.peak);
+        }
+
+        // The old snapshot reading on the same samples (one block, no receive filter).
+        let (tx_sink, _rx) = crate::net_telemetry::channel::telemetry_channel();
+        let mut monitor = TxSignalMonitor::new(&mut planner, tx_sink, fs as RealSample, carrier, vec![(1521, carrier)], false);
+        let (_, snapshot_evm_pct) = monitor.measured_constellation_with_evm(&signal[..900]);
+        eprintln!("snapshot reading: {snapshot_evm_pct:.2} %");
+        assert!(snapshot_evm_pct > 2.0 * ve.rms * 100.0, "snapshot {snapshot_evm_pct} % vs {} %", ve.rms * 100.0);
+    }
+
+    #[test]
+    fn a_zero_dc_offset_leaves_the_samples_alone() {
+        let orig = vec![ComplexSample { re: 0.1, im: -0.2 }, ComplexSample { re: -0.3, im: 0.4 }];
+        let mut v = orig.clone();
+        add_dc_offset(&mut v, ComplexSample::ZERO);
+        assert_eq!(v, orig);
+        add_dc_offset(&mut v, ComplexSample { re: 0.01, im: -0.02 });
+        assert!((v[0].re - 0.11).abs() < 1e-6 && (v[1].im - 0.38).abs() < 1e-6);
+    }
+
+    /// With the switch off the monitor runs no burst measurement at all (no thread, the TX
+    /// path is asked for samples only when the snapshot readings are due, as before).
+    #[test]
+    fn the_etsi_measurement_is_off_unless_switched_on() {
+        let mut planner = FftPlanner::new();
+        let (sink, _rx) = crate::net_telemetry::channel::telemetry_channel();
+        let mut m = TxSignalMonitor::new(&mut planner, sink, 600_000.0, 438_025_000.0, vec![(1521, 438_025_000.0)], false);
+        assert!(m.burst.is_none());
+        m.next_visual_emit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        m.next_quality_emit = m.next_visual_emit;
+        assert!(!m.should_emit());
+        m.set_etsi(true);
+        assert!(m.burst.is_some());
+        assert!(m.should_emit(), "a burst is due at once");
+        m.set_etsi(false);
+        assert!(m.burst.is_none());
+        assert!(!m.should_emit());
+    }
 
     fn soapy() -> CfgSoapySdr {
         let cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../../example_config/config.toml")).unwrap();

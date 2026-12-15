@@ -1510,11 +1510,14 @@ password = "secret"
         let mut cell = get_cell_profile(cfg.to_str().unwrap(), "Default").unwrap();
         cell["cell_info"]["location_area"] = serde_json::json!(7);
         cell["phy_io"]["soapysdr"]["device"] = serde_json::json!("driver=sx");
-        put_cell_profile(cfg.to_str().unwrap(), "Default", &cell).unwrap();
         let before = read_active(cfg.to_str().unwrap()).brew;
         let extra_cfg = networks_toml(extra).replacen("rx_freq = 433025000.0\n", "rx_freq = 433025000.0\ndevice = \"driver=sx\"\n", 1);
         fs::write(&cfg, &extra_cfg).unwrap();
         tetra_config::bluestation::parsing::from_toml_str(&extra_cfg).unwrap();
+        // The profile is edited after the last config save, so Apply takes it as edited
+        // (a config saved after the profile would win: `sync_active_with_live`).
+        tick();
+        put_cell_profile(cfg.to_str().unwrap(), "Default", &cell).unwrap();
         assert!(networks_managed_at(cfg.to_str().unwrap()));
 
         apply_profiles(cfg.to_str().unwrap(), "Default", Some(&brew)).unwrap();
