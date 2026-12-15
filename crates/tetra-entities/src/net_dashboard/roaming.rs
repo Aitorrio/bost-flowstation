@@ -788,7 +788,7 @@ pub fn apply_roaming(original: &str, body: &JsonValue) -> Result<String, String>
     }
 
     collapse_single_network(&mut table);
-    let text = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let text = super::profiles::render_keeping_comments(original, &table)?;
     let mut cfg = parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
     cfg.validate().map_err(|e| format!("resulting config is invalid: {e}"))?;
     // What the cells will broadcast: own list plus siblings must still fit and stay unique.
@@ -885,7 +885,7 @@ pub fn presence_check_off(original: &str) -> Result<String, String> {
             cell_info.remove("presence_check_secs");
         }
     }
-    let text = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let text = super::profiles::render_keeping_comments(original, &table)?;
     let cfg = parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
     cfg.validate().map_err(|e| format!("resulting config is invalid: {e}"))?;
     if let Some((id, secs)) = presence_by_cell(&cfg).into_iter().find(|(_, s)| *s != 0) {

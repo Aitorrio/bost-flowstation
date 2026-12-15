@@ -439,7 +439,7 @@ pub fn apply_changes(original: &str, changes: &JsonValue) -> Result<String, Stri
                 ni.insert("mnc".into(), TomlValue::Integer(roaming::int_in(v, "net_info.mnc", 0, 16383)?));
             }
         }
-        text = toml::to_string(&table).map_err(|e| e.to_string())?;
+        text = crate::net_dashboard::profiles::render_keeping_comments(&text, &table)?;
     }
 
     if let Some(o) = obj.get("ota").filter(|o| !o.is_null()) {
@@ -453,7 +453,7 @@ pub fn apply_changes(original: &str, changes: &JsonValue) -> Result<String, Stri
     if let Some(list) = obj.get("raw").filter(|r| !r.is_null()) {
         let mut table: Table = toml::from_str(&text).map_err(|e| format!("config does not parse: {e}"))?;
         apply_raw(&mut table, list)?;
-        text = toml::to_string(&table).map_err(|e| e.to_string())?;
+        text = crate::net_dashboard::profiles::render_keeping_comments(&text, &table)?;
     }
 
     cells::validated(&text)?;
@@ -781,6 +781,32 @@ username = "1000002"
 password = "alsosecret"
 fleet_control = true
 "#;
+
+    #[test]
+    fn a_change_from_the_server_or_a_page_keeps_comments_and_order() {
+        let commented = BASE
+            .replace("[cell_info]\n", "# My notes on this cell\n[cell_info]\n")
+            .replace("location_area = 1\n", "location_area = 1 # agreed with the neighbours\ncolour_code = 3\n")
+            .replace("[brew]\n", "# Home server\n[brew]\nwhitelisted_ssis = [91, 92]\n");
+        assert!(commented.contains("# Home server") && commented.contains("# My notes"), "fixture");
+        // The server: a page field (brew), a cell value and a single value of the file.
+        let changes = json!({
+            "brew": {"host": "other.example.org", "port": 443, "tls": true, "username": 1000002, "password": ""},
+            "cells": [{"id": 0, "colour_code": 5}],
+            "raw": [{"path": ["cell_info", "location_area"], "value": 7}],
+        });
+        let t = apply_changes(&commented, &changes).unwrap();
+        for keep in ["# My notes on this cell", "# agreed with the neighbours", "# Home server", "whitelisted_ssis = [91, 92]"] {
+            assert!(t.contains(keep), "lost {keep:?} in:\n{t}");
+        }
+        assert!(t.contains("host = \"other.example.org\"") && t.contains("location_area = 7") && t.contains("colour_code = 5"), "{t}");
+        assert!(t.find("[phy_io]").unwrap() < t.find("[net_info]").unwrap() && t.find("[net_info]").unwrap() < t.find("[cell_info]").unwrap(), "order kept:\n{t}");
+        // The Infrastructure page and the presence switch.
+        let t = roaming::apply_roaming(&commented, &json!({"presence_check_secs": 60})).unwrap();
+        assert!(t.contains("# My notes on this cell") && t.contains("# Home server") && t.contains("presence_check_secs = 60"), "{t}");
+        let t = roaming::presence_check_off(&commented).unwrap();
+        assert!(t.contains("# agreed with the neighbours") && t.contains("presence_check_secs = 0"), "{t}");
+    }
 
     #[test]
     fn hash_ignores_layout_comments_and_the_fleet_switch() {

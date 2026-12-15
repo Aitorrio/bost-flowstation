@@ -8061,6 +8061,7 @@ function paintIcons(root){
 // ── i18n ─────────────────────────────────────────────────────────────────
 const LANGS={
   en:{
+    cfg_not_loaded:'The config was not loaded from the station, so nothing is saved. Open the Config page again.',cfg_changed_elsewhere:'The config changed on the station since this page loaded it. Nothing was saved.',cfg_changed_redo:'The form now shows the current config: make your change again.',cfg_changed_title:'Config changed elsewhere',cfg_changed_reload_raw:'The config file changed on the station since this editor loaded it (form, another page or tab, Fleet Control). Your text was not saved.\nLoad the current file? Your changes in this editor are lost; copy them first if you need them.',cfg_changed_reload:'Load current file',cfg_reloaded:'Current config loaded',
     log_page:'Page',secp_keys_n:'key(s)',
     rxl_title:'RX alignment (dBm)',rxl_help:'Feed a continuous TETRA test signal of a known level into the RX input of the SDR (transmitter on a dummy load, after a warm-up of about 25 minutes), enter the level and press Take over. Repeat in 1 dB steps. From two points on, levels are shown in dBm. The table must be measured again after every change of the RX gain or of the SDR; a change of hardware cannot be detected.',rxl_cell:'Cell',rxl_table:'Table',rxl_offset:'Correction in front of the SDR (dB)',rxl_set:'Set',rxl_new:'New table',rxl_rename:'Rename',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Clear table',rxl_del_table:'Delete table',rxl_live:'Measured now',rxl_level_in:'Level at the RX input (dBm)',rxl_take:'Take over',rxl_step:'Then lower the field by (dB)',rxl_step_help:'Only a typing aid: after every Take over, the level field is lowered by this many dB, so a row of steps needs only the generator and one key. Example: 1 and a start at -40 gives -41, -42 and so on. 0 leaves the field as it is, a negative value counts upwards. It changes nothing about the measurement.',rxl_live_hint:'mean over 1 s · moving ±{s} dB',rxl_no_live:'no level: the receiver of this cell is not running',rxl_settings:'Applies to: {s}',rxl_no_rx:'The receive settings of this cell are not known yet.',rxl_st_valid:'Table valid: {n}',rxl_st_type:'Type table in use: {n}',rxl_st_invalid:'Table not valid: measured at other receive settings',rxl_st_not_rising:'Points do not fit: a higher level measured lower. Delete the wrong point.',rxl_st_none:'No table: levels stay in dBFS',rxl_coarse:'coarse steps',rxl_coarse_long:'Steps wider than 1 dB: reduced validity between the points.',rxl_kind_imported:'imported',rxl_kind_type:'type table',rxl_other_settings:'other receive settings',rxl_no_table:'no table yet',rxl_start:'Create a table first (New table).',rxl_few:'At least two points are needed.',rxl_range:'Measured from {lo} to {hi} dBm ({n} points). Outside, the curve is continued and the value marked with ≈.',rxl_type_long:'Table of the device type, not measured on this device: values are marked with ≈ until you measure your own.',rxl_measured_at:'Measured at: {s}.',rxl_th_dbm:'Level at the input (dBm)',rxl_th_s:'S value',rxl_th_dbfs:'Measured (dBFS)',rxl_offset_help:'The table is measured at the RX input of the SDR. Everything between your reference point (for example the antenna socket or the duplexer input) and the SDR goes into this one value: cable, duplexer, filter, preamplifier. A loss is positive (3 dB of cable and duplexer loss: 3), a gain negative (preamplifier with 15 dB: -15); the level shown is the one at the SDR plus this value. Measure it, do not estimate it. 0: levels are shown at the RX input of the SDR. The S value is shown either way.',rxl_th_diff:'Difference (dB)',rxl_th_spread:'Moving',rxl_th_at:'Measured at',rxl_del:'Delete',rxl_name_prompt:'Name of the table (for example SDR and RX gain):',rxl_need_level:'Enter a level in dB (for example -90 or -90,5).',rxl_clear_confirm:'Remove all points of this table?',rxl_del_table_confirm:'Delete this table with all its points?',rxl_import_confirm:'An imported table applies to the current receive settings of this cell. Only a table measured on this very hardware is an alignment; a table of another device is a type table at best. Import?',rxl_err:'Not done: {e}',rxl_ref_sdr:'at the RX input of the SDR',rxl_ref_ant:'at the reference point (correction set)',rxl_continued:'outside the measured range',rxl_type_note:'type table, not measured on this device',
     presence_notice_title:'Presence check is on: please switch it off!',presence_notice_body:'This station sends every radio that was silent for {secs} s a D-LOCATION UPDATE COMMAND. That causes trouble with many radios: some show a short loss of signal or register anew at every check, and with authentication a check can start a new authentication. We strongly recommend switching it off.',presence_notice_off:'Switch off now (recommended)',presence_notice_keep:'Keep it on',presence_notice_ack:'I know what I am doing: the presence check can cause errors. If errors occur, I switch it off first.',presence_notice_done_title:'Presence check off',presence_notice_done:'The presence check is now off on every cell (checked on the running station).',presence_notice_still:'The presence check is still on: running {run} s, saved {cfg} s. Set it to 0 on the Infrastructure page.',presence_notice_gone:'When it is off, a radio that loses the connection without signing off stays active on this station until the next periodic registration check signs it off (every {period}).',presence_notice_gone_never:'When it is off, a radio that loses the connection without signing off stays active on this station, because the periodic registration check is off as well (periodic_registration_secs = 0).',presence_period_h:'{n} h',presence_period_min:'{n} min',
@@ -9055,6 +9056,7 @@ const LANGS={
     tg_cat_system_ip:'Info IP sistem',tg_cat_system_ip_hint:'După pornire și la schimbarea unei adrese: nume gazdă, LAN, WAN și Wi-Fi',
   },
   de:{
+    cfg_not_loaded:'Die Config wurde nicht von der Station geladen, deshalb wird nichts gespeichert. Öffne die Seite Config noch einmal.',cfg_changed_elsewhere:'Die Config wurde auf der Station geändert, seit diese Seite sie geladen hat. Es wurde nichts gespeichert.',cfg_changed_redo:'Das Formular zeigt jetzt die aktuelle Config: mach deine Änderung noch einmal.',cfg_changed_title:'Config wurde woanders geändert',cfg_changed_reload_raw:'Die Config-Datei wurde auf der Station geändert, seit dieser Editor sie geladen hat (Formular, andere Seite oder Tab, Fleet Control). Dein Text wurde nicht gespeichert.\nAktuelle Datei laden? Deine Änderungen in diesem Editor gehen verloren; kopier sie vorher, wenn du sie brauchst.',cfg_changed_reload:'Aktuelle Datei laden',cfg_reloaded:'Aktuelle Config geladen',
     log_page:'Seite',secp_keys_n:'Schlüssel',
     rxl_title:'RX-Abgleich (dBm)',rxl_help:'Ein TETRA-Dauersignal mit bekanntem Pegel am RX-Eingang des SDR einspeisen (Sender an der Dummyload, nach etwa 25 Minuten Einlaufphase), den Pegel eintragen und Übernehmen drücken. In 1-dB-Schritten wiederholen. Ab zwei Punkten werden Pegel in dBm angezeigt. Nach jeder Änderung der RX-Verstärkung oder des SDR muss die Tabelle neu gemessen werden; eine geänderte Hardware kann nicht erkannt werden.',rxl_cell:'Zelle',rxl_table:'Tabelle',rxl_offset:'Korrekturwert vor dem SDR (dB)',rxl_set:'Setzen',rxl_new:'Neue Tabelle',rxl_rename:'Umbenennen',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Tabelle leeren',rxl_del_table:'Tabelle löschen',rxl_live:'Gemessen jetzt',rxl_level_in:'Pegel am RX-Eingang (dBm)',rxl_take:'Übernehmen',rxl_step:'Danach Feld verringern um (dB)',rxl_step_help:'Nur eine Tipphilfe: nach jedem Übernehmen wird das Pegelfeld um so viele dB kleiner gestellt, damit eine Messreihe nur den Generator und eine Taste braucht. Beispiel: 1 und Start bei -40 ergibt -41, -42 und so weiter. 0 lässt das Feld, wie es ist, ein negativer Wert zählt nach oben. An der Messung ändert es nichts.',rxl_live_hint:'Mittel über 1 s · Schwankung ±{s} dB',rxl_no_live:'kein Pegel: der Empfänger dieser Zelle läuft nicht',rxl_settings:'Gilt für: {s}',rxl_no_rx:'Die Empfangseinstellungen dieser Zelle sind noch nicht bekannt.',rxl_st_valid:'Tabelle gültig: {n}',rxl_st_type:'Typ-Tabelle in Verwendung: {n}',rxl_st_invalid:'Tabelle ungültig: bei anderen Empfangseinstellungen gemessen',rxl_st_not_rising:'Punkte passen nicht zusammen: ein höherer Pegel wurde niedriger gemessen. Den falschen Punkt löschen.',rxl_st_none:'Keine Tabelle: Pegel bleiben in dBFS',rxl_coarse:'grobe Schritte',rxl_coarse_long:'Schritte größer als 1 dB: reduzierte Aussagekraft zwischen den Punkten.',rxl_kind_imported:'importiert',rxl_kind_type:'Typ-Tabelle',rxl_other_settings:'andere Empfangseinstellungen',rxl_no_table:'noch keine Tabelle',rxl_start:'Zuerst eine Tabelle anlegen (Neue Tabelle).',rxl_few:'Es braucht mindestens zwei Punkte.',rxl_range:'Gemessen von {lo} bis {hi} dBm ({n} Punkte). Außerhalb wird die Kurve fortgesetzt und der Wert mit ≈ gekennzeichnet.',rxl_type_long:'Tabelle des Gerätetyps, nicht an diesem Gerät gemessen: Werte tragen ≈, bis selbst gemessen wurde.',rxl_measured_at:'Gemessen bei: {s}.',rxl_th_dbm:'Pegel am Eingang (dBm)',rxl_th_s:'S-Stufe',rxl_th_dbfs:'Gemessen (dBFS)',rxl_offset_help:'Die Tabelle wird am RX-Eingang des SDR gemessen. Alles zwischen deinem Bezugspunkt (zum Beispiel Antennenbuchse oder Duplexer-Eingang) und dem SDR kommt in diesen einen Wert: Kabel, Duplexer, Filter, Vorverstärker. Eine Dämpfung ist positiv (3 dB Kabel und Duplexer: 3), eine Verstärkung negativ (Vorverstärker mit 15 dB: -15); angezeigt wird der Pegel am SDR plus dieser Wert. Den Wert messen, nicht schätzen. 0: Pegel gelten am RX-Eingang des SDR. Die S-Stufe wird in beiden Fällen angezeigt.',rxl_th_diff:'Differenz (dB)',rxl_th_spread:'Schwankung',rxl_th_at:'Gemessen am',rxl_del:'Löschen',rxl_name_prompt:'Name der Tabelle (zum Beispiel SDR und RX-Verstärkung):',rxl_need_level:'Einen Pegel in dB eintragen (zum Beispiel -90 oder -90,5).',rxl_clear_confirm:'Alle Punkte dieser Tabelle entfernen?',rxl_del_table_confirm:'Diese Tabelle mit allen Punkten löschen?',rxl_import_confirm:'Eine importierte Tabelle gilt für die aktuellen Empfangseinstellungen dieser Zelle. Ein Abgleich ist nur eine Tabelle, die an genau dieser Hardware gemessen wurde; die Tabelle eines anderen Geräts ist höchstens eine Typ-Tabelle. Importieren?',rxl_err:'Nicht ausgeführt: {e}',rxl_ref_sdr:'am RX-Eingang des SDR',rxl_ref_ant:'am Bezugspunkt (Korrekturwert gesetzt)',rxl_continued:'außerhalb des gemessenen Bereichs',rxl_type_note:'Typ-Tabelle, nicht an diesem Gerät gemessen',
     presence_notice_title:'Präsenz-Check ist an: bitte ausschalten!',presence_notice_body:'Diese Station schickt jedem Funkgerät, das {secs} s still war, ein D-LOCATION UPDATE COMMAND. Das macht mit vielen Funkgeräten Probleme: manche zeigen bei jedem Check kurz keinen Empfang oder melden sich neu an, und mit Authentisierung kann ein Check eine neue Authentisierung auslösen. Wir empfehlen dringend, ihn auszuschalten.',presence_notice_off:'Jetzt ausschalten (empfohlen)',presence_notice_keep:'Eingeschaltet lassen',presence_notice_ack:'Ich weiß, was ich tue: Der Präsenz-Check kann Fehler verursachen. Wenn Fehler auftreten, schalte ich ihn als Erstes aus.',presence_notice_done_title:'Präsenz-Check aus',presence_notice_done:'Der Präsenz-Check ist jetzt auf allen Zellen aus (an der laufenden Station geprüft).',presence_notice_still:'Der Präsenz-Check ist noch an: laufend {run} s, gespeichert {cfg} s. Stell ihn auf der Seite Infrastructure auf 0.',presence_notice_gone:'Ist er aus, bleibt ein Funkgerät, das die Verbindung verliert, ohne sich abzumelden, auf dieser Station aktiv, bis es die nächste periodische Registrierungsprüfung abmeldet (Intervall: {period}).',presence_notice_gone_never:'Ist er aus, bleibt ein Funkgerät, das die Verbindung verliert, ohne sich abzumelden, auf dieser Station aktiv, weil auch die periodische Registrierungsprüfung aus ist (periodic_registration_secs = 0).',presence_period_h:'{n} Std.',presence_period_min:'{n} Min.',
@@ -10397,6 +10399,7 @@ const LANGS={
     tg_cat_system_ip_hint:'Nach einem Start und wenn sich eine Adresse ändert: Hostname, LAN, WAN und WLAN',
   },
   es:{
+    cfg_not_loaded:'La configuración no se cargó desde la estación, así que no se guarda nada. Abre de nuevo la página Config.',cfg_changed_elsewhere:'La configuración cambió en la estación desde que esta página la cargó. No se guardó nada.',cfg_changed_redo:'El formulario muestra ahora la configuración actual: haz tu cambio de nuevo.',cfg_changed_title:'La configuración cambió en otro sitio',cfg_changed_reload_raw:'El archivo de configuración cambió en la estación desde que este editor lo cargó (formulario, otra página o pestaña, Fleet Control). Tu texto no se guardó.\n¿Cargar el archivo actual? Se pierden tus cambios en este editor; cópialos antes si los necesitas.',cfg_changed_reload:'Cargar el archivo actual',cfg_reloaded:'Configuración actual cargada',
     log_page:'Página',secp_keys_n:'clave(s)',
     rxl_title:'Ajuste de RX (dBm)',rxl_help:'Inyecta una señal de prueba TETRA continua de nivel conocido en la entrada RX del SDR (transmisor en carga artificial, tras unos 25 minutos de calentamiento), escribe el nivel y pulsa Aceptar. Repite en pasos de 1 dB. A partir de dos puntos los niveles se muestran en dBm. La tabla debe medirse de nuevo tras cada cambio de la ganancia RX o del SDR; un cambio de hardware no se puede detectar.',rxl_cell:'Celda',rxl_table:'Tabla',rxl_offset:'Corrección antes del SDR (dB)',rxl_set:'Fijar',rxl_new:'Tabla nueva',rxl_rename:'Renombrar',rxl_export:'Exportar',rxl_import:'Importar',rxl_clear:'Vaciar tabla',rxl_del_table:'Borrar tabla',rxl_live:'Medido ahora',rxl_level_in:'Nivel en la entrada RX (dBm)',rxl_take:'Aceptar',rxl_step:'Después bajar el campo en (dB)',rxl_step_help:'Solo una ayuda para escribir: tras cada Aceptar el campo de nivel baja estos dB, para que una serie de pasos solo necesite el generador y una tecla. Ejemplo: 1 y un inicio en -40 da -41, -42, etc. 0 deja el campo como está, un valor negativo cuenta hacia arriba. No cambia nada en la medida.',rxl_live_hint:'media de 1 s · variación ±{s} dB',rxl_no_live:'sin nivel: el receptor de esta celda no está en marcha',rxl_settings:'Válido para: {s}',rxl_no_rx:'Aún no se conocen los ajustes de recepción de esta celda.',rxl_st_valid:'Tabla válida: {n}',rxl_st_type:'Tabla de tipo en uso: {n}',rxl_st_invalid:'Tabla no válida: medida con otros ajustes de recepción',rxl_st_not_rising:'Los puntos no encajan: un nivel más alto se midió más bajo. Borra el punto erróneo.',rxl_st_none:'Sin tabla: los niveles siguen en dBFS',rxl_coarse:'pasos gruesos',rxl_coarse_long:'Pasos de más de 1 dB: validez reducida entre los puntos.',rxl_kind_imported:'importada',rxl_kind_type:'tabla de tipo',rxl_other_settings:'otros ajustes de recepción',rxl_no_table:'aún sin tabla',rxl_start:'Crea primero una tabla (Tabla nueva).',rxl_few:'Hacen falta al menos dos puntos.',rxl_range:'Medido de {lo} a {hi} dBm ({n} puntos). Fuera de ese margen la curva se prolonga y el valor se marca con ≈.',rxl_type_long:'Tabla del tipo de dispositivo, no medida en este equipo: los valores llevan ≈ hasta que midas la tuya.',rxl_measured_at:'Medida con: {s}.',rxl_th_dbm:'Nivel en la entrada (dBm)',rxl_th_s:'Valor S',rxl_th_dbfs:'Medido (dBFS)',rxl_offset_help:'La tabla se mide en la entrada RX del SDR. Todo lo que hay entre tu punto de referencia (por ejemplo el conector de antena o la entrada del duplexor) y el SDR entra en este único valor: cable, duplexor, filtro, preamplificador. Una pérdida es positiva (3 dB de cable y duplexor: 3), una ganancia negativa (preamplificador de 15 dB: -15); se muestra el nivel en el SDR más este valor. Mídelo, no lo estimes. 0: los niveles valen en la entrada RX del SDR. El valor S se muestra en ambos casos.',rxl_th_diff:'Diferencia (dB)',rxl_th_spread:'Variación',rxl_th_at:'Medido el',rxl_del:'Borrar',rxl_name_prompt:'Nombre de la tabla (por ejemplo SDR y ganancia RX):',rxl_need_level:'Escribe un nivel en dB (por ejemplo -90 o -90,5).',rxl_clear_confirm:'¿Quitar todos los puntos de esta tabla?',rxl_del_table_confirm:'¿Borrar esta tabla con todos sus puntos?',rxl_import_confirm:'Una tabla importada vale para los ajustes de recepción actuales de esta celda. Solo es un ajuste una tabla medida en este mismo hardware; la tabla de otro equipo es como mucho una tabla de tipo. ¿Importar?',rxl_err:'No realizado: {e}',rxl_ref_sdr:'en la entrada RX del SDR',rxl_ref_ant:'en el punto de referencia (corrección fijada)',rxl_continued:'fuera del margen medido',rxl_type_note:'tabla de tipo, no medida en este equipo',
     presence_notice_title:'La comprobación de presencia está activa: ¡apágala, por favor!',presence_notice_body:'Esta estación envía a cada radio que lleva {secs} s en silencio un D-LOCATION UPDATE COMMAND. Eso causa problemas con muchas radios: algunas muestran una pérdida breve de señal o se registran de nuevo en cada comprobación, y con autenticación una comprobación puede iniciar una nueva autenticación. Recomendamos encarecidamente apagarla.',presence_notice_off:'Apagar ahora (recomendado)',presence_notice_keep:'Dejarla activa',presence_notice_ack:'Sé lo que hago: la comprobación de presencia puede causar errores. Si aparecen errores, la apago lo primero.',presence_notice_done_title:'Comprobación de presencia apagada',presence_notice_done:'La comprobación de presencia está ahora apagada en todas las celdas (comprobado en la estación en marcha).',presence_notice_still:'La comprobación de presencia sigue activa: en marcha {run} s, guardada {cfg} s. Ponla a 0 en la página Infraestructura.',presence_notice_gone:'Si está apagada, una radio que pierde la conexión sin darse de baja sigue activa en esta estación hasta que la siguiente comprobación de registro periódico la da de baja (cada {period}).',presence_notice_gone_never:'Si está apagada, una radio que pierde la conexión sin darse de baja sigue activa en esta estación, porque la comprobación de registro periódico también está apagada (periodic_registration_secs = 0).',presence_period_h:'{n} h',presence_period_min:'{n} min',
@@ -18320,16 +18323,39 @@ function cfgEditorInit(){
     }
   });
 }
+// Fingerprint of config.toml as the raw editor (cfgRawRev) and the forms (vcRev) loaded it. A save
+// sends it along; the station refuses the save (409) when the file changed in between, so an
+// editor that still shows an older state never writes over a change made elsewhere. null = not
+// loaded: nothing is saved then.
+let cfgRawRev=null,vcRev=null;
 async function loadConfig(){
-  cfgEditorInit();cfgErrLine=null;
-  try{const r=await fetch('/api/config');
-    if(r.ok){document.getElementById('config-editor').value=await r.text();cfgRender();}
+  cfgEditorInit();cfgErrLine=null;cfgRawRev=null;
+  try{
+    // The fingerprint first: a change between the two reads then refuses the save.
+    const rr=await fetch('/api/config/rev',{cache:'no-store'});
+    const rev=rr.ok?(await rr.json()).rev:null;
+    const r=await fetch('/api/config',{cache:'no-store'});
+    if(r.ok){document.getElementById('config-editor').value=await r.text();cfgRawRev=rev||null;cfgRender();}
     else setConfigMsg(t('conn_error'),false);}
   catch{setConfigMsg(t('conn_error'),false);}
 }
+// POST the raw editor. Returns the response, or null when nothing was sent or the file changed
+// elsewhere (message shown, both editors loaded again when the user agrees).
+async function postRawConfig(){
+  if(!cfgRawRev){setConfigMsg(t('cfg_not_loaded'),false);return null;}
+  const r=await fetch('/api/config?rev='+encodeURIComponent(cfgRawRev),{method:'POST',body:document.getElementById('config-editor').value});
+  if(r.status===409){
+    setConfigMsg(t('cfg_changed_elsewhere'),false);
+    if(await dashConfirm(t('cfg_changed_title'),t('cfg_changed_reload_raw'),{confirmLabel:t('cfg_changed_reload')})){await loadConfig();loadVisualConfig();setConfigMsg(t('cfg_reloaded'),true);}
+    return null;
+  }
+  return r;
+}
 async function saveConfig(){
-  try{const r=await fetch('/api/config',{method:'POST',body:document.getElementById('config-editor').value});
-    if(r.ok){setConfigMsg(t('saved'),true);cfgSetErr(null);}
+  try{const r=await postRawConfig();if(!r)return;
+    if(r.ok){setConfigMsg(t('saved'),true);cfgSetErr(null);
+      // The forms on this page and the fingerprint follow the saved file.
+      await loadConfig();loadVisualConfig();setConfigMsg(t('saved'),true);}
     else{const txt=await r.text();setConfigMsg(t('save_fail')+': '+txt,false);cfgSetErr(cfgParseErrLine(txt));}}
   catch(e){setConfigMsg(t('conn_error'),false);}
 }
@@ -19030,10 +19056,12 @@ async function applyHomeProfiles(){
   }catch(e){vcMsg('home-profiles-msg',String(e),false);}
 }
 async function loadVisualConfig(){
+  vcRev=null;
   try{
-    const r=await fetch('/api/visual-config');
+    const r=await fetch('/api/visual-config',{cache:'no-store'});
     if(!r.ok){vcMsg('vc-rf-msg',await r.text(),false);return;}
     const d=await r.json();
+    vcRev=d.rev||null;
     // Live forms always reflect running config.toml — selecting a profile does not hydrate them.
     fillVisualConfig(d,{fromCell:true});
     await refreshProfileSelects(d.active);
@@ -19042,15 +19070,23 @@ async function loadVisualConfig(){
   }catch(e){vcMsg('vc-rf-msg',String(e),false);}
 }
 async function saveVisualConfig(){
+  const say=(x,ok)=>{vcMsg('vc-rf-msg',x,ok);vcMsg('vc-net-msg',x,ok);vcMsg('vc-brew-msg',x,ok);};
   try{
+    // Never write a form that was not filled from the config file: it holds placeholder values.
+    if(!vcRev){say(t('cfg_not_loaded'),false);return false;}
     const body=collectVisualConfig();
-    const r=await fetch('/api/visual-config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const r=await fetch('/api/visual-config?rev='+encodeURIComponent(vcRev),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const txt=await r.text();
+    if(r.status===409){
+      // The file changed elsewhere (raw editor, another page or tab, Fleet Control): show it as
+      // it is now instead of writing this form's older values over it.
+      await loadVisualConfig();loadConfig();
+      say(t('cfg_changed_elsewhere')+' '+t('cfg_changed_redo'),false);
+      return false;
+    }
     const ok=r.ok;
-    vcMsg('vc-rf-msg',ok?t('saved'):txt,ok);
-    vcMsg('vc-net-msg',ok?t('saved'):txt,ok);
-    vcMsg('vc-brew-msg',ok?t('saved'):txt,ok);
-    if(ok)loadConfig();
+    if(ok){await loadVisualConfig();loadConfig();}
+    say(ok?t('saved'):txt,ok);
     return ok;
   }catch(e){vcMsg('vc-rf-msg',String(e),false);return false;}
 }
@@ -19084,9 +19120,9 @@ async function applyRawConfigAndRestart(){
   if(!ok)return;
   if(!await ensureServiceOrOfferStart(t('cfg_apply_restart')))return;
   try{
-    const r=await fetch('/api/config',{method:'POST',body:document.getElementById('config-editor').value});
+    const r=await postRawConfig();if(!r)return;
     if(!r.ok){const txt=await r.text();setConfigMsg(t('save_fail')+': '+txt,false);cfgSetErr(cfgParseErrLine(txt));return;}
-    cfgSetErr(null);
+    cfgSetErr(null);loadConfig();loadVisualConfig();
     if(await applyLiveOrRestart(setConfigMsg))return;
     setConfigMsg(t('cfg_applied'),true);
     try{
@@ -25618,4 +25654,23 @@ mod tests {
             assert_eq!(n, 8, "{key} in en, es, de, hu, ro, zh, pt, fr");
         }
     }
+    /// Sebastian 2026-12-15: a form that still showed an older state wrote it over what the raw
+    /// editor had saved. Both editors send the fingerprint they loaded, load each other again
+    /// after a save, and save nothing when the config was not loaded.
+    #[test]
+    fn config_editors_send_the_fingerprint_and_reload_each_other() {
+        assert!(H.contains("fetch('/api/config?rev='+encodeURIComponent(cfgRawRev)"));
+        assert!(H.contains("fetch('/api/visual-config?rev='+encodeURIComponent(vcRev)"));
+        assert!(!H.contains("fetch('/api/config',{method:'POST'") && !H.contains("fetch('/api/visual-config',{method:'POST'"), "no save without the fingerprint");
+        assert!(H.contains("if(!vcRev){say(t('cfg_not_loaded'),false);return false;}"));
+        assert!(H.contains("if(!cfgRawRev){setConfigMsg(t('cfg_not_loaded'),false);return null;}"));
+        let save = H.split("async function saveConfig(){").nth(1).unwrap().split("\nasync function ").next().unwrap();
+        assert!(save.contains("await loadConfig();loadVisualConfig();"), "the forms follow a raw save");
+        let vsave = H.split("async function saveVisualConfig(){").nth(1).unwrap().split("\nasync function ").next().unwrap();
+        assert!(vsave.contains("if(ok){await loadVisualConfig();loadConfig();}") && vsave.contains("r.status===409"));
+        for key in ["cfg_not_loaded:", "cfg_changed_elsewhere:", "cfg_changed_redo:", "cfg_changed_reload_raw:"] {
+            assert_eq!(H.matches(key).count(), 3, "{key} in en, de and es");
+        }
+    }
+
 }
