@@ -2874,11 +2874,15 @@ impl BrewEntity {
             }
             match fwd.kind {
                 UlForwardKind::Group => {
-                    tracing::debug!(
-                        "BrewEntity: local call ended (already sent GROUP_IDLE during tx_stopped): uuid={} frames={}",
+                    // Still forwarding: the call was released while the talker held the floor
+                    // (call timeout T310, pre-emption), so no floor release ended the over yet.
+                    // End it on the network now, or the server keeps the session open.
+                    tracing::info!(
+                        "BrewEntity: local call released during an over, sending GROUP_IDLE to TetraPack: uuid={} frames={}",
                         fwd.uuid,
                         fwd.frame_count
                     );
+                    let _ = self.command_sender.send(BrewCommand::SendGroupIdle { uuid: fwd.uuid, cause: 0 });
                 }
                 UlForwardKind::Circuit => {
                     self.drop_network_circuit(fwd.uuid);

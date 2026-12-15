@@ -4030,3 +4030,31 @@ fn sim_emergency_call_keeps_its_priority_across_stations() {
         sim.end_call(from, talker, gssi, session);
     }
 }
+
+/// Field case 2026-12-15: a talker keeps the floor while the call length timer T310 runs out
+/// (`call_timeout_secs`; group call T310, TS 100 392-2 V3.10.1 clause 14.5.2): the station releases the call with
+/// D-RELEASE in the middle of the over. The over must end on the network too (GROUP_IDLE), or the
+/// server keeps the session open until its own media timeout and shows the talker twice once the
+/// radio keys up again.
+#[test]
+fn sim_call_timeout_during_an_over_ends_it_on_the_network() {
+    let las: Vec<u16> = (1..=STATIONS as u16).collect();
+    let mut sim = Sim::with_config(&las, &EXTENSIONS, &|_, config| config.cell.call_timeout_secs = 30);
+    for r in 0..RADIOS {
+        sim.register(r as usize % STATIONS, FIRST_ISSI + r, LocationUpdateType::RoamingLocationUpdating, &[GROUPS[r as usize % 5]]);
+    }
+    let (talker, gssi) = (FIRST_ISSI, GROUPS[0]);
+    let station = sim.relay.location[&talker];
+    sim.clear_air();
+    let session = sim.start_call(station, talker, gssi);
+
+    // The talker never releases PTT; 30 s of TDMA time is about 2120 timeslots.
+    let mut ticks = 0;
+    while !group_release_sent(&sim.stations[station].air, gssi) {
+        assert!(ticks < 3000, "the call timeout released the call on station {station}");
+        sim.step();
+        ticks += 1;
+    }
+    sim.steps(20);
+    assert!(!sim.relay.calls.contains_key(&session), "the station ended the over on the network (GROUP_IDLE)");
+}
