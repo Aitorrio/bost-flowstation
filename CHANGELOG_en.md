@@ -2,6 +2,10 @@
 
 Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), which the dashboard OTA reads and shows the sections after your current version from. Both files carry the same entries.
 
+## Unreleased — Releases from a fork
+
+- The release workflow asks for write permission, so it can create the GitHub release on a fork as well.
+
 ## v0.8.1 — Receive levels in dBm, ETSI TX measurement and settings that stay
 
 - **Fix: a group call released by the call timeout while a radio was still talking stayed open on the Brew server.** When the call length limit (`call_timeout_secs`, default 120 s, counted from the start of the call including hang time) ran out in the middle of an over, the station released the call on the air but did not tell the Brew server that the over had ended. The server kept the call for another minute and showed the talker twice when the radio keyed up again. The station now ends the over on the server at the same moment.
