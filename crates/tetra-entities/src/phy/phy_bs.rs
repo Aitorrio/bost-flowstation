@@ -469,6 +469,8 @@ mod tests {
             fs: None,
             rx_ch: None,
             tx_ch: None,
+            tx_dc_offset: (0.0, 0.0),
+            etsi_tx_measurement: false,
         }
     }
 

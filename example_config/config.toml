@@ -74,6 +74,17 @@ rx_freq = 433025000
 # rx_channel = 0
 # tx_channel = 0
 
+# Optional: ETSI TX measurement on the RF page (RMS/peak vector error and residual carrier
+# per TS 100 392-2 clause 6.6.1.2, measured on the generated signal before the SDR).
+# Off by default (the quick estimate). Can be switched live on the RF page.
+# etsi_tx_measurement = false
+
+# Optional: TX DC offset (carrier leakage trim), in parts of full scale, -0.05 to 0.05.
+# Added to I and Q of the TX signal to cancel the SDR's LO leakage. Set it while watching the
+# carrier on a spectrum analyser (RF page, steps of 0.0001). 0 or unset changes nothing.
+# tx_dc_offset_i = 0.0
+# tx_dc_offset_q = 0.0
+
 ################################################################################################
 ## OPTIONAL: specific device, antenna, gain selection                                        ##
 ## Check your device with SoapySDRUtil --probe                                               ##

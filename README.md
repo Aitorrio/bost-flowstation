@@ -39,11 +39,29 @@ Based on FlowStation by **Razvan Zeces / YO6RZV** (itself built on [tetra-bluest
 | **Multi-cell roaming** and **Infrastructure** page *(new in v0.5.6, first called Roaming / Cells)* | Calls follow the radio between the cells of a station, cells can share a location area, multi-cell stations roam with other stations; one dashboard page for cells, neighbours and reselection |
 | **Group access from the Brew server** *(new in v0.5.6)* | Allow / block list and RX only per group, set on the brew-server and enforced on air: refused attachment, no floor for listeners, emergency always passes |
 | **Multi Network** *(new in v0.5.6)* | One network per cell, migration (ETSI 16.4.1.1 b) and radios of other networks through the Brew server; the cell a radio uses decides the network it talks in (e.g. own Brew network or TetraPack / Brandmeister); switch on the **Infrastructure** page (off removes the extra networks again; with several networks the Brew profile select shows "Multi Network active") |
-| **Fleet Control** *(new in v0.5.11)* | Manage many stations from the Brew server: software and state at a glance, remote and live update, maintenance banner and restart, read and change the config, graphs and alarms; each station opts in |
-| **SDR On/Off switch** *(unreleased)* | Take an additional SDR off the air and back on from the Cells page, live, with its settings kept in `config.toml` |
-| **Pre-coded status messages** *(unreleased)* | A status stays a status between stations and cells (`status-msg`), reaches the members of a group, and can be acknowledged to the sender with FE00 / FE05 (`[status] ack`, TCCA TTR 001-01 clause 11) |
+| **Fleet Control** *(new in v0.5.11)* | Manage many stations from the Brew server: software and state at a glance, remote and live update, maintenance banner and restart, read and change the config (applied live where possible), RF kill switch, graphs and alarms; each station opts in |
+| **Cells page** and **several cells on one SDR** *(new in v0.6.7)* | One page for every SDR and the cells it carries; cells that name the same SDR share it (modes one cell, multi-carrier, multi-cell) |
+| **Live configuration** *(new in v0.6.9)* | A save applies at once where it can: Brew link (waits for running network calls), SDR gains / antennas / ppm, cells added or removed, colour code / MCC-MNC / carrier (rebuilds only that cell), security class and keys (announced to the radios); a restart only when a setting needs one |
+| **SDR On/Off switch** *(new in v0.7.0)* | Take an additional SDR off the air and back on from the Cells page, live, with its settings kept in `config.toml` |
+| **Group SDS between stations** *(new in v0.7.0)* | A text message to a talkgroup reaches the group's radios on every station of the Brew server (`group-sds`) |
+| **Groups where only listed radios talk** *(new in v0.7.1)* | The Brew server names the ISSIs that may talk on a group; every admitted radio listens, emergency calls always pass |
+| **Emergency calls end to end** *(new in v0.8.0)* | The emergency priority passes between radios and the network both ways; the server's "End emergency" also releases the radio's emergency call |
+| **Emergency ended at the radio** *(new in v0.8.0)* | When the user ends the emergency at the radio during its emergency call, the alarm is cleared at once and the Brew server is told (`emergency-end`) |
+| **Pre-coded status messages** *(new in v0.8.0)* | A status stays a status between stations and cells (`status-msg`), reaches the members of a group, and can be acknowledged to the sender with FE00 / FE05 (`[status] ack`, TCCA TTR 001-01 clause 11) |
+| **Text messages wait for the server** *(new in v0.8.0)* | Text SDS sent while the Brew link is down are kept (200 messages, 30 minutes) and sent when it is back, with the time the station received them (`sds-time`) |
 | **Ambience Listening (SS-AL)** *(new in v0.5.4)* | Dispatcher-invoked receive-only call: a supporting radio connects and keys its mic on its own (indicated on the radio, not covert) |
 | **Request for Location (LIP)** *(new in v0.5.4)* | Dispatcher asks a radio for its position (once or polled); the LIP report reaches the console that requested it |
+| **Carrier calculator and update source** *(new in v0.5.8)* | Config → RF fills band, offset, main carrier and RX from the downlink frequency, for every band and duplex table; updates from any repository and branch without SSH |
+| **RX gain calibration** *(new in v0.5.9)* | RF page sweeps LNA and PGA on the live SDR (SX1255/SX1257, LimeSDR) and measures noise floor and LO/DC leak per step |
+| **Per-ISSI home mode text** *(new in v0.5.14)* | An individual text per listed radio while it is registered, resend time in seconds |
+| **WireGuard and sensor graphs** *(new in v0.6.0)* | Tunnel and peers set up on the Network tab; System tab graphs for power, temperatures and voltages |
+| **Telegram alerts** | Radio connect / disconnect, radio dropped (T351), LIP, Brew backhaul, station health and warnings to a Telegram chat; optional "System IP info" *(v0.7.0)*; at most one retransmission warning per radio every 10 minutes *(unreleased)* |
+| **System page: board, CPU and power supply** *(new in v0.8.0)* | Board, core and clock on a Raspberry Pi, under-voltage and throttling, Pi 4 core and SDRAM voltages |
+| **Presence check** *(off by default since v0.7.0)* | Optional check of silent radios (`presence_check_secs`); the dashboard warns after login while it runs; see [Radio presence](Docs/radio-presence.md) |
+| **Stun and unstun from the Brew server** *(unreleased)* | Temporary disabling of a radio (D-DISABLE / D-ENABLE, Brew `ms-disable`) |
+| **Brew server update notice** *(unreleased)* | A planned update or restart of the server is one Telegram message and a menu tile instead of an outage alarm (Brew `server-notice`) |
+| **RX alignment in dBm** *(unreleased)* | Receive levels in dBm and as S value from a table measured per cell, also sent to the Brew server (`rssi-dbm`); see [RX alignment](#rx-alignment-levels-in-dbm-and-as-s-value) |
+| **TX signal: ETSI measurement and carrier trim** *(unreleased)* | Vector error and residual carrier per TS 100 392-2 clause 6.6.1.2, and a TX DC offset against the SDR's LO leakage; both off by default; see [TX signal](#tx-signal-etsi-measurement-and-carrier-trim) |
 
 ---
 
@@ -173,6 +191,8 @@ Use this to jump between networks (e.g. local cell vs BrandMeister) without rewr
 Expand **Live settings** to edit the running station (RF, network, Brew, ISSI whitelist). Frequencies (TX/RX and custom duplex) are entered in **MHz** (comma or dot). On blur the UI normalizes like Motorola CPS to six decimals (e.g. `432,2` → `432.200000`); the running `config.toml` still stores **Hz**.
 
 **Apply & Restart** writes those forms into `/etc/flowstation/config.toml` only — it does **not** update a Cell/Brew profile JSON.
+
+Since **v0.6.9** the saved file is applied **live** when every changed setting can be (`POST /api/config/reload`; the same for raw TOML, profiles, the Cells page and Fleet Control): Brew, LST, telemetry, control, Telegram, Asterisk and dashboard login; SDR gains, antennas and ppm correction; cells added or removed; colour code, MCC/MNC and carrier as a rebuild of that cell only (its radios register again); security class and cipher keys at a slot announced to the radios with D-CK CHANGE DEMAND (EN 300 392-7 clauses 4.5.5.6, 4.5.6). A Brew link change waits until no network call has run for 5 s (`[brew] live_wait_secs`, default 60). Only a setting that cannot apply live (e.g. sample rate, SDR device) restarts the station, and the page says which one.
 
 Under **Hardware RF** (collapsed by default): the SDR **device** string is read-only (set in Setup); PPM, antennas and gain stages follow that driver. Enter numbers with comma or dot; empty gain/antenna fields omit the keys so the device defaults apply. Saving rejects gain stages that do not belong to the selected family (e.g. Lime `pad` on SXceiver).
 
@@ -379,11 +399,16 @@ With a brew-server that offers the `group-access` extension the station gets, li
 
 - A radio the group does not admit cannot attach: the registration or attach acknowledgement lists the group as refused with "Temporary 1 detachment" (ETSI TS 100 392-2 clause 16.8.2, table 16.52), so the radio may try again after the rules change.
 - An RX-only radio joins running calls to listen; its D-CONNECT says "not allowed to request for transmission" (clause 14.8.43) and a PTT is answered "transmission not granted" (clause 14.5.2.2.1 b)). It cannot start a call on the group (D-RELEASE, cause "Requested service not available"; ETSI does not name a cause for this case).
+- "Only these may talk": the server can give a group a list of ISSIs that talk (`talk_issis`). Every admitted radio hears the group; any other radio's call set-up or request to talk is answered "transmission not granted" (clause 14.5.2.2.1 b)), also on local calls. Emergency calls pass.
 - Emergency calls always pass. A group without rules, or a server without the extension, stays open as before.
 
 - Managed talkgroups: when the server has them on, only the groups it lists may be attached and used; any other group is refused the same way ("Temporary 1 detachment"), a call on it gets D-RELEASE. Emergency calls pass, and a visitor's home groups ((V)GSSIs) are not checked.
 
 The lists are edited on the server (dashboard Directory page); the rules apply to all cells of the station.
+
+### Text messages while the server is away
+
+A text SDS a radio sends towards the network while the Brew link is down is kept on the station and sent when the link is back, in the order sent (at most 200 messages, each for 30 minutes). Only text is kept: simple text messaging and SDS-TL text messages (protocol identifiers 0x02, 0x09, 0x82, 0x89, ETSI TS 100 392-2 clause 29.4.3.9); positions, status and delivery reports are not sent late. A Brew server that offers `sds-time` also gets the time the station received each message and shows it in its SDS log. Messages to radios and groups on the station itself never needed the server and are delivered at once.
 
 ### Known limits
 
@@ -416,6 +441,22 @@ A measuring table per cell turns the receiver's dBFS into dBm at the RX input. O
   <img src="Docs/screenshots/15-radios-dbm.png" alt="Radio list — signal in dBm and S value" width="720"/>
 </p>
 
+## TX signal: ETSI measurement and carrier trim
+
+> **Status:** both off by default; not yet tested on air or on a spectrum analyser.
+
+New card **TX signal** on the RF page. A switch turns on the **ETSI TX measurement**: vector error (RMS and peak) and residual carrier C0 per TS 100 392-2 clause 6.6.1.2, one burst after an ideal receive filter, measured on the signal the station generates before the SDR. The **TX DC offset** (I and Q, ±0.05 of full scale, ± steps of 0.0001) cancels the LO leakage of the SDR; trim it while watching the carrier on a spectrum analyser. Both apply live without a restart, and while off the station behaves exactly as before. Guide (PDF): [English](Docs/tx-signal-guide-en.pdf) · [Deutsch](Docs/tx-signal-guide-de.pdf). Trimming the carrier leakage with a NooElec (RTL-SDR) and SDR++, step by step (PDF): [English](Docs/tx-trim-sdrpp-en.pdf) · [Deutsch](Docs/tx-trim-sdrpp-de.pdf).
+
+<p align="center">
+  <img src="Docs/screenshots/16-tx-signal.png" alt="RF page — TX signal: ETSI measurement switch and TX DC offset" width="720"/>
+</p>
+
+<p align="center">
+  <img src="Docs/screenshots/17-tx-quality-etsi.png" alt="RF page — Signal Quality with the ETSI measurement on: vector error RMS and peak, residual carrier" width="720"/>
+</p>
+
+Changes: [`CHANGELOG_en.md`](CHANGELOG_en.md) (English) · [`CHANGELOG.md`](CHANGELOG.md) (Spanish).
+
 ## Fleet Control: managed from the Brew server *(new in v0.5.11)*
 
 With a brew-server that offers Fleet Control, the station can be managed from the server over the existing control channel (`[command]`, WebSocket, works behind NAT, no new port). Nothing changes until the station's own administrator turns it on: Infrastructure page, Brew line → **Fleet Control** ("Station management by SwMI (BrewServer)"), default off, stored as `[command] fleet_control = true`. Switching it off asks twice and the server logs it for its admins and fleet managers.
@@ -425,7 +466,8 @@ What the server can do once it is on (each item is announced as a capability, so
 - **Overview** — the station reports its software version, cells, RF state and health (`StationHello`); the server lists every managed station with its state.
 - **Remote update** (`update-v1`) — the server asks for the newest version on the station's update source and starts an update; the station runs the same installer as the OTA and reports each step. **Live update** (`update-live-v1`) builds while the radio stays on and restarts at the end, if wanted only when no call is running.
 - **Maintenance and restart** (`maintenance-v1`, `restart-v1`) — a maintenance banner on the dashboard (also without a login) and a restart of the service from the server.
-- **Station config** (`config-v1`) — the server reads the config and changes it in steps (cells, neighbours, reselection values, Brew, telemetry, update source, single values of the config file); never passwords or keys. Templates, bulk changes and neighbour suggestions are on the server side.
+- **Station config** (`config-v1`) — the server reads the config and changes it in steps (cells, neighbours, reselection values, Brew, telemetry, update source, single values of the config file); never passwords or keys. Templates, bulk changes and neighbour suggestions are on the server side. Since v0.6.9 a change the station can take without a restart is applied live (`config-live-v1`, answer `applied_live`).
+- **RF kill switch** (`rf-standby-v1`) — the server switches the transmitter off with the station's Suspend and on again with a service restart.
 - **Graphs and alarms** (`metrics-v1`) — once a minute CPU load, temperatures, RF state, radios and calls for the server's 24 h graphs and alarms.
 
 The existing control commands (kick, DGNA, SDS, emergency clear, ambience listening, service restart / shutdown) do not depend on the switch. Neither does `dgna-report`: with a server that offers it, the station reports every DGNA assign and remove (also those made on its own dashboard) over the control channel, so the server knows the groups and can take them back. Station side in [`Docs/fleet-control.md`](Docs/fleet-control.md); protocol and server side in brew-server `docs/Fleet-Control.md`.
@@ -575,7 +617,7 @@ For Asterisk, DAPNET, Snom, GeoAlarm and deep protocol notes, use the upstream d
 - **Aitor, EA4HBL** — this fork (install, Setup, visual config, OTA UX, Spanish UI).
 - **Yiannis Samouhos, ysamouhos** — Multi-cell support with multiple SDR and AIE; the multi-cell engine for several cells on one SDR (`SdrHub`, one SDR opened for a group of cells) and per-cell security settings.
 - **David Harcus, MM7FDM** — TETRA authentication (TAA1), TEA2/TEA3, SCK OTAR, the Security dashboard page, USRP B210 support, the WAP packet-data (SNDCP) gateway with its live status page, end-to-end encryption (E2EE) of SDS, and individual call handover between the cells of a multi-cell station (PR #30).
-- **Sebastian, OE4SXM** ([sebastianmadl](https://github.com/sebastianmadl)) — roaming between stations over Brew (group and individual calls across stations, announced and unannounced cell reselection), multi-cell roaming (individual calls with the network follow the radio between cells, built on David's PR #30; cells sharing a location area; multi-cell stations roaming with other stations), the Infrastructure dashboard page (formerly Roaming / Cells) with the Brew server's cell list, configurable minimum access level and migration flag, group access and RX only from the Brew server, Multi Network, Fleet Control (station side), several cells on one SDR: the implementation in the dashboard (Cells page) and the rework of the configuration (SDR modes one cell / multi-carrier / multi-cell, computed centre frequencies, sample rate field, networks without a cell), English changelog.
+- **Sebastian, OE4SXM** ([sebastianmadl](https://github.com/sebastianmadl)) — roaming between stations over Brew (group and individual calls across stations, announced and unannounced cell reselection), multi-cell roaming (individual calls with the network follow the radio between cells, built on David's PR #30; cells sharing a location area; multi-cell stations roaming with other stations), the Infrastructure dashboard page (formerly Roaming / Cells) with the Brew server's cell list, configurable minimum access level and migration flag, group access and RX only from the Brew server, Multi Network, Fleet Control (station side), several cells on one SDR: the implementation in the dashboard (Cells page) and the rework of the configuration (SDR modes one cell / multi-carrier / multi-cell, computed centre frequencies, sample rate field, networks without a cell), live configuration beyond the first reload (ETSI review, live SDR gains and ppm, cell rebuild on an identity change, cells added and removed live, announced security changes, Brew waiting for calls, Fleet Control applied live), the SDR On/Off switch, the Fleet Control RF kill switch, text SDS to a talkgroup between stations (`group-sds`), groups where only listed radios talk (`talk_issis`), emergency calls end to end and the emergency ended at the radio (`emergency-end`), pre-coded status messages between stations and cells with acknowledgement (`status-msg`), text SDS kept while the Brew server is away (`sds-time`), the SC3 key change and SC1 authentication fixes, the presence check off by default with its warning after login and the follow-up checks of a signed-off radio, the System page CPU, clock and power supply on a Raspberry Pi, Telegram "System IP info" and limited retransmission warnings, the Brew server update notice (`server-notice`), guests and own radios in one group on a station with its own MCC/MNC, "Apply & Restart" keeping the live config, RX alignment (levels in dBm and S value from a measured table, `rssi-dbm`), the ETSI TX measurement and TX DC offset trim with the SDR++ trim guide, English changelog.
 - **Chris, DN9CHO** ([dn9cho](https://github.com/dn9cho)) — APRS weather station reports from aprs.fi on the radio (`APRSWX` SDS command, on request or as a periodic send, configurable live in the WX card of the dashboard), plus fixes for group calls cut off after six minutes and for radios scanning more than 12 groups.
 
 ---

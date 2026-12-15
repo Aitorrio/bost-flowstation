@@ -78,6 +78,8 @@ pub fn soapy_dto_to_cfg(soapy_dto: SoapySdrDto) -> CfgSoapySdr {
         fs: soapy_dto.sample_rate,
         rx_ch: soapy_dto.rx_channel,
         tx_ch: soapy_dto.tx_channel,
+        tx_dc_offset: (soapy_dto.tx_dc_offset_i.unwrap_or(0.0), soapy_dto.tx_dc_offset_q.unwrap_or(0.0)),
+        etsi_tx_measurement: soapy_dto.etsi_tx_measurement.unwrap_or(false),
         rx_ant: soapy_dto.rx_antenna,
         tx_ant: soapy_dto.tx_antenna,
         rx_gains: soapy_dto

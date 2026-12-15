@@ -235,6 +235,9 @@ pub const SC3_SINGLE_CELL: &str = "security class 3 (SC3) runs on a cell that is
 /// See [`StackConfig::cell_identity`].
 pub type CellIdentity = (u8, u16, u16, u16, Option<u16>);
 
+/// Largest TX DC offset (`tx_dc_offset_i` / `_q`) accepted, in parts of DAC full scale (-26 dBFS).
+pub const MAX_TX_DC_OFFSET: f64 = 0.05;
+
 impl StackConfig {
     /// The cell's identity on air: colour code, MCC and MNC (together the extended colour code
     /// of the scrambling, TS 100 392-2 clauses 8.2.5.2 and 23.2.1) and its carriers (main,
@@ -543,6 +546,10 @@ impl StackConfig {
             return Ok(());
         }
         let soapy_cfg = soapy.ok_or("soapysdr configuration must be provided for Soapysdr backend")?;
+        let (dc_i, dc_q) = soapy_cfg.tx_dc_offset;
+        if !(dc_i.is_finite() && dc_q.is_finite() && dc_i.abs() <= MAX_TX_DC_OFFSET && dc_q.abs() <= MAX_TX_DC_OFFSET) {
+            return Err("soapysdr.tx_dc_offset_i / tx_dc_offset_q must be between -0.05 and 0.05 (parts of full scale)");
+        }
 
         let carriers = Self::cell_phase_mod_carriers(cell).map_err(|_| "Invalid cell info frequency settings")?;
         let (main_dl, main_ul) = carriers
