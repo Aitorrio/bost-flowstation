@@ -12,6 +12,10 @@ on:
         description: 'Existing tag to (re)build and attach assets to (e.g. v0.3.6)'
         required: true
 
+# Needed to create the release where the default workflow token is read-only (forks).
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
