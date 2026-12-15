@@ -236,6 +236,7 @@ pub struct TxVisualSnapshot {
 pub struct TxQualitySnapshot {
     pub papr_db: f32,
     pub evm_pct: f32,
+    pub evm_peak_pct: f32,
     pub evm_carrier: Option<(u16, f64)>,
     pub dc_offset_i: f32,
     pub dc_offset_q: f32,

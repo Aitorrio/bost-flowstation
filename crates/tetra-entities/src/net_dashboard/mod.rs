@@ -25,6 +25,7 @@ pub mod source_auth;
 pub mod state;
 pub mod station_bundle;
 pub mod telegram;
+pub mod tx_signal;
 pub mod update_check;
 pub mod whitelist;
 pub mod wx_service;

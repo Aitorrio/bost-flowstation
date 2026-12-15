@@ -165,10 +165,12 @@ pub enum TelemetryEvent {
         /// Peak-to-Average Power Ratio in dB. Typical π/4-DQPSK target ≈ 3.5-4 dB.
         /// Higher values indicate clipping or modulation problems.
         papr_db: f32,
-        /// RMS-normalized Error Vector Magnitude as a percentage. Per 3GPP TS 36.104
-        /// methodology: compare measured IQ to ideal constellation, normalize by RMS
-        /// of ideal symbols. Lower is better (≤5% professional, ≤12% acceptable).
+        /// RMS vector error in percent over one burst, measured as ETSI TS 100 392-2
+        /// clause 6.6.1.2 (receive filter, C0/C1/Θ taken out); limit 10 %. NaN until the
+        /// first measurement.
         evm_pct: f32,
+        /// Peak vector error of one symbol in percent (clause 6.6.1.2, limit 30 %).
+        evm_peak_pct: f32,
         /// Mean of the I component across captured samples (DC offset on I).
         /// Should be ~0; non-zero indicates DC bias from the SDR front-end.
         dc_offset_i: f32,
@@ -178,8 +180,9 @@ pub enum TelemetryEvent {
         iq_amplitude_imbalance_db: f32,
         /// Phase imbalance between I and Q in degrees (deviation from ideal 90°).
         iq_phase_imbalance_deg: f32,
-        /// Carrier (LO) leakage in dB relative to total signal power. More negative
-        /// is better. Direct-conversion SDRs (SXceiver, µCell) typically show this.
+        /// Residual carrier |C0/C1| in dB relative to the symbol amplitude (clause 6.6.1.2:
+        /// below 5 %, i.e. -26 dB). Measured on the generated signal, so it shows the TX DC
+        /// offset, not the SDR's own leakage.
         carrier_leakage_db: f32,
         /// Occupied bandwidth in Hz — width containing 99% of total power.
         occupied_bandwidth_hz: f32,
@@ -374,6 +377,7 @@ pub enum CellRfEvent {
     TxQuality {
         papr_db: f32,
         evm_pct: f32,
+        evm_peak_pct: f32,
         dc_offset_i: f32,
         dc_offset_q: f32,
         iq_amplitude_imbalance_db: f32,
@@ -415,6 +419,7 @@ impl CellRfEvent {
             TelemetryEvent::TxQuality {
                 papr_db,
                 evm_pct,
+                evm_peak_pct,
                 dc_offset_i,
                 dc_offset_q,
                 iq_amplitude_imbalance_db,
@@ -425,6 +430,7 @@ impl CellRfEvent {
             } => CellRfEvent::TxQuality {
                 papr_db,
                 evm_pct,
+                evm_peak_pct,
                 dc_offset_i,
                 dc_offset_q,
                 iq_amplitude_imbalance_db,
@@ -471,6 +477,7 @@ impl CellRfEvent {
             CellRfEvent::TxQuality {
                 papr_db,
                 evm_pct,
+                evm_peak_pct,
                 dc_offset_i,
                 dc_offset_q,
                 iq_amplitude_imbalance_db,
@@ -481,6 +488,7 @@ impl CellRfEvent {
             } => TelemetryEvent::TxQuality {
                 papr_db,
                 evm_pct,
+                evm_peak_pct,
                 dc_offset_i,
                 dc_offset_q,
                 iq_amplitude_imbalance_db,

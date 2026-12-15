@@ -2873,6 +2873,7 @@ impl DashboardServer {
                 TelemetryEvent::TxQuality {
                     papr_db,
                     evm_pct,
+                    evm_peak_pct,
                     evm_carrier,
                     dc_offset_i,
                     dc_offset_q,
@@ -2886,6 +2887,7 @@ impl DashboardServer {
                     s.last_tx_quality = Some(crate::net_dashboard::state::TxQualitySnapshot {
                         papr_db: *papr_db,
                         evm_pct: *evm_pct,
+                        evm_peak_pct: *evm_peak_pct,
                         evm_carrier: *evm_carrier,
                         dc_offset_i: *dc_offset_i,
                         dc_offset_q: *dc_offset_q,
@@ -3263,6 +3265,7 @@ fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
         TelemetryEvent::TxQuality {
             papr_db,
             evm_pct,
+            evm_peak_pct,
             evm_carrier,
             dc_offset_i,
             dc_offset_q,
@@ -3274,6 +3277,7 @@ fn event_to_ws_msg(event: &TelemetryEvent) -> Option<String> {
             "type": "tx_quality",
             "papr_db": papr_db,
             "evm_pct": evm_pct,
+            "evm_peak_pct": evm_peak_pct,
             "evm_carrier": evm_carrier,
             "dc_offset_i": dc_offset_i,
             "dc_offset_q": dc_offset_q,
@@ -4632,6 +4636,14 @@ fn handle_connection(
             Ok(v) => http_json_response(inner, 200, &v.to_string()),
             Err(e) => http_response(inner, 400, &e),
         }
+    } else if req_line.contains("GET /api/rf/tx-signal") {
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        let cfg = shared_config.as_ref().map(|c| c.config());
+        http_json_response(s, 200, &crate::net_dashboard::tx_signal::state_json(cfg.as_deref()).to_string());
+    } else if req_line.contains("POST /api/rf/tx-signal") {
+        let (inner, body_str) = read_post_body(stream);
+        serve_tx_signal(inner, &config_path, &shared_config, &body_str);
     } else if req_line.contains("GET /api/rf/calibration") {
         let mut s = stream;
         drain_http_headers(&mut s);
@@ -6442,6 +6454,33 @@ fn serve_presence_off(stream: PrefixedConn, config_path: &str, shared: &Option<t
         }
         Err(e) => http_response(stream, 400, &e),
     }
+}
+
+/// POST /api/rf/tx-signal — ETSI TX measurement switch and TX DC offset (`tx_signal::apply`).
+/// Applied live; it never restarts the station: if the reload cannot take it live (other
+/// pending changes in the file), it is saved and takes effect at the next restart.
+fn serve_tx_signal(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
+    let req: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return http_response(stream, 400, &format!("invalid JSON: {e}")),
+    };
+    let original = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
+    };
+    let text = match crate::net_dashboard::tx_signal::apply(&original, &req) {
+        Ok(t) => t,
+        Err(e) => return http_response(stream, 400, &e),
+    };
+    if text != original {
+        let _ = atomic_copy(config_path, &format!("{config_path}.bak"));
+        if let Err(e) = atomic_write(config_path, &text) {
+            return http_response(stream, 500, &format!("failed to write config: {e}"));
+        }
+    }
+    let live = shared.is_some() && reload_saved_config(config_path, shared)["applied"] == true;
+    tracing::info!("Dashboard: TX signal settings {} ({})", req, if live { "applied live" } else { "saved for the next restart" });
+    http_json_response(stream, 200, &serde_json::json!({ "ok": true, "live": live }).to_string());
 }
 
 /// POST /api/sdrs — the Cells page (`sdrs::apply_sdrs`); writes the config and restarts.
@@ -11207,7 +11246,11 @@ dest_issi = 2632585
         assert!(crate::net_dashboard::html::DASHBOARD_HTML.contains("case 'brew_notice':") && crate::net_dashboard::html::DASHBOARD_HTML.contains("id=\"srv-notice\""));
         for lang in ["en", "es"] {
             let block = crate::net_dashboard::html::DASHBOARD_HTML.split(&format!("\n  {lang}:{{")).nth(1).unwrap();
-            assert!(block[..block.len().min(120_000)].contains("srvn_run:"), "{lang}");
+            let mut end = block.len().min(120_000);
+            while !block.is_char_boundary(end) {
+                end -= 1;
+            }
+            assert!(block[..end].contains("srvn_run:"), "{lang}");
         }
     }
 

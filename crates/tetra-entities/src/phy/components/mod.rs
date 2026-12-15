@@ -15,6 +15,7 @@ pub mod soapyio;
 
 pub mod sdr_hub;
 pub mod soapy_dev;
+pub mod tx_vector_error;
 // pub mod _rxtxdev_buffer;
 
 pub mod slotter;
