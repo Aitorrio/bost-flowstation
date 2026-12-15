@@ -130,7 +130,7 @@ pub fn apply(original: &str, body: &JsonValue, brew_password: Option<&str>) -> R
         }
         None => {} // switching off without a control channel: nothing to keep
     }
-    let text = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let text = super::profiles::render_keeping_comments(original, &table)?;
     parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
     Ok(FleetChange::Write { text, enabled, restart })
 }

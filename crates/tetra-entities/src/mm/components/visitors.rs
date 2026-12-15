@@ -7,11 +7,19 @@
 //! the rest of the stack (CMCE, dashboard) uses for the visitor. Groups of the visitor's home
 //! network get a (V)GSSI (clause 16.8.7).
 //!
+//! The visited network chooses the (V)GSSI (EN 300 392-1 clause 7.2.2: "(V)ASSIs and (V)GSSIs
+//! are exchanged by the visited network"; an SSI is unique within one network, clause 7.2.3).
+//! Where the Brew server takes this cell's network as its own (`same_network`), group g of the
+//! visitor's home network and group g of this cell are one group, so the (V)GSSI is the GSSI g
+//! itself and no value of the range is used: visitors and radios of this cell then listen on
+//! one address. Which of its groups a visitor named that way is kept per visitor (`shared`),
+//! for the address form of later downlinks.
+//!
 //! The ranges both identities come from are configuration (`[multi_network]`), not ETSI. Each
 //! cell of a station allocates only the values whose offset in the range equals its cell id
 //! modulo 8, so two cells never hand out the same (V)ASSI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tetra_config::bluestation::{CfgMultiNetwork, Mni};
@@ -49,6 +57,8 @@ pub struct Visitors {
     by_vassi: HashMap<u32, Visitor>,
     vgssi_of: HashMap<(Mni, u32), u32>,
     home_of: HashMap<u32, (Mni, u32)>,
+    /// ((V)ASSI, GSSI): groups of its home network a visitor has on the cell's own GSSI.
+    shared: HashSet<(u32, u32)>,
 }
 
 impl Visitors {
@@ -96,7 +106,7 @@ impl Visitors {
     ) -> Option<(u32, Option<u32>)> {
         let previous = self.vassi_of(mni, issi);
         if let Some(old) = previous {
-            self.by_vassi.remove(&old);
+            self.remove(old);
         }
         self.by_vassi
             .retain(|_, v| v.registered || now.duration_since(v.since) < PENDING_TTL);
@@ -121,6 +131,7 @@ impl Visitors {
     }
 
     pub fn remove(&mut self, vassi: u32) -> Option<Visitor> {
+        self.shared.retain(|(v, _)| *v != vassi);
         self.by_vassi.remove(&vassi)
     }
 
@@ -144,6 +155,25 @@ impl Visitors {
     /// The home group (network, GSSI) behind a (V)GSSI.
     pub fn home_group(&self, vgssi: u32) -> Option<(Mni, u32)> {
         self.home_of.get(&vgssi).copied()
+    }
+
+    /// Visitor `vassi` has group `gssi` of its home network on this cell's GSSI `gssi` (or no
+    /// longer).
+    pub fn set_shared(&mut self, vassi: u32, gssi: u32, attached: bool) {
+        if attached && self.by_vassi.contains_key(&vassi) {
+            self.shared.insert((vassi, gssi));
+        } else {
+            self.shared.remove(&(vassi, gssi));
+        }
+    }
+
+    /// The home group behind the group id `local` of visitor `vassi`: a (V)GSSI of the range, or
+    /// a group the visitor has on the cell's own GSSI.
+    pub fn home_group_of(&self, vassi: u32, local: u32) -> Option<(Mni, u32)> {
+        if self.shared.contains(&(vassi, local)) {
+            return self.by_vassi.get(&vassi).map(|v| (v.mni, local));
+        }
+        self.home_group(local)
     }
 
     fn free_value(range: (u32, u32), cell: u32, used: impl Fn(u32) -> bool) -> Option<u32> {
@@ -219,5 +249,30 @@ mod tests {
         let other = Mni { mcc: 232, mnc: 1 };
         assert_ne!(v.vgssi_for(&cfg(), other, 9, |_| false), Some(a), "same GSSI, other network");
         assert_eq!(v.home_group(a), Some((HOME, 9)));
+    }
+
+    #[test]
+    fn a_group_on_the_cells_own_gssi_is_kept_per_visitor() {
+        let now = Instant::now();
+        let mut v = Visitors::new(0);
+        let (a, _) = v.allocate(&cfg(), HOME, 2320972, now, |_| false).unwrap();
+        let (b, _) = v.allocate(&cfg(), HOME, 2320973, now, |_| false).unwrap();
+        v.set_shared(a, 9, true);
+        assert_eq!(v.home_group_of(a, 9), Some((HOME, 9)));
+        assert_eq!(v.home_group_of(b, 9), None, "the other visitor has group 9 as this cell's");
+        assert_eq!(v.home_group(9), None, "no value of the range stands for it");
+        v.set_shared(a, 9, false);
+        assert_eq!(v.home_group_of(a, 9), None);
+        v.set_shared(a, 9, true);
+        v.remove(a);
+        assert_eq!(v.home_group_of(a, 9), None, "gone with the visitor");
+        v.set_shared(a, 9, true);
+        assert_eq!(v.home_group_of(a, 9), None, "not a visitor: nothing kept");
+        // A new migration of the same radio starts without them.
+        v.set_shared(b, 9, true);
+        let (b2, old) = v.allocate(&cfg(), HOME, 2320973, now, |_| false).unwrap();
+        assert_eq!(old, Some(b));
+        assert_eq!(v.home_group_of(b, 9), None);
+        assert_eq!(v.home_group_of(b2, 9), None);
     }
 }

@@ -10,6 +10,8 @@
 
 use std::time::{Duration, Instant};
 
+use tetra_config::bluestation::SharedConfig;
+
 use crate::{
     live_link::LiveLink,
     net_telemetry::{
@@ -23,9 +25,12 @@ use crate::{
 /// How long to block waiting for a telemetry event before running a
 /// maintenance cycle (heartbeat, reconnect check, etc.).
 const POLL_TIMEOUT: Duration = Duration::from_millis(500);
+/// Shorter polls ensure read scheduling does not dominate a measured WebSocket RTT.
+const RTT_POLL_TIMEOUT: Duration = Duration::from_millis(20);
 
 /// How long to wait between reconnection attempts when the transport is down.
 const RECONNECT_DELAY: Duration = Duration::from_secs(15);
+const LINK_LATENCY_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct TelemetryWorker<T: NetworkTransport> {
     source: TelemetrySource,
@@ -36,6 +41,10 @@ pub struct TelemetryWorker<T: NetworkTransport> {
     live: Option<LiveLink<T>>,
     /// False while no `[telemetry]` section is configured: events are dropped, nothing connects.
     enabled: bool,
+    cfg: Option<SharedConfig>,
+    snapshot_generation: u64,
+    /// Once the link stops returning Pongs, report unknown once and wait for recovery.
+    latency_observed_at: Option<Instant>,
 }
 
 impl<T: NetworkTransport> TelemetryWorker<T> {
@@ -47,6 +56,9 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
             last_connect_attempt: None,
             live: None,
             enabled: true,
+            cfg: None,
+            snapshot_generation: 0,
+            latency_observed_at: None,
         }
     }
 
@@ -58,12 +70,38 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
         self
     }
 
+    pub fn with_shared(mut self, cfg: SharedConfig) -> Self {
+        self.cfg = Some(cfg);
+        self
+    }
+
+    fn reports_link_latency(&self) -> bool {
+        self.cfg
+            .as_ref()
+            .is_some_and(|cfg| cfg.config().telemetry.as_ref().is_some_and(|t| t.report_link_latency))
+    }
+
+    fn forwards_snapshot(&self, event: &TelemetryEvent) -> bool {
+        let (generation, resources) = match event {
+            TelemetryEvent::RadioStateSnapshot { generation, .. }
+            | TelemetryEvent::CellControlSnapshot { generation, .. } => (*generation, false),
+            TelemetryEvent::SysResourceSnapshot { generation, .. } => (*generation, true),
+            _ => return true,
+        };
+        generation == self.snapshot_generation && self.cfg.as_ref().is_some_and(|cfg| {
+            cfg.config().telemetry.as_ref().is_some_and(|t| {
+                if resources { t.report_system_resources } else { t.radio_state_snapshot }
+            })
+        })
+    }
+
     fn apply_live(&mut self) {
         let Some(change) = self.live.as_mut().and_then(|l| l.poll()) else { return };
         if self.connected {
             self.transport.disconnect();
         }
         self.connected = false;
+        self.latency_observed_at = None;
         self.last_connect_attempt = None;
         match change {
             Some(transport) => {
@@ -86,9 +124,13 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
 
         loop {
             self.apply_live();
-            // Block for up to POLL_TIMEOUT waiting for an event.
+            let poll_timeout = if self.connected && self.reports_link_latency() {
+                RTT_POLL_TIMEOUT
+            } else {
+                POLL_TIMEOUT
+            };
             // On timeout we still run maintenance (heartbeat / reconnect).
-            match self.source.recv_timeout(POLL_TIMEOUT) {
+            match self.source.recv_timeout(poll_timeout) {
                 RecvEvent::Event(event) if is_local_only(&event) || !self.enabled => {}
                 RecvEvent::Event(event) => {
                     tracing::debug!("telemetry event received: {:?}", event);
@@ -134,9 +176,9 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
     fn forward_event(&mut self, event: &TelemetryEvent) {
         if !self.connected {
             self.try_connect();
-            if !self.connected {
-                return;
-            }
+        }
+        if !self.connected || !self.forwards_snapshot(event) {
+            return;
         }
 
         let codec = TelemetryCodecJson;
@@ -170,6 +212,22 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
         // and reconnection to avoid conflicting with its own detection logic.
         if !self.transport.is_connected() {
             tracing::warn!("Telemetry transport heartbeat timeout detected");
+            return;
+        }
+
+        if self.reports_link_latency() {
+            let now = Instant::now();
+            let rtt = self.transport.take_heartbeat_rtt().filter(|rtt| *rtt <= LINK_LATENCY_TIMEOUT);
+            let report_unknown = self.latency_observed_at.is_some_and(|observed| {
+                now.duration_since(observed) >= LINK_LATENCY_TIMEOUT
+            });
+            if rtt.is_some() || report_unknown {
+                self.latency_observed_at = rtt.map(|_| now);
+                self.forward_event(&TelemetryEvent::TelemetryLinkLatency {
+                    rtt_ms: rtt.map(|rtt| rtt.as_millis() as u32),
+                    source: "station_websocket_ping_pong".to_string(),
+                });
+            }
         }
     }
 
@@ -185,6 +243,10 @@ impl<T: NetworkTransport> TelemetryWorker<T> {
                 if let Err(e) = self.transport.send_reliable(&payload) {
                     tracing::warn!("Telemetry version announce failed: {}, will reconnect", e);
                     self.connected = false;
+                    self.transport.disconnect();
+                } else {
+                    self.snapshot_generation = self.source.request_radio_snapshot();
+                    self.latency_observed_at = self.reports_link_latency().then(Instant::now);
                 }
             }
             Err(e) => {
@@ -202,6 +264,7 @@ fn is_local_only(event: &TelemetryEvent) -> bool {
     matches!(
         event,
         TelemetryEvent::TxVisual { .. }
+            | TelemetryEvent::BrewServerNotice { .. }
             | TelemetryEvent::CellRf {
                 event: CellRfEvent::TxVisual { .. },
                 ..
@@ -215,6 +278,8 @@ fn is_local_only(event: &TelemetryEvent) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use tetra_core::debug::setup_logging_verbose;
@@ -225,6 +290,91 @@ mod tests {
     use crate::network::transports::mock::MockTransport;
     use crate::network::transports::quic::QuicTransport;
     use crate::network::transports::websocket::{WebSocketTransport, WebSocketTransportConfig};
+
+    fn configured(extra: &str) -> SharedConfig {
+        let example = include_str!("../../../../example_config/config.toml");
+        let text = format!("{example}\n[telemetry]\nhost='telemetry.example.net'\nport=443\n{extra}");
+        SharedConfig::from_parts(tetra_config::bluestation::parsing::from_toml_str(&text).unwrap(), None)
+    }
+
+    #[test]
+    fn snapshot_opt_in_and_generation_gate_reports() {
+        let (_, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, MockTransport::new())
+            .with_shared(configured("radio_state_snapshot=true"));
+        worker.try_connect();
+        let snapshot = |generation| TelemetryEvent::CellControlSnapshot { cell: 0, generation, mcch_slots: vec![] };
+        assert!(worker.forwards_snapshot(&snapshot(1)));
+        worker.try_connect();
+        assert!(!worker.forwards_snapshot(&snapshot(1)));
+        assert!(worker.forwards_snapshot(&snapshot(2)));
+        worker.cfg = Some(configured(""));
+        assert!(!worker.forwards_snapshot(&snapshot(2)));
+    }
+
+    #[test]
+    fn latency_timeout_reports_unknown_once() {
+        let (_, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, MockTransport::new())
+            .with_shared(configured("report_link_latency=true"));
+        worker.try_connect();
+        worker.latency_observed_at = Some(Instant::now() - LINK_LATENCY_TIMEOUT);
+        worker.drive_heartbeat();
+        worker.drive_heartbeat();
+        assert_eq!(worker.transport.sent_payloads().len(), 2);
+        assert!(matches!(
+            TelemetryCodecJson.decode(&worker.transport.sent_payloads()[1]).unwrap(),
+            TelemetryEvent::TelemetryLinkLatency { rtt_ms: None, .. }
+        ));
+    }
+
+    #[test]
+    fn websocket_loopback_reports_rtt_from_existing_heartbeat() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (report, reports) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let tungstenite::Message::Binary(version) = socket.read().unwrap() else { panic!("expected station version") };
+            assert!(matches!(TelemetryCodecJson.decode(&version).unwrap(), TelemetryEvent::StationVersion { .. }));
+            let tungstenite::Message::Ping(nonce) = socket.read().unwrap() else { panic!("expected heartbeat") };
+            assert_eq!(nonce.len(), 8);
+            socket.send(tungstenite::Message::Pong(nonce)).unwrap();
+            let tungstenite::Message::Binary(sample) = socket.read().unwrap() else { panic!("expected RTT report") };
+            report.send(TelemetryCodecJson.decode(&sample).unwrap()).unwrap();
+        });
+        let transport = WebSocketTransport::new(WebSocketTransportConfig {
+            host: "127.0.0.1".into(),
+            port,
+            use_tls: false,
+            digest_auth_credentials: None,
+            basic_auth_credentials: None,
+            endpoint_path: "/".into(),
+            subprotocol: None,
+            user_agent: "telemetry-test".into(),
+            heartbeat_interval: Duration::from_millis(100),
+            heartbeat_timeout: Duration::from_secs(10),
+            custom_root_certs: None,
+        });
+        let (_, source) = telemetry_channel();
+        let mut worker = TelemetryWorker::new(source, transport)
+            .with_shared(configured("report_link_latency=true"));
+        worker.try_connect();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let sample = loop {
+            if let Ok(sample) = reports.try_recv() {
+                break sample;
+            }
+            assert!(Instant::now() < deadline, "no RTT sample on the loopback link");
+            worker.drive_heartbeat();
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(matches!(sample, TelemetryEvent::TelemetryLinkLatency {rtt_ms: Some(0..=3000), source}
+            if source == "station_websocket_ping_pong"));
+        server.join().unwrap();
+    }
 
     #[test]
     fn test_worker_forwards_events_and_exits() {

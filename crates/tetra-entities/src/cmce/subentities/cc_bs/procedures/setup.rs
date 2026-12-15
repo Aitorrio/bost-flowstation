@@ -84,6 +84,24 @@ impl CcBsSubentity {
         }
     }
 
+    /// The group id here of called group `gssi` with the network a U-SETUP names for it (see
+    /// `fsm_on_u_setup_group`): the GSSI for this cell's network and for the Brew server's
+    /// network where the server takes the cell's network as its own, else the (V)GSSI given to
+    /// that group; `None` when nobody here has it.
+    fn called_group(&self, gssi: u32, extension: Option<u64>) -> Option<u32> {
+        let cfg = self.config.config();
+        let Some(ext) = extension.filter(|_| cfg.mni_enabled()) else {
+            return Some(gssi);
+        };
+        let mni = tetra_config::bluestation::Mni::from_address_extension(ext);
+        let own = tetra_config::bluestation::Mni { mcc: cfg.net.mcc, mnc: cfg.net.mnc };
+        let state = self.config.state_read();
+        if mni == own || state.multi_network.same_network(own) == Some(mni) {
+            return Some(gssi);
+        }
+        state.multi_network.vgssi_of(mni, gssi)
+    }
+
     /// Handle U-SETUP for group calls (non-P2P communication types).
     pub(in crate::cmce::subentities::cc_bs) fn fsm_on_u_setup_group(
         &mut self,
@@ -97,7 +115,26 @@ impl CcBsSubentity {
             tracing::warn!("U-SETUP without called_party_ssi, ignoring");
             return;
         };
-        let dest_gssi = dest_gssi as u32;
+        // The called group with its network (called party TSI: SSI + address extension). Without
+        // the MNI the group is this network's (TS 100 392-2 clause 14.2.3); with it, it is the
+        // group of the network named, which a migrated radio has to send also for its home
+        // groups (note 3). Such a group is known here only by its (V)GSSI, so the call runs on
+        // that and never in this cell's group of the same number; a group of another network
+        // that nobody here has attached is refused. Only with Multi Network: without it no
+        // group of another network exists here and the extension is not looked at, as before.
+        let dest_gssi = match self.called_group(dest_gssi as u32, pdu.called_party_extension) {
+            Some(g) => g,
+            None => {
+                self.reject_setup_request(
+                    queue,
+                    message,
+                    calling_party,
+                    DisconnectCause::UnknownTetraIdentity,
+                    "group of another network that nobody here has attached",
+                );
+                return;
+            }
+        };
         let dest_addr = TetraAddress::new(dest_gssi, SsiType::Gssi);
 
         // Mixed AIE cell: a radio only calls groups of its own mode (clear or encrypted).

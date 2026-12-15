@@ -17,3 +17,4 @@ pub mod authentication;
 pub mod otar_sck;
 pub mod otar_cck;
 pub mod ck_change;
+pub mod disable;

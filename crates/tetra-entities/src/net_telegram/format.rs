@@ -6,6 +6,8 @@
 
 use tetra_config::bluestation::SharedConfig;
 
+use super::server_notice::{Stage as NoticeStage, View as NoticeView};
+
 /// Cached, human-readable identity of this station, shown in every alert footer.
 #[derive(Debug, Clone)]
 pub struct StationInfo {
@@ -117,6 +119,90 @@ pub fn lip_beacon(station: &StationInfo, source_issi: u32, dest_issi: u32, text:
         lines.push(format!("Position: {}", escape_html(&body)));
     }
     frame("📍", "LIP/APRS position beacon", &lines, station)
+}
+
+/// The words of the server update / restart message in one dashboard language.
+struct NoticeText {
+    run: &'static str,
+    rst: &'static str,
+    done: &'static str,
+    rdone: &'static str,
+    fail: &'static str,
+    roll: &'static str,
+    over: &'static str,
+    l_build: &'static str,
+    l_rst: &'static str,
+    l_kept: &'static str,
+    l_old: &'static str,
+    l_over: &'static str,
+    version: &'static str,
+    started: &'static str,
+    finished: &'static str,
+    down_since: &'static str,
+    downtime: &'static str,
+}
+
+/// `lang` is `dashboard.language`; an unknown or unset one is English.
+fn notice_text(lang: &str) -> &'static NoticeText {
+    match lang {
+        "de" => &NoticeText { run: "Brew-Server-Update läuft", rst: "Brew-Server wird neu gestartet", done: "Brew-Server-Update abgeschlossen", rdone: "Brew-Server-Neustart abgeschlossen", fail: "Brew-Server-Update fehlgeschlagen", roll: "Brew-Server-Update zurückgerollt", over: "Brew-Server ist nicht zurückgekommen", l_build: "Die neue Version wird gebaut, der Server bleibt online.", l_rst: "Der Server startet jetzt neu.", l_kept: "Der Server läuft mit der alten Version weiter.", l_old: "Die neue Version ist nicht gestartet, die alte läuft wieder.", l_over: "Neustart angekündigt, seit 10 Minuten keine Verbindung. Station läuft im Fallback-Modus (lokal).", version: "Version", started: "Beginn", finished: "Ende", down_since: "Verbindung weg seit", downtime: "Ausfallzeit" },
+        "es" => &NoticeText { run: "Actualización del servidor Brew en curso", rst: "El servidor Brew se está reiniciando", done: "Actualización del servidor Brew terminada", rdone: "Reinicio del servidor Brew terminado", fail: "La actualización del servidor Brew ha fallado", roll: "Actualización del servidor Brew revertida", over: "El servidor Brew no ha vuelto", l_build: "Se está compilando la nueva versión, el servidor sigue en línea.", l_rst: "El servidor se reinicia ahora.", l_kept: "El servidor sigue funcionando con la versión anterior.", l_old: "La nueva versión no arrancó, vuelve a funcionar la anterior.", l_over: "Reinicio anunciado, sin conexión desde hace 10 minutos. La estación funciona en modo de reserva (local).", version: "Versión", started: "Inicio", finished: "Fin", down_since: "Sin conexión desde", downtime: "Tiempo sin servicio" },
+        "fr" => &NoticeText { run: "Mise à jour du serveur Brew en cours", rst: "Le serveur Brew redémarre", done: "Mise à jour du serveur Brew terminée", rdone: "Redémarrage du serveur Brew terminé", fail: "Échec de la mise à jour du serveur Brew", roll: "Mise à jour du serveur Brew annulée", over: "Le serveur Brew n’est pas revenu", l_build: "La nouvelle version est en cours de compilation, le serveur reste en ligne.", l_rst: "Le serveur redémarre maintenant.", l_kept: "Le serveur continue avec l’ancienne version.", l_old: "La nouvelle version n’a pas démarré, l’ancienne fonctionne à nouveau.", l_over: "Redémarrage annoncé, aucune connexion depuis 10 minutes. La station fonctionne en mode de secours (local).", version: "Version", started: "Début", finished: "Fin", down_since: "Connexion perdue depuis", downtime: "Durée de l’interruption" },
+        "pt" => &NoticeText { run: "Atualização do servidor Brew em curso", rst: "O servidor Brew está a reiniciar", done: "Atualização do servidor Brew concluída", rdone: "Reinício do servidor Brew concluído", fail: "A atualização do servidor Brew falhou", roll: "Atualização do servidor Brew revertida", over: "O servidor Brew não voltou", l_build: "A nova versão está a ser compilada, o servidor continua online.", l_rst: "O servidor reinicia agora.", l_kept: "O servidor continua com a versão anterior.", l_old: "A nova versão não arrancou, a anterior está de novo a funcionar.", l_over: "Reinício anunciado, sem ligação há 10 minutos. A estação funciona em modo de recurso (local).", version: "Versão", started: "Início", finished: "Fim", down_since: "Sem ligação desde", downtime: "Tempo de interrupção" },
+        "ro" => &NoticeText { run: "Actualizarea serverului Brew este în curs", rst: "Serverul Brew repornește", done: "Actualizarea serverului Brew s-a încheiat", rdone: "Repornirea serverului Brew s-a încheiat", fail: "Actualizarea serverului Brew a eșuat", roll: "Actualizarea serverului Brew a fost anulată", over: "Serverul Brew nu a revenit", l_build: "Noua versiune se compilează, serverul rămâne online.", l_rst: "Serverul repornește acum.", l_kept: "Serverul rulează în continuare cu versiunea veche.", l_old: "Noua versiune nu a pornit, cea veche rulează din nou.", l_over: "Repornire anunțată, fără conexiune de 10 minute. Stația funcționează în mod de rezervă (local).", version: "Versiune", started: "Început", finished: "Sfârșit", down_since: "Fără conexiune din", downtime: "Durata întreruperii" },
+        "hu" => &NoticeText { run: "A Brew szerver frissítése folyamatban", rst: "A Brew szerver újraindul", done: "A Brew szerver frissítése befejeződött", rdone: "A Brew szerver újraindítása befejeződött", fail: "A Brew szerver frissítése nem sikerült", roll: "A Brew szerver frissítése visszavonva", over: "A Brew szerver nem tért vissza", l_build: "Az új verzió fordítása folyik, a szerver elérhető marad.", l_rst: "A szerver most újraindul.", l_kept: "A szerver a régi verzióval fut tovább.", l_old: "Az új verzió nem indult el, ismét a régi fut.", l_over: "Bejelentett újraindítás, 10 perce nincs kapcsolat. Az állomás tartalék (helyi) módban működik.", version: "Verzió", started: "Kezdet", finished: "Vége", down_since: "Kapcsolat megszakadt", downtime: "Kiesés időtartama" },
+        "zh" => &NoticeText { run: "Brew 服务器正在更新", rst: "Brew 服务器正在重启", done: "Brew 服务器更新完成", rdone: "Brew 服务器重启完成", fail: "Brew 服务器更新失败", roll: "Brew 服务器更新已回滚", over: "Brew 服务器尚未恢复", l_build: "正在构建新版本，服务器保持在线。", l_rst: "服务器现在重启。", l_kept: "服务器继续运行旧版本。", l_old: "新版本未能启动，已恢复旧版本。", l_over: "已通知重启，10 分钟内无连接。基站以回退模式（本地）运行。", version: "版本", started: "开始", finished: "结束", down_since: "断开时间", downtime: "中断时长" },
+        _ => &NoticeText { run: "Brew server update is running", rst: "Brew server is restarting", done: "Brew server update finished", rdone: "Brew server restart finished", fail: "Brew server update failed", roll: "Brew server update rolled back", over: "Brew server has not come back", l_build: "The new version is being built, the server stays online.", l_rst: "The server is restarting now.", l_kept: "The server kept running on the old version.", l_old: "The new version did not start, the old one is running again.", l_over: "Restart announced, no connection for 10 minutes. Station running in fallback mode (local).", version: "Version", started: "Started", finished: "Finished", down_since: "Connection lost", downtime: "Downtime" },
+    }
+}
+
+fn notice_duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match (s / 3600, s % 3600 / 60, s % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} min {s} s"),
+        (h, m, _) => format!("{h} h {m} min"),
+    }
+}
+
+/// A planned update or restart of the Brew server (extension `server-notice`): posted once and
+/// edited as the run goes on, in the station's dashboard language.
+pub fn server_notice(station: &StationInfo, v: &NoticeView, lang: &str) -> String {
+    let t = notice_text(lang);
+    let (emoji, title) = match (v.stage, v.update) {
+        (NoticeStage::Running, _) | (NoticeStage::Restarting, true) => ("🔄", t.run),
+        (NoticeStage::Restarting, false) => ("🔄", t.rst),
+        (NoticeStage::Finished, true) => ("✅", t.done),
+        (NoticeStage::Finished, false) => ("✅", t.rdone),
+        (NoticeStage::Failed, _) => ("⚠️", t.fail),
+        (NoticeStage::RolledBack, _) => ("⚠️", t.roll),
+        (NoticeStage::Overdue, _) => ("🔴", t.over),
+    };
+    let mut lines = Vec::new();
+    if v.update && !v.to.is_empty() && v.from != v.to {
+        let from = escape_html(&truncate_chars(&v.from, 40));
+        let to = escape_html(&truncate_chars(&v.to, 40));
+        lines.push(if from.is_empty() { format!("{}: <code>{to}</code>", t.version) } else { format!("{}: <code>{from}</code> → <code>{to}</code>", t.version) });
+    }
+    match v.stage {
+        NoticeStage::Running => lines.push(t.l_build.to_string()),
+        NoticeStage::Restarting => lines.push(t.l_rst.to_string()),
+        NoticeStage::Failed => lines.push(t.l_kept.to_string()),
+        NoticeStage::RolledBack => lines.push(t.l_old.to_string()),
+        NoticeStage::Overdue => lines.push(t.l_over.to_string()),
+        NoticeStage::Finished => {}
+    }
+    let clock = "%Y-%m-%d %H:%M:%S";
+    lines.push(format!("{}: {}", t.started, v.started.format(clock)));
+    if let Some(end) = v.finished {
+        lines.push(format!("{}: {}", t.finished, end.format(clock)));
+    }
+    match (v.downtime, v.down_since) {
+        (Some(d), _) => lines.push(format!("{}: <b>{}</b>", t.downtime, notice_duration(d))),
+        (None, Some(since)) => lines.push(format!("{}: {}", t.down_since, since.format(clock))),
+        (None, None) => {}
+    }
+    frame(emoji, title, &lines, station)
 }
 
 /// The Brew/TetraPack backhaul connected or disconnected.
@@ -342,4 +428,47 @@ mod tests {
         let m = critical_logs(&big, &[("ERROR".to_string(), "e".repeat(10_000))], 0);
         assert!(m.chars().count() <= TELEGRAM_MAX_CHARS);
     }
+    fn notice_view(stage: NoticeStage, update: bool) -> NoticeView {
+        use chrono::TimeZone;
+        let at = |s: i64| chrono::Local.timestamp_opt(1_797_171_700 + s, 0).unwrap();
+        let over = !matches!(stage, NoticeStage::Running | NoticeStage::Restarting);
+        NoticeView {
+            update,
+            stage,
+            from: "2.0.4".to_string(),
+            to: "2.0.5".to_string(),
+            started: at(0),
+            finished: over.then(|| at(190)),
+            down_since: over.then(|| at(180)),
+            downtime: over.then(|| std::time::Duration::from_secs(72)),
+        }
+    }
+
+    #[test]
+    fn server_notice_says_each_stage_in_the_stations_language() {
+        let s = station();
+        let m = server_notice(&s, &notice_view(NoticeStage::Running, true), "en");
+        assert!(m.starts_with("🔄 <b>Brew server update is running</b>"), "{m}");
+        assert!(m.contains("Version: <code>2.0.4</code> → <code>2.0.5</code>") && m.contains("Started: "));
+        assert!(!m.contains("Finished") && !m.contains("Downtime"));
+
+        let m = server_notice(&s, &notice_view(NoticeStage::Finished, true), "es");
+        assert!(m.starts_with("✅ <b>Actualización del servidor Brew terminada</b>"), "{m}");
+        assert!(m.contains("Inicio: ") && m.contains("Fin: ") && m.contains("Tiempo sin servicio: <b>1 min 12 s</b>"), "{m}");
+
+        // A restart names no versions; an unknown or unset language is English.
+        let m = server_notice(&s, &notice_view(NoticeStage::Finished, false), "");
+        assert!(m.contains("<b>Brew server restart finished</b>") && !m.contains("2.0.5"), "{m}");
+        assert!(server_notice(&s, &notice_view(NoticeStage::Restarting, false), "xx").contains("Brew server is restarting"));
+
+        for lang in ["en", "de", "es", "fr", "pt", "ro", "hu", "zh"] {
+            let t = notice_text(lang);
+            assert!(lang == "en" || t.run != notice_text("en").run, "{lang} has its own words");
+            for stage in [NoticeStage::Running, NoticeStage::Restarting, NoticeStage::Finished, NoticeStage::Failed, NoticeStage::RolledBack, NoticeStage::Overdue] {
+                let m = server_notice(&s, &notice_view(stage, true), lang);
+                assert!(m.contains("MCC 901") && m.chars().count() < 600, "{lang} {stage:?}: {m}");
+            }
+        }
+    }
+
 }

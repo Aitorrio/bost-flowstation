@@ -16,6 +16,12 @@ pub struct CfgTelemetry {
     pub ca_cert: Option<String>,
     /// Optional (username, password) for HTTP Basic authentication
     pub credentials: Option<(String, String)>,
+    /// Opt in to fresh radio and MCCH snapshots on the telemetry link.
+    pub radio_state_snapshot: bool,
+    /// Opt in to reporting the station-side WebSocket round trip.
+    pub report_link_latency: bool,
+    /// Opt in to reporting local Linux CPU, memory and board information.
+    pub report_system_resources: bool,
     /// Optional station name reported with the location (shown on the Brew server map)
     pub site_name: Option<String>,
     /// Optional station position (latitude, longitude) in decimal degrees, reported to the
@@ -38,6 +44,12 @@ pub struct CfgTelemetryDto {
     pub username: Option<String>,
     /// Optional password for HTTP Basic auth
     pub password: Option<String>,
+    #[serde(default)]
+    pub radio_state_snapshot: bool,
+    #[serde(default)]
+    pub report_link_latency: bool,
+    #[serde(default)]
+    pub report_system_resources: bool,
     /// Optional station name reported with the location
     pub site_name: Option<String>,
     /// Optional station latitude, decimal degrees (-90..90)
@@ -81,6 +93,9 @@ pub fn apply_telemetry_patch(src: CfgTelemetryDto) -> Result<CfgTelemetry, Strin
     };
 
     Ok(CfgTelemetry {
+        radio_state_snapshot: src.radio_state_snapshot,
+        report_link_latency: src.report_link_latency,
+        report_system_resources: src.report_system_resources,
         site_name: src.site_name.filter(|n| !n.trim().is_empty()),
         site_location,
         host: src.host,
@@ -93,4 +108,23 @@ pub fn apply_telemetry_patch(src: CfgTelemetryDto) -> Result<CfgTelemetry, Strin
         },
         ca_cert,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_events_require_independent_opt_in() {
+        let base = "host = 'telemetry.example.net'\nport = 443\n";
+        for (setting, expected) in [
+            ("", (false, false, false)),
+            ("radio_state_snapshot = true", (true, false, false)),
+            ("report_link_latency = true", (false, true, false)),
+            ("report_system_resources = true", (false, false, true)),
+        ] {
+            let cfg = apply_telemetry_patch(toml::from_str(&format!("{base}{setting}")).unwrap()).unwrap();
+            assert_eq!((cfg.radio_state_snapshot, cfg.report_link_latency, cfg.report_system_resources), expected);
+        }
+    }
 }

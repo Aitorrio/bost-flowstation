@@ -133,6 +133,13 @@ pub enum BrewEvent {
     /// (`SERVICE_MS_MOVED`, only from a server that offered `ms-moved`)
     MsMoved { issi: u32 },
 
+    /// The server is being updated or restarted (`SERVICE_SERVER_NOTICE`, only from a server
+    /// that offered `server-notice`)
+    ServerNotice(ServerNotice),
+
+    /// The server stuns or unstuns a radio (`ms-disable`)
+    MsDisable { issi: u32, disable: bool },
+
     /// The server's answer to `RequestCallRestore` (`SERVICE_CALL_RESTORE`), or the worker's own
     /// "no call" when the server cannot move calls
     CallRestoreAnswer {
@@ -158,6 +165,9 @@ pub enum BrewCommand {
     /// Tell the server which cell of this station a just registered subscriber is on (only to a
     /// server that offered `ms-cell`)
     ReportMsCell { issi: u32, cell: CellId },
+
+    /// A radio's U-DISABLE STATUS (only to a server that offered `ms-disable`)
+    ReportMsDisable { issi: u32, disabled: bool, result: u8 },
 
     /// Tell the server how a radio left this station (only to a server that offered
     /// `ms-reselection`)
@@ -262,7 +272,7 @@ pub enum BrewCommand {
     SendDtmf { uuid: Uuid, length_bits: u16, data: Vec<u8> },
 
     /// MM → Brew: send RSSI measurement for an MS to the Brew server (Service 0xf4)
-    SendRssiUpdate { issi: u32, rssi_dbfs: f32 },
+    SendRssiUpdate { issi: u32, rssi_dbfs: f32, dbm: Option<tetra_core::rx_level::Level> },
 
     /// Answer a handover request the server relayed to this station (only to a server that
     /// offered `handover-v1`)
@@ -321,6 +331,14 @@ fn bts_info_message(config: &StackConfig, server_extensions: &[String]) -> Optio
     // rules are shared by all cells of the station.
     if server_extensions.iter().any(|e| e == BREW_EXT_GROUP_ACCESS) {
         capabilities.push(BREW_EXT_GROUP_ACCESS);
+    }
+    // Stun / unstun of a radio from the server.
+    if server_extensions.iter().any(|e| e == BREW_EXT_MS_DISABLE) {
+        capabilities.push(BREW_EXT_MS_DISABLE);
+    }
+    // Told when the server is updated or restarted (Telegram: planned, not an outage).
+    if server_extensions.iter().any(|e| e == BREW_EXT_SERVER_NOTICE) {
+        capabilities.push(BREW_EXT_SERVER_NOTICE);
     }
     // Pre-coded status marked as such in both directions.
     if server_extensions.iter().any(|e| e == BREW_EXT_STATUS_MSG) {
@@ -503,6 +521,7 @@ impl BrewCommand {
                 | BrewCommand::SendSds { .. }
                 | BrewCommand::SendSdsReport { .. }
                 | BrewCommand::SendSdsTime { .. }
+                | BrewCommand::ReportMsDisable { .. }
                 | BrewCommand::SendEmergencyEnd { .. }
                 | BrewCommand::Disconnect
         )
@@ -711,6 +730,15 @@ impl<T: NetworkTransport> BrewWorker<T> {
         Mni { mcc: cfg.net.mcc, mnc: cfg.net.mnc }
     }
 
+    /// The server's network, when the server takes this cell's network as its own (it has no
+    /// link for the MNI the cell broadcasts): group g of either is this cell's GSSI g.
+    fn mni_same_network(&self) -> Option<Mni> {
+        if !self.config.config().mni_enabled() {
+            return None;
+        }
+        self.config.state_read().multi_network.same_network(self.own_mni())
+    }
+
     /// Visitor `ssi` towards the server: its home ISSI, or `None` when it has to stay inside the
     /// station (server without `mni`).
     fn mni_outbound_ssi(&self, ssi: u32) -> Option<u32> {
@@ -742,13 +770,16 @@ impl<T: NetworkTransport> BrewWorker<T> {
     /// its home GSSI; the others are this network's groups, named in `SERVICE_GROUP_NETWORK`.
     fn mni_groups(&self, home: Mni, groups: &[u32]) -> (Vec<u32>, Vec<(u32, Mni)>) {
         let own = self.own_mni();
+        // A radio of the server's network on a cell the server takes as its own network: the
+        // cell's groups are its home groups, nothing to name.
+        let same = self.mni_same_network() == Some(home);
         let mut out = Vec::with_capacity(groups.len());
         let mut foreign = Vec::new();
         for &g in groups {
             match self.mni_home_group(g) {
                 Some((mni, gssi)) => {
                     out.push(gssi);
-                    if mni != home {
+                    if mni != home && !(same && mni == own) {
                         foreign.push((gssi, mni));
                     }
                 }
@@ -1338,6 +1369,13 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             tracing::debug!("BrewWorker: sent MS cell issi={} cell={}", issi, cell.0);
                         }
                     }
+                    BrewCommand::ReportMsDisable { issi, disabled, result } => {
+                        if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_MS_DISABLE)
+                            && let Some(issi) = self.mni_outbound_ssi(issi)
+                        {
+                            self.send_logged(&build_service_ms_disable(issi, disabled, result), "disable status");
+                        }
+                    }
                     BrewCommand::ReportReselection { issi, reselection } => {
                         if !self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_MS_RESELECTION) {
                             continue;
@@ -1351,9 +1389,11 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             tracing::debug!("BrewWorker: sent MS reselection issi={} type={}", issi, reselection_name(reselection));
                         }
                     }
-                    BrewCommand::SendRssiUpdate { issi, rssi_dbfs } => {
+                    BrewCommand::SendRssiUpdate { issi, rssi_dbfs, dbm } => {
                         let Some(issi) = self.mni_outbound_ssi(issi) else { continue };
-                        let msg = build_service_rssi(issi, rssi_dbfs);
+                        // dBm only to a server that offers the extension: others get the message as before.
+                        let offered = self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_RSSI_DBM);
+                        let msg = build_service_rssi_dbm(issi, rssi_dbfs, dbm.filter(|_| offered));
                         if let Err(e) = self.transport.send_reliable(&msg) {
                             tracing::error!("BrewWorker: failed to send RSSI update for ISSI {}: {}", issi, e);
                         } else {
@@ -1520,6 +1560,15 @@ impl<T: NetworkTransport> BrewWorker<T> {
                     Err(e) => tracing::warn!("BrewWorker: malformed call handoff request: {}", e),
                 }
             }
+            BREW_SERVICE_SERVER_NOTICE if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_SERVER_NOTICE) => {
+                match parse_server_notice(&svc.json_data) {
+                    Ok(notice) => {
+                        tracing::info!("BrewWorker: server notice: {:?}", notice);
+                        self.send_event(BrewEvent::ServerNotice(notice));
+                    }
+                    Err(e) => tracing::warn!("BrewWorker: malformed server notice: {}", e),
+                }
+            }
             BREW_SERVICE_MS_MOVED
                 if handles_handover(&self.config.config(), self.transport.server_brew_extensions())
                     && self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_MS_MOVED) =>
@@ -1552,7 +1601,7 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         networks.iter().map(|n| format!("{} {} {}", n.name, n.mni, if n.up { "up" } else { "down" })).collect::<Vec<_>>()
                     );
                     let before = self.mni_station_network();
-                    self.config.state_write().multi_network.server = Some((this, networks));
+                    self.config.state_write().multi_network.set_server(this, networks);
                     if before.is_none() {
                         if let Some(net) = self.mni_station_network() {
                             self.mni_reannounce_station(net);
@@ -1570,6 +1619,15 @@ impl<T: NetworkTransport> BrewWorker<T> {
                 }
                 Err(e) => tracing::warn!("BrewWorker: malformed call network message: {}", e),
             },
+            BREW_SERVICE_MS_DISABLE if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_MS_DISABLE) => {
+                match parse_ms_disable(&svc.json_data) {
+                    Ok((issi, disable)) => {
+                        let issi = self.mni_local_ssi(issi);
+                        self.send_event(BrewEvent::MsDisable { issi, disable })
+                    }
+                    Err(e) => tracing::warn!("BrewWorker: malformed MS disable message: {}", e),
+                }
+            }
             BREW_SERVICE_STATUS_MSG if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_STATUS_MSG) => {
                 match parse_status_msg(&svc.json_data) {
                     Ok((uuid, status, acked)) => {
@@ -1611,8 +1669,13 @@ impl<T: NetworkTransport> BrewWorker<T> {
         // networks, and a server or terminal without `mni` names none). On a cell of another
         // network it must not go out as that network's group of the same number: only a migrated
         // radio of the server's network that attached it with its network has it, on a (V)GSSI.
+        // Unless the server takes the cell's network as its own (no link for its MNI): then it
+        // is this cell's group of that number, for its own radios and for migrated ones.
         let server_group = |w: &mut Self| -> Option<Option<u32>> {
             w.mni_station_network()?;
+            if w.mni_same_network().is_some() {
+                return None;
+            }
             let vgssi = {
                 let state = w.config.state_read();
                 let (this, _) = state.multi_network.server.as_ref()?;
@@ -1638,8 +1701,12 @@ impl<T: NetworkTransport> BrewWorker<T> {
         if g != gssi {
             tracing::warn!("BrewWorker: call network names group {} but GROUP_TX {} is on {}", g, uuid, gssi);
         }
+        // A group of the network this cell broadcasts keeps its GSSI, and so does a group of
+        // the server's network where the server takes the cell's network as its own.
+        if self.mni_same_network() == Some(mni) {
+            return None;
+        }
         let vgssi = self.config.state_read().multi_network.vgssi_of(mni, g);
-        // A group of the network this cell broadcasts keeps its GSSI.
         let vgssi = vgssi.or_else(|| (self.mni_station_network() == Some(mni)).then_some(g));
         match vgssi {
             Some(v) => {
@@ -2124,11 +2191,75 @@ mod tests {
     }
 
     fn networks_message(this: Mni) -> Vec<u8> {
-        let networks = serde_json::json!({ "this": { "mcc": this.mcc, "mnc": this.mnc }, "networks": [] });
+        networks_message_linked(this, &[])
+    }
+
+    /// `SERVICE_NETWORKS` of a server of network `this` with links to `linked` (all up).
+    fn networks_message_linked(this: Mni, linked: &[Mni]) -> Vec<u8> {
+        let list: Vec<serde_json::Value> =
+            linked.iter().map(|n| serde_json::json!({ "mcc": n.mcc, "mnc": n.mnc, "name": "Linked", "up": true })).collect();
+        let networks = serde_json::json!({ "this": { "mcc": this.mcc, "mnc": this.mnc }, "networks": list });
         let mut svc = vec![BREW_CLASS_SERVICE, BREW_SERVICE_NETWORKS];
         svc.extend_from_slice(networks.to_string().as_bytes());
         svc.push(0);
         svc
+    }
+
+    /// The server has no link for the MNI this cell broadcasts (232/5 against a server of
+    /// 901/9999), so it takes the cell's network as its own: a group call from the server
+    /// without a network note is the cell's group of that number, where the cell's own radios
+    /// and migrated radios of the server's network both are (MM gives those the cell's GSSI as
+    /// (V)GSSI), and such a radio's groups are not named with the cell's network. With a link
+    /// for the cell's MNI the networks are apart and the call is dropped as before.
+    #[test]
+    fn cell_the_server_has_no_link_for_shares_its_groups_with_the_servers_network() {
+        const OWN: Mni = Mni { mcc: 232, mnc: 5 };
+        const SERVER: Mni = Mni { mcc: 901, mnc: 9999 };
+        // 2_000_009: GSSI 9 is a local-only range in the test config.
+        const GROUP: u32 = 2_000_009;
+        let cfg = config("\n[multi_network]\nenabled = true\n");
+        let (event_tx, rx) = bounded(64);
+        let (tx, command_rx) = bounded(64);
+        let mut w = BrewWorker::new(cfg, event_tx, command_rx, MockTransport::new().with_brew_extensions(&["bts-info", BREW_EXT_MNI]));
+        w.transport.connect().unwrap();
+        w.handle_incoming_binary(&networks_message(SERVER));
+        w.config.state_write().multi_network.visitors.insert(VASSI, (SERVER, HOME_ISSI));
+
+        let start = w.transport.sent_payloads().len();
+        tx.send(BrewCommand::RegisterSubscriber { issi: VASSI }).unwrap();
+        tx.send(BrewCommand::AffiliateGroups { issi: VASSI, groups: vec![GROUP] }).unwrap();
+        tx.send(BrewCommand::Disconnect).unwrap();
+        w.message_loop().unwrap();
+        let sent = w.transport.sent_payloads()[start..].to_vec();
+        assert_eq!(service_body(&sent[0]), serde_json::json!({ "issi": HOME_ISSI, "mcc": 901, "mnc": 9999 }));
+        assert_eq!(sent[1][..6], build_subscriber_register(HOME_ISSI, &[])[..6]);
+        let aff = build_subscriber_affiliate(HOME_ISSI, &[GROUP]);
+        assert_eq!((&sent[2][..6], &sent[2][18..]), (&aff[..6], &aff[18..]), "its home group: no group network before it");
+
+        let started = |w: &mut BrewWorker<MockTransport>, note: Option<Mni>| -> Vec<u32> {
+            let call = Uuid::new_v4();
+            if let Some(mni) = note {
+                w.handle_incoming_binary(&build_service_call_network_group(&call, GROUP, mni));
+            }
+            w.handle_incoming_binary(&build_group_tx(&call, 5551234, GROUP, 0, 0, None));
+            let mut groups = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                if let BrewEvent::GroupCallStart { dest_gssi, .. } = e {
+                    groups.push(dest_gssi);
+                }
+            }
+            groups
+        };
+        w.transport.connect().unwrap();
+        w.handle_incoming_binary(&networks_message(SERVER));
+        assert_eq!(started(&mut w, None), vec![GROUP], "no note: the cell's group of that number");
+        assert_eq!(started(&mut w, Some(OWN)), vec![GROUP], "named with the cell's network: the same group");
+        assert_eq!(started(&mut w, Some(SERVER)), vec![GROUP], "named with the server's network: the same group");
+
+        // The server links the cell's network: its group and the server's are two groups.
+        w.handle_incoming_binary(&networks_message_linked(SERVER, &[OWN]));
+        assert_eq!(started(&mut w, None), Vec::<u32>::new(), "a group of the server's network nobody here has");
+        assert_eq!(started(&mut w, Some(OWN)), vec![GROUP]);
     }
 
     /// A cell of another network than the server's (own `[cells.net_info]`, here the test
@@ -2269,7 +2400,8 @@ mod tests {
         let mut w = BrewWorker::new(cfg, event_tx, command_rx, MockTransport::new().with_brew_extensions(&["bts-info", BREW_EXT_MNI]));
         w.transport.connect().unwrap();
         let server = Mni { mcc: 232, mnc: 5 };
-        w.handle_incoming_binary(&networks_message(server));
+        // The server links the cell's network (901/1638): two networks.
+        w.handle_incoming_binary(&networks_message_linked(server, &[Mni { mcc: 901, mnc: 1638 }]));
         w.config.state_write().multi_network.visitors.insert(VASSI, (server, 2320972));
         for destination in [2320972, 2320973] {
             let c = BrewCircularCall {
@@ -2868,6 +3000,48 @@ password = "x"
         assert!(events.try_recv().is_err());
     }
 
+    fn server_notice(json: &str) -> Vec<u8> {
+        let mut msg = vec![BREW_CLASS_SERVICE, BREW_SERVICE_SERVER_NOTICE];
+        msg.extend_from_slice(json.as_bytes());
+        msg.push(0);
+        msg
+    }
+
+    #[test]
+    fn server_notice_is_asked_for_and_taken_only_where_offered() {
+        let offered = vec!["bts-info".to_string(), BREW_EXT_SERVER_NOTICE.to_string()];
+        let info = bts_info_message(&config("").config(), &offered).unwrap();
+        assert_eq!(json_of(&info)["capabilities"], serde_json::json!(["server-notice"]));
+        let plain = bts_info_message(&config("").config(), &["bts-info".to_string()]).unwrap();
+        assert_eq!(json_of(&plain)["capabilities"], serde_json::json!([]));
+
+        let notice = r#"{"seq":1797171701000,"started_ms":1797171700000,"kind":"update","phase":"restarting","from":"2.0.4","to":"2.0.5","later":1}"#;
+        let (mut w, events) = worker_with_events(MockTransport::new().with_brew_extensions(&[BREW_EXT_SERVER_NOTICE]));
+        w.transport.connect().unwrap();
+        w.handle_incoming_binary(&server_notice(notice));
+        match events.try_recv() {
+            Ok(BrewEvent::ServerNotice(n)) => {
+                assert_eq!((n.seq, n.started_ms, n.update), (1_797_171_701_000, 1_797_171_700_000, true));
+                assert_eq!(n.phase, ServerNoticePhase::Restarting);
+                assert_eq!((n.from.as_str(), n.to.as_str()), ("2.0.4", "2.0.5"));
+            }
+            other => panic!("no notice: {other:?}"),
+        }
+        for bad in [r#"{"seq":1,"started_ms":1,"kind":"x","phase":"done"}"#, r#"{"seq":1,"started_ms":1,"kind":"update","phase":"x"}"#, r#"{"kind":"update","phase":"done"}"#, "not json"] {
+            w.handle_incoming_binary(&server_notice(bad));
+            assert!(events.try_recv().is_err(), "malformed {bad} is dropped");
+        }
+        // A version that is not a plain version string is left out, not shown.
+        w.handle_incoming_binary(&server_notice(r#"{"seq":2,"started_ms":1,"kind":"restart","phase":"done","to":"<b>x</b>"}"#));
+        assert!(matches!(events.try_recv(), Ok(BrewEvent::ServerNotice(n)) if n.to.is_empty() && !n.update));
+
+        // A server that did not offer the extension cannot have meant it.
+        let (mut plain, events) = worker_with_events(MockTransport::new().with_brew_extensions(&HANDOVER));
+        plain.transport.connect().unwrap();
+        plain.handle_incoming_binary(&server_notice(notice));
+        assert!(events.try_recv().is_err());
+    }
+
     /// Field 2026-11-15: the MTP (home 232/5 here) went from the cell of another network back
     /// to its own; the server told the old cell "2320972 moved", but there the radio is on its
     /// (V)ASSI, so the stale registration stayed until the presence check dropped it.
@@ -2907,13 +3081,38 @@ password = "x"
             &tx,
             vec![
                 BrewCommand::ReportReselection { issi: VASSI, reselection: tetra_saps::control::call_control::CellReselection::Undeclared },
-                BrewCommand::SendRssiUpdate { issi: VASSI, rssi_dbfs: -30.0 },
+                BrewCommand::SendRssiUpdate { issi: VASSI, rssi_dbfs: -30.0, dbm: None },
             ],
         );
         let reselection = sent.iter().find(|m| m[0] == BREW_CLASS_SERVICE && m[1] == BREW_SERVICE_MS_RESELECTION).expect("reselection sent");
         assert_eq!(service_body(reselection)["issi"], 2320972);
         let rssi = sent.iter().find(|m| m[0] == BREW_CLASS_SERVICE && m[1] == BREW_SERVICE_RSSI).expect("RSSI sent");
         assert_eq!(service_body(rssi)["issi"], 2320972);
+    }
+
+    // ── Level in dBm (rssi-dbm) ──
+
+    #[test]
+    fn rssi_carries_dbm_only_for_a_server_that_offers_it() {
+        let level = tetra_core::rx_level::Level { dbm: -85.04, continued: true, at_antenna: false, type_table: false };
+        let rssi_of = |extensions: &[&str], dbm| {
+            let (mut w, _events, tx) = mni_worker(extensions);
+            let sent = run(&mut w, &tx, vec![BrewCommand::SendRssiUpdate { issi: 2320973, rssi_dbfs: -30.0, dbm }]);
+            let msg = sent.iter().find(|m| m[0] == BREW_CLASS_SERVICE && m[1] == BREW_SERVICE_RSSI).expect("RSSI sent");
+            service_body(msg)
+        };
+
+        let with = rssi_of(&[BREW_EXT_RSSI_DBM], Some(level));
+        assert_eq!(with["rssi_dbfs"], -30.0);
+        assert_eq!(with["rssi_dbm"], -85.0);
+        assert_eq!(with["dbm_cont"], true);
+        assert!(with.get("dbm_ant").is_none() && with.get("dbm_type").is_none(), "flags only when true");
+
+        // A server that did not offer the extension gets the message it always got.
+        let without = rssi_of(&[], Some(level));
+        assert_eq!(without, serde_json::json!({"issi": 2320973, "rssi_dbfs": -30.0}));
+        // And with no table there is nothing to add.
+        assert_eq!(rssi_of(&[BREW_EXT_RSSI_DBM], None), serde_json::json!({"issi": 2320973, "rssi_dbfs": -30.0}));
     }
 
     // ── Individual call restore (call-restore) ──

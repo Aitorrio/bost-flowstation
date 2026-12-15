@@ -1620,6 +1620,11 @@ impl SiteSwitch {
                 let cell = self.location(update.issi).expect("checked");
                 self.deliver(queue, cell, message);
             }
+            // Stun / unstun: every cell marks the radio, the one that has it sends the PDU.
+            SapMsgInner::MmMsDisable { .. } => {
+                let cells = self.all_cells.clone();
+                self.deliver_all(queue, cells, &message);
+            }
             // External-subscriber presence from the network: every cell keeps its own view.
             SapMsgInner::MmSubscriberUpdate(_) => {
                 let cells = self.all_cells.clone();
@@ -1892,6 +1897,7 @@ fn carrier_of(cc: &CallControl) -> Option<u16> {
         | CallControl::NetworkCallReady { carrier_num, .. }
         | CallControl::OngoingGroupCall { carrier_num, .. }
         | CallControl::UlInactivityTimeout { carrier_num, .. }
+        | CallControl::TalkerLeftCell { carrier_num, .. }
         | CallControl::TrafficUlActivity { carrier_num, .. }
         | CallControl::NetworkCircuitMediaReady { carrier_num, .. } => Some(*carrier_num),
         _ => None,

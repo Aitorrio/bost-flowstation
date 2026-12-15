@@ -42,6 +42,9 @@ pub struct Subscriber {
     /// `None` = StayAlive / always reachable. Mirrored from MM's grant so the LLC can size its
     /// acknowledged-mode ACK grace window to a radio that only wakes periodically.
     pub ee_cycle_frames: Option<u8>,
+    /// An encrypted uplink PDU has been received from this radio during the current
+    /// registration (set by the MAC). MM uses it to confirm SwMI-initiated ciphering took.
+    pub encrypting_seen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -115,6 +118,7 @@ impl SubscriberRegistry {
                 attached_groups: HashSet::new(),
                 encrypted: was_encrypted,
                 ee_cycle_frames: was_ee_cycle,
+                encrypting_seen: false,
             },
         );
     }
@@ -126,6 +130,7 @@ impl SubscriberRegistry {
             attached_groups: HashSet::new(),
             encrypted: false,
             ee_cycle_frames: None,
+            encrypting_seen: false,
         })
     }
 
@@ -134,6 +139,19 @@ impl SubscriberRegistry {
         if let Some(s) = self.subscribers.get_mut(&issi) {
             s.encrypted = encrypted;
         }
+    }
+
+    /// Records whether an encrypted uplink PDU has been seen from a registered radio. No-op if
+    /// unregistered.
+    pub fn set_encrypting_seen(&mut self, issi: u32, seen: bool) {
+        if let Some(s) = self.subscribers.get_mut(&issi) {
+            s.encrypting_seen = seen;
+        }
+    }
+
+    /// Whether an encrypted uplink PDU has been seen from this radio; false when unregistered.
+    pub fn encrypting_seen(&self, issi: u32) -> bool {
+        self.subscribers.get(&issi).is_some_and(|s| s.encrypting_seen)
     }
 
     /// Whether a locally registered radio is encrypted; `None` when the ISSI is not registered.
@@ -740,6 +758,10 @@ pub struct StackState {
     pub multi_network: super::MultiNetworkState,
     /// Centralized subscriber registry for local-first routing decisions.
     pub subscribers: SubscriberRegistry,
+    /// Radios the server told this station are temporarily disabled ("stunned"): their calls,
+    /// SDS and status are not served. The server owns the list and sends it again when such a
+    /// radio registers, so it is not kept across a restart.
+    pub disabled_issis: std::collections::HashSet<u32>,
     /// Volatile SC3 DCKs. Never persisted; Debug redacts every key.
     pub sc3_dcks: HashMap<u32, super::sec_security::CipherKey>,
     pub sc3_status: HashMap<u32, Sc3Status>,
@@ -995,6 +1017,7 @@ impl Default for StackState {
             brew_soft_recovery_until: None,
             multi_network: Default::default(),
             subscribers: SubscriberRegistry::new(),
+            disabled_issis: Default::default(),
             sc3_dcks: HashMap::new(),
             air_change: None,
             sc3_status: HashMap::new(),

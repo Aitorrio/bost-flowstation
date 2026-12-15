@@ -7,11 +7,14 @@
 //! register by register in ETSI TS 104 053-1 (set A) and implemented here
 //! exactly that way, so the code can be checked against the figures.
 
+mod rijndael256;
+mod setb;
 mod tea1;
 mod tea2;
 mod tea3;
 mod tea4;
 
+pub use setb::{IvB, Tea5, Tea6, Tea7};
 pub use tea1::Tea1;
 pub use tea2::Tea2;
 pub use tea3::Tea3;
@@ -19,9 +22,13 @@ pub use tea4::Tea4;
 
 use crate::keys::CipherKey;
 
+/// A 192-bit Extended Cipher Key (CKX) of TEA set B (TS 100 392-7 V4.1.1 clause 6.3.1).
+pub type CipherKeyX = [u8; 24];
+
 /// Identifies a key stream generator, as carried in the air interface
-/// "KSG number" element (EN 300 392-7, table 6.3 / clause A.8.37): value 0
-/// = TEA1, 1 = TEA2, 2 = TEA3, 3 = TEA4.
+/// "KSG number" element (TS 100 392-7 V4.1.1 table 6.2): 0 = TEA1, 1 = TEA2,
+/// 2 = TEA3, 3 = TEA4 (set A, 80-bit keys), 4 = TEA5, 5 = TEA6, 6 = TEA7
+/// (set B, 192-bit keys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum KsgId {
@@ -29,6 +36,9 @@ pub enum KsgId {
     Tea2 = 1,
     Tea3 = 2,
     Tea4 = 3,
+    Tea5 = 4,
+    Tea6 = 5,
+    Tea7 = 6,
 }
 
 impl KsgId {
@@ -38,13 +48,22 @@ impl KsgId {
             1 => Some(KsgId::Tea2),
             2 => Some(KsgId::Tea3),
             3 => Some(KsgId::Tea4),
+            4 => Some(KsgId::Tea5),
+            5 => Some(KsgId::Tea6),
+            6 => Some(KsgId::Tea7),
             _ => None,
         }
     }
 
-    /// Whether this crate can run the generator: all four of set A.
+    /// Whether this crate carries the generator: all of set A and all of set B.
     pub fn supported(self) -> bool {
-        matches!(self, KsgId::Tea1 | KsgId::Tea2 | KsgId::Tea3 | KsgId::Tea4)
+        true
+    }
+
+    /// TEA set B (TEA5–TEA7): 192-bit keys, the 80-bit IV of [`IvB`], and on the air the
+    /// address encryption and key-stream reservation of TS 100 392-7 V4.1.1 clause 6.7.1.2a.
+    pub fn is_set_b(self) -> bool {
+        matches!(self, KsgId::Tea5 | KsgId::Tea6 | KsgId::Tea7)
     }
 
     /// TEA1 keeps only 32 bits of its 80-bit key (TETRA:BURST, 2023): usable for
@@ -67,13 +86,26 @@ pub trait Ksg {
     }
 }
 
-/// Builds a loaded generator for a KSG number, or `None` if unsupported.
+/// Builds a loaded set A generator for a KSG number with an 80-bit key and the 29-bit IV, or
+/// `None` for a set B KSG (those take a [`CipherKeyX`] and an [`IvB`]: see [`new_ksg_b`]).
 pub fn new_ksg(id: KsgId, key: &CipherKey, iv: Iv) -> Option<Box<dyn Ksg>> {
     match id {
         KsgId::Tea1 => Some(Box::new(Tea1::new(&key.0, iv))),
         KsgId::Tea2 => Some(Box::new(Tea2::new(&key.0, iv))),
         KsgId::Tea3 => Some(Box::new(Tea3::new(&key.0, iv))),
         KsgId::Tea4 => Some(Box::new(Tea4::new(&key.0, iv))),
+        KsgId::Tea5 | KsgId::Tea6 | KsgId::Tea7 => None,
+    }
+}
+
+/// Builds a loaded set B generator for a KSG number with a 192-bit key and the 80-bit IV, or
+/// `None` for a set A KSG.
+pub fn new_ksg_b(id: KsgId, key: &CipherKeyX, iv: IvB) -> Option<Box<dyn Ksg>> {
+    match id {
+        KsgId::Tea5 => Some(Box::new(Tea5::new(key, iv))),
+        KsgId::Tea6 => Some(Box::new(Tea6::new(key, iv))),
+        KsgId::Tea7 => Some(Box::new(Tea7::new(key, iv))),
+        KsgId::Tea1 | KsgId::Tea2 | KsgId::Tea3 | KsgId::Tea4 => None,
     }
 }
 

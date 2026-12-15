@@ -439,13 +439,19 @@ impl BrewEntity {
                         state.brew_link_up = true;
                     }
                     // Blip shorter than hysteresis: cancel deferred site-trunking announcement.
-                    if self.pending_sysinfo_disconnect_at.take().is_some() {
+                    let blip = self.pending_sysinfo_disconnect_at.take().is_some();
+                    if blip {
                         tracing::info!(
                             "BrewEntity: backhaul restored before hysteresis — keeping system_wide_services"
                         );
                     }
                     self.resync_subscribers();
                     self.set_network_connected(true, server_version);
+                    // SYSINFO did not change during the hysteresis, so nothing was reported: the
+                    // link itself is back, and whoever heard "disconnected" hears that too.
+                    if blip && let Some(ref sink) = self.telemetry_sink {
+                        let _ = sink.send(TelemetryEvent::BrewConnected { connected: true, server_version });
+                    }
                     // After the registrations: the server knows the senders again.
                     self.send_kept_sds();
                     // Soft recovery only after a real prior disconnect (not first boot connect).
@@ -714,6 +720,24 @@ impl BrewEntity {
                 BrewEvent::HandoverRequest(req) => self.handle_handover_request(queue, req),
                 BrewEvent::HandoverResult(res) => self.handle_handover_result(queue, res),
                 BrewEvent::MsMoved { issi } => self.handle_ms_moved(queue, issi),
+                BrewEvent::ServerNotice(n) => {
+                    if let Some(ref sink) = self.telemetry_sink {
+                        let _ = sink.send(TelemetryEvent::BrewServerNotice {
+                            seq: n.seq,
+                            started_ms: n.started_ms,
+                            update: n.update,
+                            phase: n.phase as u8,
+                            from: n.from,
+                            to: n.to,
+                        });
+                    }
+                }
+                BrewEvent::MsDisable { issi, disable } => queue.push_back(SapMsg {
+                    sap: Sap::Control,
+                    src: TetraEntity::Brew,
+                    dest: TetraEntity::Mm,
+                    msg: SapMsgInner::MmMsDisable { issi, disable },
+                }),
                 BrewEvent::CallRestoreAnswer { issi, peer, call } => {
                     queue.push_back(SapMsg {
                         sap: Sap::Control,
@@ -859,7 +883,10 @@ impl BrewEntity {
 
         if should_send {
             self.rssi_last_sent.insert(issi, now);
-            let _ = self.command_sender.send(BrewCommand::SendRssiUpdate { issi, rssi_dbfs });
+            // In dBm too, where the radio's cell has a measuring table for its receive settings.
+            let cell = ms_cell(self.site_directory.as_ref(), issi, brew_cfg.cell_id);
+            let dbm = tetra_core::rx_level::level(cell.0, rssi_dbfs);
+            let _ = self.command_sender.send(BrewCommand::SendRssiUpdate { issi, rssi_dbfs, dbm });
             tracing::debug!("Brew: queued RSSI export issi={} rssi={:.1}dBFS", issi, rssi_dbfs);
         }
     }
@@ -2018,8 +2045,8 @@ impl TetraEntityTrait for BrewEntity {
             }) => {
                 self.rx_network_call_ready(queue, brew_uuid, call_id, carrier_num, ts, usage);
             }
-            // UlInactivityTimeout is UMAC→CMCE only; Brew handles FloorReleased instead
-            SapMsgInner::CmceCallControl(CallControl::UlInactivityTimeout { .. }) => {}
+            // UlInactivityTimeout (UMAC) and TalkerLeftCell (Brew) go to CMCE; Brew handles FloorReleased instead
+            SapMsgInner::CmceCallControl(CallControl::UlInactivityTimeout { .. } | CallControl::TalkerLeftCell { .. }) => {}
 
             // ── Circuit / individual call outbound signals (CMCE → Brew → TetraPack) ──
             SapMsgInner::CmceCallControl(CallControl::NetworkCircuitSetupRequest { brew_uuid, call }) => {
@@ -2185,6 +2212,9 @@ impl TetraEntityTrait for BrewEntity {
                 if self.connected {
                     let _ = self.command_sender.send(BrewCommand::SendCallRelease { uuid: brew_uuid, cause });
                 }
+            }
+            SapMsgInner::MsDisableReport { issi, disabled, result } => {
+                let _ = self.command_sender.send(BrewCommand::ReportMsDisable { issi, disabled, result });
             }
             SapMsgInner::MmSubscriberUpdate(update) => {
                 self.handle_subscriber_update(update);
@@ -2593,7 +2623,7 @@ impl BrewEntity {
                 sap: Sap::Control,
                 src: TetraEntity::Brew,
                 dest: TetraEntity::Cmce,
-                msg: SapMsgInner::CmceCallControl(CallControl::UlInactivityTimeout { carrier_num, ts }),
+                msg: SapMsgInner::CmceCallControl(CallControl::TalkerLeftCell { carrier_num, ts }),
             });
         }
         self.ho_departing.insert(issi, Instant::now());
@@ -2844,11 +2874,15 @@ impl BrewEntity {
             }
             match fwd.kind {
                 UlForwardKind::Group => {
-                    tracing::debug!(
-                        "BrewEntity: local call ended (already sent GROUP_IDLE during tx_stopped): uuid={} frames={}",
+                    // Still forwarding: the call was released while the talker held the floor
+                    // (call timeout T310, pre-emption), so no floor release ended the over yet.
+                    // End it on the network now, or the server keeps the session open.
+                    tracing::info!(
+                        "BrewEntity: local call released during an over, sending GROUP_IDLE to TetraPack: uuid={} frames={}",
                         fwd.uuid,
                         fwd.frame_count
                     );
+                    let _ = self.command_sender.send(BrewCommand::SendGroupIdle { uuid: fwd.uuid, cause: 0 });
                 }
                 UlForwardKind::Circuit => {
                     self.drop_network_circuit(fwd.uuid);

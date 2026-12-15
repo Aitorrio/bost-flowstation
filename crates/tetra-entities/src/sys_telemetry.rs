@@ -22,6 +22,9 @@
 //! Runs in its own background thread because both the shell exec and the
 //! sysfs reads can stall briefly during driver IO.
 
+mod resources;
+pub use resources::spawn_sys_resources;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

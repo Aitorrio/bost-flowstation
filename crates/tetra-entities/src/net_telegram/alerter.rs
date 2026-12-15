@@ -19,7 +19,9 @@ use tetra_config::bluestation::{CfgTelegram, SharedConfig};
 
 use super::client::TelegramClient;
 use super::format::{self, StationInfo};
+use super::server_notice::{Action as NoticeAction, NoticeTracker, Stage as NoticeStage, View as NoticeView};
 use super::{TelegramAlertMsg, TelegramAlertSource};
+use crate::net_brew::protocol::ServerNoticePhase;
 use crate::net_snom::SnomNotifySink;
 use crate::net_telemetry::TelemetryEvent;
 
@@ -38,6 +40,19 @@ const LIP_DEBOUNCE: Duration = Duration::from_secs(60);
 const LOG_COALESCE: Duration = Duration::from_secs(5);
 /// Maximum log lines shown per coalesced message; the rest are summarised as "+N more".
 const LOG_MAX_LINES: usize = 5;
+/// At most one LLC retransmission warning per radio in this time: an unreachable radio (switched
+/// off, out of coverage, being programmed) misses every presence check, which is one warning a
+/// minute with `presence_check_secs = 30`. The log keeps them all.
+const RADIO_RETRANSMIT_SPACING: Duration = Duration::from_secs(600);
+
+/// The radio of an LLC "schedule_retransmissions: SSI <ssi> ..." warning (exhausted
+/// retransmissions, repeated UMAC discards, unexpected reporter state).
+fn retransmit_warning_ssi(message: &str) -> Option<u32> {
+    let rest = message.strip_prefix("schedule_retransmissions: SSI ")?;
+    let digits: &str = &rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())];
+    digits.parse().ok()
+}
+
 /// Hard cap on buffered log lines between flushes (excess is counted, not stored).
 const LOG_BUFFER_CAP: usize = 50;
 
@@ -59,7 +74,14 @@ pub struct TelegramAlerter {
     /// Last observed backhaul state; `None` until the first observation (which is not alerted,
     /// to avoid a "connected" alert on every restart — only genuine up/down changes alert).
     last_brew: Option<bool>,
+    /// A planned update or restart the Brew server announced: one message, edited as it goes
+    /// on, instead of the ordinary "disconnected" / "connected" pair.
+    notice: NoticeTracker,
+    /// Chat → id of that message.
+    notice_msgs: HashMap<i64, i64>,
 
+    /// ISSI → when its last LLC retransmission warning went out (one per radio per 10 minutes).
+    retransmit_told: HashMap<u32, Instant>,
     /// Buffered critical-log lines awaiting a coalesced flush.
     log_buffer: Vec<(String, String)>,
     /// Count of log lines dropped because the buffer was full since the last flush.
@@ -91,6 +113,9 @@ impl TelegramAlerter {
             pending_disconnect: HashMap::new(),
             last_lip_alert: HashMap::new(),
             last_brew: None,
+            notice: NoticeTracker::default(),
+            notice_msgs: HashMap::new(),
+            retransmit_told: HashMap::new(),
             log_buffer: Vec::new(),
             log_dropped: 0,
             log_window_start: None,
@@ -160,9 +185,24 @@ impl TelegramAlerter {
             TelemetryEvent::BrewConnected { connected, server_version } => {
                 let changed = self.last_brew.is_some_and(|prev| prev != connected);
                 self.last_brew = Some(connected);
-                if changed && tg.alert_backhaul && tg.is_deliverable() {
+                // During an announced update or restart the link going away and coming back is
+                // part of that message, not an outage.
+                let verdict = self.notice.on_link(connected, Instant::now(), chrono::Local::now());
+                if let Some(action) = verdict.action {
+                    self.notice_apply(&tg, action);
+                }
+                if changed && !verdict.suppress && tg.alert_backhaul && tg.is_deliverable() {
                     let html = format::backhaul(&self.station, connected, server_version);
                     self.send_all(&tg, &html);
+                }
+            }
+            TelemetryEvent::BrewServerNotice { seq, started_ms, update, phase, from, to } => {
+                let Some(phase) = ServerNoticePhase::from_u8(phase) else { return };
+                let action = self
+                    .notice
+                    .on_notice(seq, started_ms, update, phase, &from, &to, Instant::now(), chrono::Local::now());
+                if let Some(action) = action {
+                    self.notice_apply(&tg, action);
                 }
             }
             // LIP/APRS position beacons: SDS protocol id 10, received over the air from a radio.
@@ -213,6 +253,20 @@ impl TelegramAlerter {
     }
 
     fn handle_log(&mut self, level: String, message: String) {
+        // The link's own complaints during an announced restart are part of that message.
+        if self.notice.current().is_some_and(|v| v.stage == NoticeStage::Restarting)
+            && (message.starts_with("BrewWorker: connection error") || message.starts_with("BrewEntity: Brew backhaul disconnected"))
+        {
+            return;
+        }
+        if let Some(ssi) = retransmit_warning_ssi(&message) {
+            let now = Instant::now();
+            self.retransmit_told.retain(|_, at| now.duration_since(*at) < RADIO_RETRANSMIT_SPACING);
+            if self.retransmit_told.contains_key(&ssi) {
+                return;
+            }
+            self.retransmit_told.insert(ssi, now);
+        }
         if self.log_buffer.is_empty() {
             self.log_window_start = Some(Instant::now());
         }
@@ -260,6 +314,10 @@ impl TelegramAlerter {
             }
         }
 
+        if let Some(action) = self.notice.tick(Instant::now()) {
+            self.notice_apply(&tg, action);
+        }
+
         // Prune stale T351 markers.
         self.recent_t351.retain(|_, t| t.elapsed() < T351_WINDOW);
 
@@ -282,6 +340,46 @@ impl TelegramAlerter {
             let shown = buffer.len().min(LOG_MAX_LINES);
             let extra = (buffer.len() - shown) + dropped;
             let html = format::critical_logs(&self.station, &buffer[..shown], extra);
+            self.send_all(tg, &html);
+        }
+    }
+
+    /// Post or edit the message of an announced server update or restart. It belongs to the
+    /// backhaul alerts, so their switch covers it. An edit notifies nobody, so a server that
+    /// stays away is also told as the ordinary outage.
+    fn notice_apply(&mut self, tg: &CfgTelegram, action: NoticeAction) {
+        if !(tg.alert_backhaul && tg.is_deliverable()) {
+            return;
+        }
+        let (view, fresh): (NoticeView, bool) = match action {
+            NoticeAction::Post(v) => (v, true),
+            NoticeAction::Edit(v) => (v, false),
+        };
+        if fresh {
+            self.notice_msgs.clear();
+        }
+        let lang = self.cfg.config().dashboard.as_ref().and_then(|d| d.language.clone()).unwrap_or_default();
+        let html = format::server_notice(&self.station, &view, &lang);
+        if fresh && let Some(sink) = &self.snom_sink {
+            sink.send_telegram_html(html.clone());
+        }
+        let token = tg.bot_token.as_ref();
+        for &chat_id in &tg.chat_ids {
+            if let Some(&id) = self.notice_msgs.get(&chat_id) {
+                match self.client.edit_message_html(token, chat_id, id, &html) {
+                    Ok(()) => continue,
+                    Err(e) => tracing::debug!("Telegram: edit in chat {} failed: {}", chat_id, e),
+                }
+            }
+            match self.client.send_message_html_id(token, chat_id, &html) {
+                Ok(id) => {
+                    self.notice_msgs.insert(chat_id, id);
+                }
+                Err(e) => tracing::debug!("Telegram: send to chat {} failed: {}", chat_id, e),
+            }
+        }
+        if view.stage == NoticeStage::Overdue {
+            let html = format::backhaul(&self.station, false, 0);
             self.send_all(tg, &html);
         }
     }
@@ -405,4 +503,178 @@ location_area = 1
         assert_eq!(a.log_buffer.len(), 1);
         assert!(a.log_window_start.is_some());
     }
+
+    /// An unreachable radio misses every presence check (one warning a minute for 21 minutes in
+    /// a field log): one station warning per radio per 10 minutes, other radios still alert.
+    #[test]
+    fn retransmission_warnings_are_one_per_radio_per_ten_minutes() {
+        let mut a = alerter();
+        let line = |ssi: u32, ns: u8| format!("schedule_retransmissions: SSI {ssi} carrier 1528 N(S) {ns} exhausted retransmissions and ACK grace window");
+        assert_eq!(retransmit_warning_ssi(&line(2320972, 0)), Some(2320972));
+        assert_eq!(retransmit_warning_ssi("schedule_retransmissions: SSI 7 carrier 1 N(S) 0 expired after repeated UMAC discards; leaving reporter discarded"), Some(7));
+        assert_eq!(retransmit_warning_ssi("something else"), None);
+        for n in 0..21 {
+            a.handle_log("WARN".to_string(), line(2320972, n % 2));
+        }
+        assert_eq!(a.log_buffer.len(), 1, "one warning for the radio");
+        a.handle_log("WARN".to_string(), line(2320973, 0));
+        assert_eq!(a.log_buffer.len(), 2, "another radio still alerts");
+        a.handle_log("WARN".to_string(), "something else".to_string());
+        assert_eq!(a.log_buffer.len(), 3, "other warnings are not limited");
+        // Ten minutes later the radio alerts again.
+        let past = Instant::now() - RADIO_RETRANSMIT_SPACING;
+        a.retransmit_told.insert(2320972, past);
+        a.handle_log("WARN".to_string(), line(2320972, 1));
+        assert_eq!(a.log_buffer.len(), 4);
+    }
+    /// A stand-in for the Bot API on localhost: answers `sendMessage` with rising message ids
+    /// and `editMessageText` with ok, and records `(method, body)` of every call.
+    fn fake_bot_api() -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            let mut next_id = 500;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (head_end, len) = loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break (0, 0);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (pos + 4, len);
+                    }
+                };
+                while buf.len() < head_end + len {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let method = head.split_whitespace().nth(1).unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+                let body: serde_json::Value = serde_json::from_slice(&buf[head_end..]).unwrap_or_default();
+                let answer = if method == "sendMessage" {
+                    next_id += 1;
+                    format!(r#"{{"ok":true,"result":{{"message_id":{next_id}}}}}"#)
+                } else {
+                    r#"{"ok":true,"result":true}"#.to_string()
+                };
+                seen.lock().unwrap().push((method, body));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                );
+            }
+        });
+        (base, calls)
+    }
+
+    fn notice(seq: u64, phase: ServerNoticePhase) -> TelemetryEvent {
+        TelemetryEvent::BrewServerNotice {
+            seq,
+            started_ms: 1_797_171_700_000,
+            update: true,
+            phase: phase as u8,
+            from: "2.0.4".to_string(),
+            to: "2.0.5".to_string(),
+        }
+    }
+
+    /// An announced server update is one message per chat: posted when the build starts, edited
+    /// at the restart and when the link is back, in the station's language, and the ordinary
+    /// "Brew backhaul disconnected / connected" pair stays away.
+    #[test]
+    fn an_announced_server_update_is_one_edited_message() {
+        let (base, calls) = fake_bot_api();
+        let toml = r#"
+config_version = "0.6"
+stack_mode = "Bs"
+[phy_io]
+backend = "None"
+[net_info]
+mcc = 901
+mnc = 9999
+[cell_info]
+main_carrier = 1584
+freq_band = 4
+freq_offset = 0
+duplex_spacing = 4
+reverse_operation = false
+location_area = 1
+[dashboard]
+language = "de"
+[telegram_alerts]
+enabled = true
+bot_token = "123:ABC"
+chat_ids = [42]
+"#;
+        let cfg = tetra_config::bluestation::parsing::from_toml_str(toml).unwrap();
+        let (_sink, source) = super::super::telegram_alert_channel();
+        let mut a = TelegramAlerter::new(SharedConfig::from_parts(cfg, None), source);
+        a.client = TelegramClient::with_base(&base);
+        let link = |connected| TelemetryEvent::BrewConnected { connected, server_version: 1 };
+
+        a.handle_event(link(true));
+        a.handle_event(notice(1, ServerNoticePhase::Building));
+        a.handle_event(notice(2, ServerNoticePhase::Restarting));
+        // What the link logs about the announced restart is not a "Station error" on top.
+        a.handle_log("ERROR".into(), "BrewWorker: connection error: transport disconnected, reconnecting in 15s".into());
+        a.handle_log("WARN".into(), "BrewEntity: Brew backhaul disconnected: transport disconnected — releasing all active calls".into());
+        assert!(a.log_buffer.is_empty());
+        a.handle_log("ERROR".into(), "something else broke".into());
+        assert_eq!(a.log_buffer.len(), 1);
+        a.log_buffer.clear();
+        a.handle_event(link(false));
+        a.handle_event(link(true));
+        a.handle_event(notice(3, ServerNoticePhase::Done));
+
+        let calls = calls.lock().unwrap();
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["sendMessage", "editMessageText", "editMessageText"], "{calls:#?}");
+        let text = |i: usize| calls[i].1["text"].as_str().unwrap().to_string();
+        assert!(text(0).contains("<b>Brew-Server-Update läuft</b>"), "{}", text(0));
+        assert!(text(0).contains("<code>2.0.4</code> → <code>2.0.5</code>"));
+        assert!(text(1).contains("Der Server startet jetzt neu."), "{}", text(1));
+        assert!(text(2).contains("<b>Brew-Server-Update abgeschlossen</b>"), "{}", text(2));
+        assert!(text(2).contains("Beginn: ") && text(2).contains("Ende: ") && text(2).contains("Ausfallzeit: <b>0 s</b>"), "{}", text(2));
+        for (_, body) in &calls[1..] {
+            assert_eq!(body["chat_id"], 42);
+            assert_eq!(body["message_id"], 501, "the posted message is the one edited");
+        }
+    }
+
+    /// Without an announcement a lost link is the ordinary alert, as before.
+    #[test]
+    fn an_unannounced_outage_is_still_the_ordinary_alert() {
+        let (base, calls) = fake_bot_api();
+        let toml = "config_version = \"0.6\"\nstack_mode = \"Bs\"\n[phy_io]\nbackend = \"None\"\n[net_info]\nmcc = 901\nmnc = 9999\n[cell_info]\nmain_carrier = 1584\nfreq_band = 4\nfreq_offset = 0\nduplex_spacing = 4\nreverse_operation = false\nlocation_area = 1\n[telegram_alerts]\nenabled = true\nbot_token = \"123:ABC\"\nchat_ids = [42]\n";
+        let cfg = tetra_config::bluestation::parsing::from_toml_str(toml).unwrap();
+        let (_sink, source) = super::super::telegram_alert_channel();
+        let mut a = TelegramAlerter::new(SharedConfig::from_parts(cfg, None), source);
+        a.client = TelegramClient::with_base(&base);
+        for connected in [true, false, true] {
+            a.handle_event(TelemetryEvent::BrewConnected { connected, server_version: 1 });
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "{calls:#?}");
+        assert!(calls[0].1["text"].as_str().unwrap().contains("Brew backhaul disconnected"));
+        assert!(calls[1].1["text"].as_str().unwrap().contains("Brew backhaul connected"));
+    }
+
 }

@@ -345,6 +345,41 @@ fn test_simulation_ten_stations_twenty_five_radios() {
     }
 }
 
+/// Internal simulation: 10 stations whose MNI the Brew server has no link for, 25 radios each:
+/// radios of the server's network that migrate here and attach their home group 9, mixed with
+/// radios of the cell in its group 9. On every station all 25 are in one group, GSSI 9, and no
+/// (V)GSSI of the range is used.
+#[test]
+fn test_simulation_ten_stations_twenty_five_radios_share_one_group_without_a_server_link() {
+    debug::setup_logging_verbose();
+    for station in 0..10u8 {
+        let mut test = mm_test(multi_network_config(station % 8));
+        test.config.state_write().multi_network.set_server(HOME, vec![]);
+        let mut members = Vec::new();
+        for radio in 0..25u32 {
+            let issi = 2_320_000 + u32::from(station) * 100 + radio;
+            if radio % 3 == 2 {
+                submit_demand(
+                    &mut test,
+                    TetraAddress::issi(issi),
+                    demand(LocationUpdateType::MigratingLocationUpdating, None, Some(OWN), vec![own_group(9)]),
+                );
+                let msgs = test.dump_sinks();
+                assert!(downlink(&msgs, MmPduTypeDl::DLocationUpdateAccept).is_some(), "radio of the cell accepted");
+                members.push(issi);
+            } else {
+                let (vassi, accept) = migrate(&mut test, issi, vec![home_group(9)]);
+                let gid = accept.group_identity_location_accept.unwrap().group_identity_downlink.unwrap();
+                assert_eq!(giat(&gid[0]), (Some(9), Some(HOME.address_extension()), Some(9)), "station {station} radio {radio}");
+                members.push(vassi);
+            }
+        }
+        let state = test.config.state_read();
+        assert!(members.iter().all(|m| state.subscribers.attached_groups_of(*m) == vec![9]), "station {station}: all in GSSI 9");
+        assert!(state.multi_network.groups.is_empty());
+    }
+}
+
 /// With a Brew server that offers `mni` a visitor's network has to be in the server's list and
 /// up (its `SERVICE_NETWORKS`); `networks` in the config, when set, still has to list it.
 #[test]
@@ -391,6 +426,69 @@ fn test_radio_of_the_servers_own_network_migrates_onto_a_cell_of_another_network
     submit_demand(&mut test, ussi(7), demand(LocationUpdateType::MigratingLocationUpdating, None, Some(HOME), vec![]));
     let msgs = test.dump_sinks();
     assert!(downlink(&msgs, MmPduTypeDl::DLocationUpdateProceeding).is_some(), "identity exchange for a radio of the server's network");
+}
+
+/// The Brew server has no link for the MNI this cell broadcasts, so it takes the cell's network
+/// as its own: group 9 of the server's network and group 9 of the cell are one group. A radio
+/// of the server's network that migrates here and attaches its home group 9 (GIAT 1) gets the
+/// cell's GSSI 9 as (V)GSSI (GIAT 3, clause 16.8.7; EN 300 392-1 clause 7.2.2: the visited
+/// network exchanges the (V)GSSI), so it and the cell's own radios listen on one address. With
+/// a link for the cell's MNI at the server the two networks are apart and the group gets a
+/// (V)GSSI of the range, as before.
+#[test]
+fn test_visitor_of_the_servers_network_shares_the_cells_group_when_the_server_has_no_link_for_the_cell() {
+    debug::setup_logging_verbose();
+    use tetra_config::bluestation::BrewNetwork;
+    const VISITOR: u32 = 2320972;
+    let attach = |test: &mut ComponentTest, vassi: u32, group: GroupIdentityUplink| {
+        let pdu = UAttachDetachGroupIdentity {
+            group_identity_report: false,
+            group_identity_attach_detach_mode: false,
+            group_report_response: None,
+            group_identity_uplink: Some(vec![group]),
+            proprietary: None,
+        };
+        submit(test, TetraAddress::issi(vassi), |b| pdu.to_bitbuf(b).expect("serialize"));
+        let msgs = test.dump_sinks();
+        let (_, mut sdu) = downlink(&msgs, MmPduTypeDl::DAttachDetachGroupIdentityAcknowledgement).expect("acknowledgement");
+        let ack = DAttachDetachGroupIdentityAcknowledgement::from_bitbuf(&mut sdu).expect("parses");
+        ack.group_identity_downlink.unwrap_or_default().iter().map(giat).collect::<Vec<_>>()
+    };
+
+    let mut test = mm_test(multi_network_config(0));
+    test.config.state_write().multi_network.set_server(HOME, vec![BrewNetwork { mni: OTHER, name: "Other".into(), up: true }]);
+    let (vassi, accept) = migrate(&mut test, VISITOR, vec![home_group(9)]);
+    let gid = accept.group_identity_location_accept.expect("group identity location accept").group_identity_downlink.unwrap();
+    assert_eq!(
+        gid.iter().map(giat).collect::<Vec<_>>(),
+        vec![(Some(9), Some(HOME.address_extension()), Some(9))],
+        "GIAT 3: the home group with the cell's GSSI as (V)GSSI"
+    );
+    assert_eq!(test.config.state_read().subscribers.attached_groups_of(vassi), vec![9], "in the cell's group 9");
+    assert!(test.config.state_read().multi_network.groups.is_empty(), "no value of the range, nothing to translate");
+
+    // By the (V)GSSI (GIAT 2): answered with it alone.
+    let by_vgssi = GroupIdentityUplink { class_of_usage: Some(4), group_identity_detachment_uplink: None, gssi: None, address_extension: None, vgssi: Some(9) };
+    assert_eq!(attach(&mut test, vassi, by_vgssi), vec![(None, None, Some(9))]);
+    // The server link going down changes nothing for the radio.
+    test.config.state_write().multi_network.server = None;
+    assert_eq!(attach(&mut test, vassi, home_group(10)), vec![(Some(10), Some(HOME.address_extension()), Some(10))]);
+    // Detached, the cell's group 9 attached without a network is the cell's again (GIAT 0).
+    let mut detach = home_group(9);
+    detach.class_of_usage = None;
+    detach.group_identity_detachment_uplink = Some(0);
+    attach(&mut test, vassi, detach);
+    assert_eq!(test.config.state_read().subscribers.attached_groups_of(vassi), vec![10]);
+    assert_eq!(attach(&mut test, vassi, own_group(9)), vec![(Some(9), None, None)]);
+
+    // The server links the cell's network: two networks, the home group gets a (V)GSSI.
+    let mut test = mm_test(multi_network_config(0));
+    test.config.state_write().multi_network.set_server(HOME, vec![BrewNetwork { mni: OWN, name: "Cell".into(), up: true }]);
+    let (vassi, accept) = migrate(&mut test, VISITOR, vec![home_group(9)]);
+    let gid = accept.group_identity_location_accept.unwrap().group_identity_downlink.unwrap();
+    let vgssi = gid[0].vgssi.expect("a (V)GSSI");
+    assert!((DEFAULT_VGSSI_RANGE.0..=DEFAULT_VGSSI_RANGE.1).contains(&vgssi));
+    assert_eq!(test.config.state_read().subscribers.attached_groups_of(vassi), vec![vgssi]);
 }
 
 /// A visitor is visible to the Brew side (shared state) once its second demand passes, and

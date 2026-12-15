@@ -14,6 +14,8 @@ pub struct MsState {
     /// heard on a group call — so right after a restart all groups show as scanned, not active.
     pub selected_group: Option<u32>,
     pub rssi_dbfs: Option<f32>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) rssi_reference: Option<crate::rssi_reference::ReferencedRssi>,
     pub registered_at: u64,
     pub last_seen_secs_ago: u64,
     pub energy_saving_mode: u8, // 0=StayAlive, 1=Eg1..7=Eg7
@@ -175,6 +177,9 @@ pub struct DashboardStateInner {
     pub lip_positions: HashMap<u32, LipPosition>,
     pub config_path: String,
     pub brew_online: bool,
+    /// Last planned update or restart the Brew server announced (extension `server-notice`),
+    /// as sent to the page, and when it arrived.
+    pub brew_notice: Option<(serde_json::Value, std::time::Instant)>,
     pub brew_version: u8,
     /// Per-ISSI security flags (authenticated, encrypting). Kept beside `ms_map` because
     /// authentication completes *before* the registration that creates the MS entry.
@@ -231,6 +236,7 @@ pub struct TxVisualSnapshot {
 pub struct TxQualitySnapshot {
     pub papr_db: f32,
     pub evm_pct: f32,
+    pub evm_peak_pct: f32,
     pub evm_carrier: Option<(u16, f64)>,
     pub dc_offset_i: f32,
     pub dc_offset_q: f32,
@@ -382,6 +388,7 @@ impl DashboardStateInner {
             lip_positions: HashMap::new(),
             config_path,
             brew_online: false,
+            brew_notice: None,
             ms_security: HashMap::new(),
             ms_home: HashMap::new(),
             brew_version: 0,
@@ -611,6 +618,7 @@ impl DashboardStateInner {
                 group_catalog: e.group_catalog.clone(),
                 selected_group: e.selected_group,
                 rssi_dbfs: e.rssi_dbfs,
+                rssi_reference: e.rssi_dbfs.and_then(crate::rssi_reference::reading),
                 registered_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()

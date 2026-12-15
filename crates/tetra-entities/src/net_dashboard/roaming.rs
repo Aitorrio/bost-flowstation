@@ -11,7 +11,7 @@ use tetra_core::CellId;
 use toml::{Table, Value as TomlValue};
 
 /// Brew extensions shown as server features: `fleet-control` (Fleet Control, offered on the Brew link or the control channel, with its switch), the ones this station uses (FlowStation ↔ brew-server, opt-in), plus `issi-check` (a brew-server answers it for another server's Multi Network link) and `mni` (Multi Network visitors; this station does not use it yet).
-const HANDOVER_EXTENSIONS: &[&str] = &["fleet-control", "bts-info", "handover-v1", "ms-cell", "ms-moved", "ms-reselection", "call-restore", "call-handoff", "cell-directory", "group-access", "group-sds", "dgna-report", "issi-check", "mni", "sds-time", "emergency-end", "status-msg"];
+const HANDOVER_EXTENSIONS: &[&str] = &["fleet-control", "bts-info", "handover-v1", "ms-cell", "ms-moved", "ms-reselection", "call-restore", "call-handoff", "cell-directory", "group-access", "group-sds", "dgna-report", "issi-check", "mni", "sds-time", "emergency-end", "status-msg", "ms-disable", "server-notice", "rssi-dbm"];
 
 /// Integer neighbour keys with their maximum (field widths, TS 100 392-2 table 18.64).
 const NEIGHBOUR_INT_KEYS: &[(&str, i64)] = &[
@@ -788,7 +788,7 @@ pub fn apply_roaming(original: &str, body: &JsonValue) -> Result<String, String>
     }
 
     collapse_single_network(&mut table);
-    let text = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let text = super::profiles::render_keeping_comments(original, &table)?;
     let mut cfg = parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
     cfg.validate().map_err(|e| format!("resulting config is invalid: {e}"))?;
     // What the cells will broadcast: own list plus siblings must still fit and stay unique.
@@ -885,7 +885,7 @@ pub fn presence_check_off(original: &str) -> Result<String, String> {
             cell_info.remove("presence_check_secs");
         }
     }
-    let text = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let text = super::profiles::render_keeping_comments(original, &table)?;
     let cfg = parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
     cfg.validate().map_err(|e| format!("resulting config is invalid: {e}"))?;
     if let Some((id, secs)) = presence_by_cell(&cfg).into_iter().find(|(_, s)| *s != 0) {

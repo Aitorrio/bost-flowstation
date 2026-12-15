@@ -17,6 +17,14 @@ impl CcBsSubentity {
             return;
         };
 
+        // A stunned radio starts no call and asks for no floor. Releasing what it is in still works.
+        if matches!(pdu_type, CmcePduTypeUl::USetup | CmcePduTypeUl::UTxDemand | CmcePduTypeUl::UCallRestore)
+            && self.config.state_read().disabled_issis.contains(&prim.received_tetra_address.ssi)
+        {
+            tracing::info!("CMCE: {} is disabled, dropping {}", prim.received_tetra_address.ssi, pdu_type);
+            return;
+        }
+
         match pdu_type {
             CmcePduTypeUl::USetup => self.rx_u_setup(queue, message),
             CmcePduTypeUl::UTxCeased => self.rx_u_tx_ceased(queue, message),

@@ -369,7 +369,7 @@ pub fn apply_setup(config_path: &str, req: &SetupApplyRequest) -> Result<(), Str
             }
         }
 
-        let rendered = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+        let rendered = crate::net_dashboard::profiles::render_keeping_comments(&current, &table)?;
         // Reuse the same validate+write path as the raw config editor.
         crate::net_dashboard::profiles::validate_and_write_toml(config_path, &rendered)?;
     }
@@ -414,7 +414,7 @@ pub fn set_station_language(config_path: &str, language: &str) -> Result<String,
         return Ok(lang);
     }
     dash.insert("language".into(), toml::Value::String(lang.clone()));
-    let rendered = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let rendered = crate::net_dashboard::profiles::render_keeping_comments(&current, &table)?;
     crate::net_dashboard::profiles::validate_and_write_toml(config_path, &rendered)?;
     Ok(lang)
 }
@@ -477,7 +477,7 @@ pub fn set_station_frequency(config_path: &str, v: &JsonValue) -> Result<(), Str
             cell.remove("custom_duplex_spacing");
         }
     }
-    let rendered = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let rendered = crate::net_dashboard::profiles::render_keeping_comments(&current, &table)?;
     crate::net_dashboard::profiles::validate_and_write_toml(config_path, &rendered)
 }
 

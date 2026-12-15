@@ -28,6 +28,9 @@ impl CcBsSubentity {
             CallControl::UlInactivityTimeout { carrier_num, ts } => {
                 self.handle_ul_inactivity_timeout_slot(queue, carrier_num, ts);
             }
+            CallControl::TalkerLeftCell { carrier_num, ts } => {
+                self.handle_talker_left_cell_slot(queue, carrier_num, ts);
+            }
             CallControl::TrafficUlActivity {
                 carrier_num,
                 ts,
