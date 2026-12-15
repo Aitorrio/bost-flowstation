@@ -62,6 +62,9 @@ use tetra_security::taa1::{ta41, ta51};
 
 /// Group identity detachment downlink "Temporary 1 detachment" (TS 100 392-2 table 16.52).
 const GROUP_DETACHMENT_TEMPORARY_1: u8 = 1;
+/// How long a radio that a missed check marked unavailable is still asked to register, so a
+/// radio back from a short coverage gap is found again without transmitting first.
+const UNAVAILABLE_RETRY_WINDOW: Duration = Duration::from_secs(600);
 
 /// A challenge in flight (EN 300 392-7 clause 4.1.2).
 struct PendingAuth {
@@ -162,6 +165,9 @@ pub struct MmBs {
     /// `None` once the cell is retired by a live reload.
     cell_identity: Option<tetra_config::bluestation::CellIdentity>,
     registration_probe_receipts: HashMap<u32, tetra_core::tx_receipt::TxReporter>,
+    /// When a missed check marked a radio unavailable. It is still asked for
+    /// `UNAVAILABLE_RETRY_WINDOW` after that, see `drive_registration_checks`.
+    presence_dropped_at: HashMap<u32, Instant>,
     radio_snapshots_enabled: bool,
     radio_snapshot_config_generation: u64,
     radio_snapshot_generation: u64,
@@ -306,6 +312,7 @@ impl MmBs {
             la_change_pending: VecDeque::new(),
             la_change_last_frame: None,
             registration_probe_receipts: HashMap::new(),
+            presence_dropped_at: HashMap::new(),
             radio_snapshots_enabled,
             radio_snapshot_config_generation: la_generation,
             radio_snapshot_generation: 0,
@@ -4087,6 +4094,28 @@ impl MmBs {
                 self.client_mgr.reset_registration_timer_at(issi, now);
                 continue;
             }
+            // A radio already marked unavailable. Within its registered area a radio that was
+            // out of coverage for a moment returns without registering (TS 100 392-2 clause
+            // 18.3.4.7.1a), so it is still asked (the SwMI may command a registration at any
+            // time, clause 16.4.3) for `UNAVAILABLE_RETRY_WINDOW`. After that it is left alone:
+            // a radio that is switched off would be commanded every check for ever. It then
+            // comes back by registering on its own or, when it is heard on the uplink, through
+            // the coverage-return prompt (`maybe_reactive_recovery`), whose pending command is
+            // still handled below.
+            let registered = self.config.state_read().subscribers.is_registered(issi);
+            if registered {
+                self.presence_dropped_at.remove(&issi);
+            }
+            let retry = !registered
+                && self
+                    .presence_dropped_at
+                    .get(&issi)
+                    .is_some_and(|at| now.saturating_duration_since(*at) < UNAVAILABLE_RETRY_WINDOW);
+            if !registered && !retry && !self.client_mgr.is_pending_command(issi) {
+                self.presence_dropped_at.remove(&issi);
+                self.client_mgr.reset_registration_timer_at(issi, now);
+                continue;
+            }
             if self.client_mgr.is_pending_command(issi) {
                 let heard = if presence_secs != 0 {
                     self.client_mgr.heard_since_registration_command(issi)
@@ -4117,6 +4146,8 @@ impl MmBs {
                         "MM: ISSI {} did not answer the registration presence check; marking unavailable",
                         issi
                     );
+                    self.presence_dropped_at.retain(|known, _| self.client_mgr.client_is_known(*known));
+                    self.presence_dropped_at.insert(issi, now);
                 }
                 self.client_mgr.reset_registration_timer_at(issi, now);
                 self.recovery_mark_dirty();
@@ -4145,6 +4176,10 @@ impl MmBs {
                     });
                 }
                 if let Some(receipt) = self.send_registration_check(queue, issi, presence_secs != 0) {
+                    if retry {
+                        // No answer is the normal case here, not worth a warning.
+                        receipt.expect_loss();
+                    }
                     self.client_mgr.queue_registration_command(issi, now);
                     self.registration_probe_receipts.insert(issi, receipt);
                 } else {
@@ -5378,6 +5413,106 @@ mod presence_tests {
         let (probes, brew) = sim_silent_radio(Some(30), 120);
         assert_eq!(probes.first(), Some(&30), "an explicit 30 checks after 30 s of silence: {probes:?}");
         assert!(brew > 0, "and drops the radio that does not answer");
+    }
+
+    #[test]
+    fn sim_switched_off_radio_is_asked_for_ten_minutes_after_the_drop_and_then_left_alone() {
+        let (mut mm, _events) = station();
+        radio(&mut mm, 100);
+        mm.config.state_write().subscribers.affiliate(100, 268);
+        let start = Instant::now();
+        mm.client_mgr.reset_registration_timer_at(100, start);
+        mm.registration_check_last_tick = Some(start);
+        let mut probes = Vec::new();
+        let mut brew = Vec::new();
+        let mut answered_at = None;
+        let mut quiet = Vec::new();
+        for sec in 1..=1000u64 {
+            let now = start + Duration::from_secs(sec);
+            let ts = TdmaTime { t: 1, f: ((sec % 18) + 1) as u8, m: ((sec / 18) % 60 + 1) as u8, h: 0 };
+            let mut queue = MessageQueue::new();
+            mm.drive_registration_checks(&mut queue, ts, now, true);
+            for r in mm.registration_probe_receipts.values() {
+                if !r.has_been_transmitted() {
+                    r.mark_transmitted();
+                    quiet.push((sec, r.loss_is_expected()));
+                }
+            }
+            while let Some(m) = queue.pop_front() {
+                match m.msg {
+                    SapMsgInner::LmmMleUnitdataReq(_) => probes.push(sec),
+                    SapMsgInner::MmSubscriberUpdate(u) => brew.push((sec, u.action, u.groups)),
+                    _ => {}
+                }
+            }
+            // The radio is switched off and stays silent; at 900 s it is switched on again and
+            // registers by itself.
+            if sec == 900 {
+                let pdu = ULocationUpdateDemand {
+                    location_update_type: LocationUpdateType::ItsiAttach,
+                    request_to_append_la: false,
+                    cipher_control: false,
+                    ciphering_parameters: None,
+                    class_of_ms: None,
+                    energy_saving_mode: None,
+                    la_information: None,
+                    ssi: Some(100),
+                    address_extension: None,
+                    group_identity_location_demand: None,
+                    group_report_response: None,
+                    authentication_uplink: None,
+                    extended_capabilities: None,
+                    proprietary: None,
+                };
+                let mut sdu = BitBuffer::new_autoexpand(512);
+                pdu.to_bitbuf(&mut sdu).unwrap();
+                sdu.seek(0);
+                let msg = SapMsg {
+                    sap: Sap::LmmSap,
+                    src: TetraEntity::Mle,
+                    dest: TetraEntity::Mm,
+                    msg: SapMsgInner::LmmMleUnitdataInd(tetra_saps::lmm::LmmMleUnitdataInd {
+                        rx_ack: None,
+                        encrypted: false,
+                        sdu,
+                        handle: 0,
+                        received_address: TetraAddress::issi(100),
+                    }),
+                };
+                let mut q = MessageQueue::new();
+                mm.rx_u_location_update_demand(&mut q, msg);
+                while let Some(m) = q.pop_front() {
+                    if let SapMsgInner::MmSubscriberUpdate(u) = m.msg {
+                        brew.push((sec, u.action, u.groups));
+                    }
+                }
+                // The handler stamps the registration with the real clock; move it onto the
+                // simulated one.
+                mm.client_mgr.reset_registration_timer_at(100, now);
+                answered_at = Some(sec);
+            }
+        }
+        eprintln!("probes at {:?}", probes);
+        eprintln!("brew: {:?}", brew);
+        eprintln!("answered at {:?}", answered_at);
+        let dropped = brew.iter().find(|(_, a, _)| *a == BrewSubscriberAction::Deregister).map(|(s, _, _)| *s);
+        assert!(dropped.is_some(), "a missed check deregisters the radio at Brew");
+        let dropped = dropped.unwrap();
+        // For ten minutes after the drop the radio is still asked, without a warning for the
+        // missing answer; the check that led to the drop does warn.
+        let retries: Vec<u64> = probes.iter().copied().filter(|p| *p > dropped && *p < 900).collect();
+        assert!(retries.len() >= 5, "a dropped radio is still asked for a while, got {:?}", retries);
+        assert!(
+            retries.iter().all(|p| *p <= dropped + 600 + 1),
+            "no checks later than ten minutes after the drop at {}, got {:?}",
+            dropped,
+            retries
+        );
+        assert!(quiet.iter().all(|(sec, q)| *q == (*sec > dropped && *sec < 900)), "only the retries are quiet: {:?}", quiet);
+        let back = answered_at.expect("the radio registered again");
+        assert!(brew.iter().any(|(s, a, _)| *s == back && *a == BrewSubscriberAction::Register));
+        // Once it is back it is checked again as usual.
+        assert!(probes.iter().any(|p| *p > back), "a radio back on the cell is checked again");
     }
 
     #[test]

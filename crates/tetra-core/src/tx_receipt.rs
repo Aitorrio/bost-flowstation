@@ -56,6 +56,9 @@ pub struct TxReporter {
     state: Arc<AtomicU8>,
     /// Transmission evidence for this message survives LLC retry-state resets.
     transmitted_once: Arc<AtomicBool>,
+    /// The originator does not expect an answer (a check of a radio already marked
+    /// unavailable): a loss is the normal outcome and is not worth a warning.
+    loss_expected: Arc<AtomicBool>,
     // t_tx: Option<TdmaTime>,
     // t_ack: Option<TdmaTime>
 }
@@ -68,7 +71,18 @@ impl TxReporter {
             expects_ack: true,
             state,
             transmitted_once: Arc::new(AtomicBool::new(false)),
+            loss_expected: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Marks a loss of this message as the expected outcome, see `loss_expected`.
+    pub fn expect_loss(&self) {
+        self.loss_expected.store(true, Ordering::Relaxed);
+    }
+
+    /// True when the originator said that this message will probably stay unanswered.
+    pub fn loss_is_expected(&self) -> bool {
+        self.loss_expected.load(Ordering::Relaxed)
     }
 
     /// Creates a clonable TxReporter for unacknowledged service. All clones share the same internal state.
@@ -176,6 +190,16 @@ impl TxReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expected_loss_is_shared_by_clones_and_survives_a_retry_reset() {
+        let receipt = TxReporter::new();
+        let reporter = receipt.clone();
+        assert!(!reporter.loss_is_expected());
+        receipt.expect_loss();
+        reporter.reset();
+        assert!(reporter.loss_is_expected());
+    }
 
     #[test]
     fn receipt_observes_signal_transitions() {

@@ -833,12 +833,23 @@ impl Llc {
                     );
                     continue;
                 };
-                tracing::warn!(
-                    "schedule_retransmissions: SSI {} carrier {} N(S) {} exhausted retransmissions and ACK grace window",
-                    ack.addr.ssi,
-                    ack.carrier_num,
-                    ack.ns
-                );
+                if ack.tx_reporter.loss_is_expected() {
+                    // A check of a radio that is already marked unavailable: no answer is the
+                    // normal case, not a fault.
+                    tracing::info!(
+                        "schedule_retransmissions: SSI {} carrier {} N(S) {} unanswered, as expected for an unavailable radio",
+                        ack.addr.ssi,
+                        ack.carrier_num,
+                        ack.ns
+                    );
+                } else {
+                    tracing::warn!(
+                        "schedule_retransmissions: SSI {} carrier {} N(S) {} exhausted retransmissions and ACK grace window",
+                        ack.addr.ssi,
+                        ack.carrier_num,
+                        ack.ns
+                    );
+                }
                 match ack.tx_reporter.get_state() {
                     TxState::Transmitted => ack.tx_reporter.mark_lost(),
                     TxState::Discarded => {
