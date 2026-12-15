@@ -4097,6 +4097,12 @@ fn handle_connection(
             .spawn(move || run_update(update_clone, cfg_clone, src_override))
             .ok();
         http_response(buf.into_inner(), 200, "OK");
+    } else if req_line.contains("GET /api/config/rev") {
+        // Fingerprint of config.toml as it is on disk; the editors send it back with a save.
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        let rev = crate::net_dashboard::profiles::config_rev(&config_path);
+        http_json_response(s, 200, &serde_json::json!({ "rev": rev }).to_string());
     } else if req_line.contains("GET /api/config/backup") {
         let mut buf = BufReader::new(stream);
         loop {
@@ -4171,7 +4177,12 @@ fn handle_connection(
         let mut body = vec![0u8; content_length.min(512 * 1024)];
         let _ = buf.read_exact(&mut body);
         let body_str = String::from_utf8_lossy(&body);
-        match write_config_validated(&config_path, body_str.as_ref()) {
+        // A save made against an older state of the file is refused (409), not written over
+        // what another page, Fleet Control or a hand edit changed in between.
+        let saved = crate::net_dashboard::profiles::check_config_rev(&config_path, request_rev(&req_line).as_deref())
+            .map_err(|e| (409, e))
+            .and_then(|()| write_config_validated(&config_path, body_str.as_ref()));
+        match saved {
             Ok(()) => http_response(buf.into_inner(), 200, "OK"),
             Err((code, msg)) => http_response(buf.into_inner(), code, &msg),
         }
@@ -4301,6 +4312,10 @@ fn handle_connection(
         }
     } else if req_line.contains("POST /api/visual-config") {
         let (inner, body_str) = read_post_body(stream);
+        if let Err(e) = crate::net_dashboard::profiles::check_config_rev(&config_path, request_rev(&req_line).as_deref()) {
+            http_response(inner, 409, &e);
+            return;
+        }
         match serde_json::from_str::<serde_json::Value>(&body_str) {
             Ok(v) => match crate::net_dashboard::profiles::write_visual_config(&config_path, &v) {
                 Ok(()) => {
@@ -8618,6 +8633,14 @@ fn mask_toml_secret_line(line: &str, mask_for_key: fn(&str, &str) -> Option<Stri
     }
 }
 
+/// The `rev` query parameter of a request line (`POST /api/config?rev=… HTTP/1.1`): the config
+/// fingerprint the page loaded, see [`crate::net_dashboard::profiles::config_rev`].
+fn request_rev(req_line: &str) -> Option<String> {
+    let target = req_line.split_whitespace().nth(1)?;
+    let query = target.split_once('?')?.1;
+    query.split('&').find_map(|kv| kv.strip_prefix("rev=")).filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_string)
+}
+
 fn http_response(mut stream: PrefixedConn, code: u16, body: &str) {
     let status = if code == 200 { "OK" } else { "Error" };
     let resp = format!(
@@ -11621,5 +11644,17 @@ mod reload_sc3_tests {
             clear_groups: Vec::new(),
         });
         assert!(sc3_reload_refusal(true, &cfg).is_none());
+    }
+}
+
+#[cfg(test)]
+mod request_rev_tests {
+    #[test]
+    fn rev_is_read_from_the_request_line() {
+        assert_eq!(super::request_rev("POST /api/config?rev=00ab12cd34ef5678 HTTP/1.1").as_deref(), Some("00ab12cd34ef5678"));
+        assert_eq!(super::request_rev("POST /api/visual-config?x=1&rev=ff HTTP/1.1").as_deref(), Some("ff"));
+        assert_eq!(super::request_rev("POST /api/config HTTP/1.1"), None);
+        assert_eq!(super::request_rev("POST /api/config?rev= HTTP/1.1"), None);
+        assert_eq!(super::request_rev("POST /api/config?rev=../x HTTP/1.1"), None);
     }
 }

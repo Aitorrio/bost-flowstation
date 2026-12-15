@@ -1381,35 +1381,75 @@ impl SdsBsSubentity {
         }
     }
 
-    /// Pull the human-readable text out of an SDS user-data field. Handles the SDS-TL
-    /// "simple text" wrapper (PID 0x82/0x80/0x8A, msg-type byte, message-ref, encoding,
-    /// then text) and a bare text-coding-scheme prefix (0x01..=0x03).
+    /// Pull the human-readable text out of an SDS user-data field (TS 100 392-2 V3.10.1):
+    ///
+    /// - Text messaging over SDS-TL, PID 0x82 / 0x89 (table 29.21; 0x80 / 0x8A are read the same
+    ///   way as before): SDS-TRANSFER header `[PID, message type.., message reference]`, then the
+    ///   text message transfer SDU of table 29.28: time stamp used (1 bit), text coding scheme
+    ///   (7 bits), the 24-bit time stamp only when used, text.
+    /// - Simple text messaging, PID 0x02 / 0x09 (clause 29.5.2.3, table 29.27): the text coding
+    ///   scheme octet, then the text.
+    /// - A bare coding-scheme prefix 0x01 / 0x03 followed by text, as before.
+    ///
+    /// The text is read by its coding scheme (table 29.29), see [`Self::decode_sds_text`].
     ///
     /// LIP short location reports (PID 0x0A, PDU type 0) are decoded to decimal WGS-84
     /// coordinates. Other binary/unknown protocol identifiers yield an empty string instead of
     /// being misinterpreted as ASCII (FH-BUG-045).
     fn extract_sds_text(data: &SdsUserData) -> String {
         let bytes = data.to_arr();
-        // SDS-TL text messaging PIDs: 0x82 (text), 0x80/0x8A (text w/ variants). When the
-        // first byte is one of these and there is a 4-byte header, skip it. A bare text-coding-
-        // scheme byte (0x01..=0x03) is followed directly by text. Everything else is binary.
-        let payload: &[u8] = match bytes.first() {
-            Some(0x0A) => {
-                return decode_lip_short_location(&bytes)
-                    .map(|(lat, lon)| format!("LIP position: {lat:.6}, {lon:.6}"))
-                    .unwrap_or_default();
+        match bytes.first() {
+            Some(0x0A) => decode_lip_short_location(&bytes)
+                .map(|(lat, lon)| format!("LIP position: {lat:.6}, {lon:.6}"))
+                .unwrap_or_default(),
+            Some(0x82) | Some(0x89) | Some(0x80) | Some(0x8A) if bytes.len() > 4 => {
+                let coding = bytes[3];
+                // Time stamp used: three octets of time stamp come before the text.
+                let body = if coding & 0x80 != 0 { bytes.get(7..).unwrap_or(&[]) } else { &bytes[4..] };
+                Self::decode_sds_text(coding & 0x7F, body)
             }
-            Some(0x82) | Some(0x80) | Some(0x8A) if bytes.len() > 4 => &bytes[4..],
-            Some(0x01..=0x03) if bytes.len() > 1 => &bytes[1..],
-            _ => return String::new(),
+            Some(0x02) | Some(0x09) if bytes.len() > 2 => Self::decode_sds_text(bytes[1] & 0x7F, &bytes[2..]),
+            Some(0x01) | Some(0x03) if bytes.len() > 1 => Self::decode_sds_text(0x01, &bytes[1..]),
+            _ => String::new(),
+        }
+    }
+
+    /// Text of an SDS in text coding scheme `coding` (TS 100 392-2 V3.10.1 table 29.29) as it is
+    /// shown in the SDS log. Read: the 8-bit ISO/IEC 8859 alphabets Latin 1 (0x01) and Latin 0
+    /// (8859-15, 0x0D) and UCS-2 / UTF-16BE (0x1A). Any other 8-bit scheme is read as Latin 1,
+    /// which is right for its ASCII half. The packed 7-bit alphabet (0x00, clause 29.5.4.3) is
+    /// not unpacked: only its printable ASCII octets are kept, as before.
+    fn decode_sds_text(coding: u8, body: &[u8]) -> String {
+        let raw: String = match coding {
+            0x00 => body.iter().filter(|&&b| b == b'\t' || (0x20..=0x7E).contains(&b)).map(|&b| b as char).collect(),
+            0x1A => {
+                let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                String::from_utf16_lossy(&units)
+            }
+            // ISO/IEC 8859-15 differs from 8859-1 in eight places.
+            0x0D => body
+                .iter()
+                .map(|&b| match b {
+                    0xA4 => '€',
+                    0xA6 => 'Š',
+                    0xA8 => 'š',
+                    0xB4 => 'Ž',
+                    0xB8 => 'ž',
+                    0xBC => 'Œ',
+                    0xBD => 'œ',
+                    0xBE => 'Ÿ',
+                    _ => b as char,
+                })
+                .collect(),
+            _ => body.iter().map(|&b| b as char).collect(),
         };
-        payload
-            .iter()
-            .filter(|&&b| b == b'\t' || (0x20..=0x7E).contains(&b))
-            .map(|&b| b as char)
-            .collect::<String>()
-            .trim()
-            .to_string()
+        // One line in the log: line breaks become a space, other control characters go.
+        let line: String = raw
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect();
+        line.trim().to_string()
     }
 
     /// Handle a weather request SDS addressed to the service ISSI. Spawns a worker that
@@ -1861,10 +1901,13 @@ impl SdsBsSubentity {
             }
         };
         let mut payload = vec![0x82u8, 0x04u8, mr, 0x01u8];
-        // ISO-8859-1 declared above: printable ASCII plus tab/CR/LF so multi-line
-        // replies (e.g. Host IP per interface) survive on the radio display.
-        payload.extend(text.bytes().filter(|&b| {
-            b == b'\t' || b == b'\n' || b == b'\r' || (0x20..=0x7E).contains(&b)
+        // ISO-8859-1 declared above: its printable characters (one octet each, so "°" or an
+        // umlaut is kept) plus tab/CR/LF so multi-line replies (e.g. Host IP per interface)
+        // survive on the radio display.
+        payload.extend(text.chars().filter_map(|c| match c {
+            '\t' | '\n' | '\r' => Some(c as u8),
+            ' '..='~' | '\u{A0}'..='\u{FF}' => Some(c as u8),
+            _ => None,
         }));
         let len_bits = (payload.len() * 8) as u16;
         // Deliver the reply on the MCCH unconditionally: this is a response to a U-STATUS the
@@ -2089,6 +2132,27 @@ mod failure_report_tests {
         sds.flush_pending_sds(&mut queue);
         assert!(sds.pending_sds.is_empty(), "the expired SDS must be dropped");
         std::iter::from_fn(|| queue.pop_front()).count()
+    }
+
+    #[test]
+    fn sds_log_text_keeps_umlauts_and_reads_the_coding_scheme() {
+        let text = |bytes: Vec<u8>| SdsBsSubentity::extract_sds_text(&SdsUserData::Type4((bytes.len() * 8) as u16, bytes));
+        // SDS-TL text in Latin 1 (table 29.29): "Gerät" must not become "Gert".
+        let mut tl = vec![0x82, 0x00, 0x2A, 0x01];
+        tl.extend("Bitte Notruf-Modus am Gerät beenden.".chars().map(|c| c as u8));
+        assert_eq!(text(tl), "Bitte Notruf-Modus am Gerät beenden.");
+        // Time stamp used (table 29.28): the three time stamp octets are not text.
+        assert_eq!(text(vec![0x82, 0x00, 0x2A, 0x81, 0x41, 0x42, 0x43, b'G', 0xFC, b'n']), "Gün");
+        // UCS-2 / UTF-16BE and ISO/IEC 8859-15.
+        assert_eq!(text(vec![0x82, 0x00, 0x01, 0x1A, 0x00, 0x53, 0x00, 0xFC, 0x20, 0xAC]), "Sü€");
+        assert_eq!(text(vec![0x82, 0x00, 0x01, 0x0D, b'5', 0xA4]), "5€");
+        // Simple text messaging (table 29.27): the coding scheme octet is not shown.
+        assert_eq!(text(vec![0x02, 0x01, b'O', b'K', b' ', 0xD6]), "OK Ö");
+        // Line breaks become a space, control characters (also 0x80..0x9F) go.
+        assert_eq!(text(vec![0x82, 0x00, 0x01, 0x01, b'a', b'\r', b'\n', b'b', 0x07, 0x85, b'c']), "a  bc");
+        // Reports and binary payloads stay empty.
+        assert_eq!(text(vec![0x82, 0x10, 0x00, 0x2A]), "");
+        assert_eq!(text(vec![0xDC, 0x01, 0x02, 0x03, 0x04, 0x05]), "");
     }
 
     #[test]

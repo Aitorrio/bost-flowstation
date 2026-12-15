@@ -465,6 +465,8 @@ pub fn import_station_bptbs(config_path: &str, bytes: &[u8]) -> Result<ImportRes
     // Profiles
     let prof_dest = profiles::profiles_dir(config_path);
     extract_prefix_to_dir(&mut archive, "profiles", &prof_dest)?;
+    // The restored config is the truth: an active profile older than it is taken from it again.
+    profiles::forget_live_base(config_path);
 
     // Fallback
     if let Ok(data) = read_zip_file(&mut archive, "config.toml.fallback") {
@@ -538,6 +540,8 @@ pub fn import_profiles_ptbs(config_path: &str, bytes: &[u8]) -> Result<ImportRes
     let prof_dest = profiles::profiles_dir(config_path);
     extract_prefix_to_dir(&mut archive, "profiles", &prof_dest)?;
     let _ = profiles::ensure_seeded(config_path);
+    // The imported profiles are kept as they are until the config changes.
+    let _ = profiles::mark_live_base(config_path);
     Ok(ImportResult {
         warnings: Vec::new(),
         restart_required: false,
