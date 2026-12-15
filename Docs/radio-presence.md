@@ -63,13 +63,23 @@ channel use and terminal battery consumption; validate the actual fleet before
 changing a larger deployment.
 
 An unanswered check also reaches the Brew server: the station sends DEAFFILIATE and
-DEREGISTER for the radio, so a network such as TetraPack takes it out of its groups. The radio
-is checked again after the next `presence_check_secs`; when it answers, it is registered there
-again with its groups (simulation `sim_missed_presence_check_drops_the_radio_at_brew_until_it_answers_again`
-in `mm_bs.rs`: one missed check = about 30 + 30 s until the drop, back at the next answered
-check). A radio the station keeps missing (for example one it can hear but whose uplink does not
-reach the station) stays deregistered at the server until it answers or transmits. Set
-`presence_check_secs = 0` to rule the check out while looking into missing network calls.
+DEREGISTER for the radio, so a network such as TetraPack takes it out of its groups.
+
+A radio marked unavailable is still checked for ten minutes after that
+(`UNAVAILABLE_RETRY_WINDOW` in `mm_bs.rs`), every `presence_check_secs` plus the response
+grace. Within its registered area a radio that was out of coverage for a moment returns
+without registering (TS 100 392-2 clause 18.3.4.7.1a), and the SwMI may command a registration
+at any time (clause 16.4.3); when the radio answers, it is registered at the station and the
+server again with its groups (simulation
+`sim_missed_presence_check_drops_the_radio_at_brew_until_it_answers_again`: one missed check =
+about 30 + 30 s until the drop, back at the next answered check). A missing answer to these
+follow-up checks is the normal case and is logged at INFO, not as a retransmission warning.
+
+After the ten minutes the radio is left alone, so a switched-off radio is not commanded for
+ever (simulation `sim_switched_off_radio_is_asked_for_ten_minutes_after_the_drop_and_then_left_alone`).
+It comes back when it registers on its own (switched on, another cell) or when the station
+hears it on the uplink and prompts it to register. Set `presence_check_secs = 0` to rule the
+check out while looking into missing network calls.
 
 Presence is tracked by ISSI. Multiple physical radios using the same ISSI cannot be
 distinguished by this registry; a response from either confirms that ISSI's presence.
