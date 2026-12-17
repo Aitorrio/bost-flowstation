@@ -4326,6 +4326,11 @@ impl TetraEntityTrait for MmBs {
                         self.emit_subscriber_update(queue, issi, Vec::new(), BrewSubscriberAction::Deregister);
                         self.client_mgr.remove_client_quiet(issi);
                         self.deregister_subscriber(issi);
+                        if let Some(receipt) = self.registration_probe_receipts.get(&issi) {
+                            // A presence check still on air goes unanswered now: the radio
+                            // has left, which is not worth a warning.
+                            receipt.expect_loss();
+                        }
                         self.clear_registration_transients(issi);
                         // A visitor that registered elsewhere migrated away: its (V)ASSI is
                         // invalid now (TS 100 392-2 clause 16.4.7.1).
@@ -6395,6 +6400,33 @@ mod presence_tests {
         mm.config = SharedConfig::from_parts(cfg, None);
         radio_selects_group(&mut mm, &mut queue, 200, 300);
         assert_eq!(sent(&mut queue), Sent::default());
+    }
+
+    #[test]
+    fn a_presence_check_on_air_when_the_radio_moves_to_another_station_expects_no_answer() {
+        let (mut mm, _) = station();
+        radio(&mut mm, 100);
+        let mut queue = MessageQueue::new();
+        let receipt = mm.send_registration_check(&mut queue, 100, true).unwrap();
+        mm.client_mgr.queue_registration_command(100, Instant::now());
+        mm.registration_probe_receipts.insert(100, receipt.clone());
+        receipt.mark_transmitted();
+        assert!(!receipt.loss_is_expected());
+        mm.rx_prim(
+            &mut queue,
+            SapMsg {
+                sap: Sap::Control,
+                src: TetraEntity::Brew,
+                dest: TetraEntity::Mm,
+                msg: SapMsgInner::MmSubscriberUpdate(MmSubscriberUpdate {
+                    issi: 100,
+                    groups: Vec::new(),
+                    action: BrewSubscriberAction::Deregister,
+                }),
+            },
+        );
+        assert!(!mm.config.state_read().subscribers.is_registered(100));
+        assert!(receipt.loss_is_expected());
     }
 
     #[test]

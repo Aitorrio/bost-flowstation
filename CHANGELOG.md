@@ -7,6 +7,7 @@ English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 ## Sin publicar — Publicación de versiones desde un fork
 
 - El flujo de trabajo de publicación pide permiso de escritura, así que también puede crear la versión en GitHub en un fork.
+- **Un terminal que pasa a otra estación mientras una comprobación de presencia hacia él sigue en el aire ya no genera un aviso.** La comprobación sin respuesta se registra ahora como información, así que el bot de Telegram no avisa por ello.
 
 ## v0.8.1 — Nivel de recepción en dBm, medida TX ETSI y ajustes que no se pierden
 

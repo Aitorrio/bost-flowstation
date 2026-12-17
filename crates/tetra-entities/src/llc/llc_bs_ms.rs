@@ -834,10 +834,10 @@ impl Llc {
                     continue;
                 };
                 if ack.tx_reporter.loss_is_expected() {
-                    // A check of a radio that is already marked unavailable: no answer is the
-                    // normal case, not a fault.
+                    // A check of a radio that is already marked unavailable or has just moved to
+                    // another station: no answer is the normal case, not a fault.
                     tracing::info!(
-                        "schedule_retransmissions: SSI {} carrier {} N(S) {} unanswered, as expected for an unavailable radio",
+                        "schedule_retransmissions: SSI {} carrier {} N(S) {} unanswered, as expected for a radio that is unavailable or has left",
                         ack.addr.ssi,
                         ack.carrier_num,
                         ack.ns
