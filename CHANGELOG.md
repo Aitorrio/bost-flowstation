@@ -6,6 +6,7 @@ English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
 ## Sin publicar — Publicación de versiones desde un fork
 
+- Con **Fleet Control** activado y un servidor compatible, la estación envía las métricas cada 5 segundos. Para reducir el trabajo del equipo, lee solo el inicio de la tabla de CPU y busca el sensor de temperatura como máximo una vez por minuto. El ping de telemetría mantiene su intervalo de 2 segundos.
 - **Infraestructura → Telemetría** permite elegir entre Automática, Manual y Desactivada. La opción Automática utiliza las credenciales Brew de la estación en HamTetra mediante TLS al seleccionarla. Cambiar de modo conserva la configuración manual. Las estaciones sin telemetría configurada siguen con el envío desactivado.
 - El flujo de trabajo de publicación pide permiso de escritura, así que también puede crear la versión en GitHub en un fork.
 - **Un terminal que pasa a otra estación mientras una comprobación de presencia hacia él sigue en el aire ya no genera un aviso.** La comprobación sin respuesta se registra ahora como información, así que el bot de Telegram no avisa por ello.

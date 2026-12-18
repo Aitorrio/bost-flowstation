@@ -258,23 +258,28 @@ server still requires a cell for every network.
 
 ## Metrics (`metrics-v1`, phase 7)
 
-While the server offers `fleet-control` and the switch is on, the control
-worker sends a report 5 s after the connect (or after the switch went on) and
-then every 60 s:
+While the server offers `fleet-control` and the operator has enabled it, the
+control worker sends a report every 5 s. The first report follows 5 s after
+connection or activation. A delayed worker skips missed reports. Servers
+should use `interval_secs` because older stations report every 60 s.
 
 ```json
-{"FleetMetrics": {"interval_secs": 60, "cpu_pct": 17.4, "cpu_temp_c": 52.1,
+{"FleetMetrics": {"interval_secs": 5, "cpu_pct": 17.4, "cpu_temp_c": 52.1,
   "cells": [{"cell": 0, "rf": "online", "sdr_temp_c": 44.3},
             {"cell": 1, "rf": "error", "sdr_temp_c": null, "detail": "SoapySDR: no device found"}],
   "radios": 3, "calls": 1, "health": "ok"}}
 ```
 
-- `cpu_pct`: busy share of all cores between two reports, from `/proc/stat`
-  (idle includes iowait), one decimal; `null` on the very first sample.
+- `cpu_pct` is the busy share of all cores since the previous sample, rounded
+  to one decimal place. The worker reads the aggregate line of `/proc/stat`
+  (idle includes iowait). Missing counters yield `null` until the worker has
+  two consecutive samples.
 - `cpu_temp_c`: the first thermal zone whose type names the CPU (`cpu-thermal`
   on a Raspberry Pi, `x86_pkg_temp`), else a hwmon CPU driver (`coretemp`,
   `k10temp`, `cpu_thermal`, `zenpower`), else the first thermal zone; `null`
-  without a sensor.
+  without a sensor. The worker scans for a sensor at most once per minute,
+  even when none is present. Each report reads the cached path directly.
+  If that read fails, the worker sends `null` until the next successful scan.
 - `cells`: one entry per cell (`rf_status`): `rf` is `online`, `off` (no SDR
   configured), `error` (the SDR could not be opened, `detail` says why) or
   `starting`; `sdr_temp_c` is the last `SdrHealth` temperature of that cell
