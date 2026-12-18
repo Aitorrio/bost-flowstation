@@ -6399,8 +6399,7 @@ fn serve_fleet_control(stream: PrefixedConn, config_path: &str, shared: Option<&
         Ok(s) => s,
         Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
     };
-    let brew_password = shared.and_then(|s| s.config().brew.as_ref().and_then(|b| b.password.as_ref().map(|p| p.val.clone())));
-    match apply(&original, &req, brew_password.as_deref()) {
+    match apply(&original, &req) {
         Ok(FleetChange::NeedCommand) => http_json_response(stream, 200, r#"{"ok":false,"need_command":true}"#),
         Ok(FleetChange::Write { text, enabled, restart }) => {
             if let Err(e) = atomic_write(config_path, &text) {

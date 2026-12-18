@@ -1452,6 +1452,18 @@ td code{
 .roam-fleet{display:flex;align-items:center;gap:12px;margin:10px 0 4px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;cursor:pointer;}
 .roam-fleet .rf-text{flex:1;min-width:0;line-height:1.35;}
 .roam-fleet .rf-sub{display:block;font-size:11.5px;color:var(--muted);}
+.core-mode{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:8px 0;}
+.core-mode select.form-input{width:auto;max-width:100%;min-width:0;}
+.core-summary{margin:10px 0;border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--bg3);overflow-wrap:anywhere;}
+.core-summary strong{display:block;font:600 13px var(--mono);color:var(--text);margin-bottom:6px;}
+.core-summary .help-text{margin-top:8px;}
+.core-summary[hidden],#fc-manual[hidden],#rm-cmd-manual[hidden]{display:none;}
+#fleet-cmd-modal .modal-actions{flex-wrap:wrap;}
+#fleet-cmd-modal .field .form-input{min-width:0;}
+@media(max-width:500px){
+  .core-mode select.form-input{width:100%;}
+  #fleet-cmd-modal .field:not(.fc-tls-row){flex-direction:column;align-items:stretch;gap:5px;}
+}
 .hw-row--fleet{cursor:pointer;}
 .hw-row--fleet .hw-glyph{color:var(--accent2);background:color-mix(in srgb,var(--accent2) 12%,transparent);}
 .badge-red{background:rgba(255,77,109,0.1);color:var(--danger);border-color:rgba(255,77,109,0.3);}
@@ -6843,7 +6855,14 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
             <span class="sw-text" data-i18n="roam_link_on">Connect</span>
             <span class="sw"><input type="checkbox" id="rm-cmd-on" onchange="roamCmdToggle(this)"><i></i></span>
           </label>
-          <div class="group-list">
+          <label class="core-mode"><span data-i18n="fc_mode">Control channel</span>
+            <select id="rm-cmd-mode" class="form-input" onchange="roamCmdMode()">
+              <option value="manual" data-i18n="fc_manual">Manual</option>
+              <option value="auto" data-i18n="fc_auto">Automatic · Brew Core</option>
+            </select>
+          </label>
+          <div id="rm-cmd-preview" class="core-summary" aria-live="polite" hidden></div>
+          <div class="group-list" id="rm-cmd-manual">
             <label class="field"><span data-i18n="roam_link_host">Server (host)</span><input type="text" id="rm-cmd-host" class="form-input" autocomplete="off" spellcheck="false"></label>
             <label class="field"><span data-i18n="roam_net_port">Port</span><input type="number" id="rm-cmd-port" class="form-input" min="1" max="65535" placeholder="443"></label>
             <label class="field" style="cursor:pointer"><input type="checkbox" id="rm-cmd-tls"> <span><span data-i18n="roam_link_tls">TLS (wss://)</span></span></label>
@@ -7560,17 +7579,27 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
 
 <!-- ── SDS Modal ── -->
 <div class="modal-overlay" id="fleet-cmd-modal">
-  <div class="modal" style="width:min(460px,95vw)">
-    <div class="modal-title" data-i18n="fleet_cmd_title">Fleet Control: control channel</div>
-    <div class="help-text" style="margin-bottom:10px" data-i18n="fleet_cmd_help">Fleet Control runs over the control channel to the Brew server, which is not configured yet.</div>
+  <div class="modal" style="width:min(480px,95vw)" role="dialog" aria-modal="true" aria-labelledby="fc-title">
+    <div id="fc-title" class="modal-title" data-i18n="fleet_cmd_title">Fleet Control: control channel</div>
+    <label class="core-mode"><span data-i18n="fc_mode">Control channel</span>
+      <select id="fc-mode" class="form-input" onchange="fleetCmdMode()">
+        <option value="auto" data-i18n="fc_auto">Automatic · Brew Core</option>
+        <option value="manual" data-i18n="fc_manual">Manual</option>
+      </select>
+    </label>
+    <div id="fc-preview" class="core-summary" aria-live="polite" hidden></div>
+    <div id="fc-manual">
+    <div class="help-text" style="margin-bottom:10px" data-i18n="fleet_cmd_help"></div>
     <div class="group-list">
       <label class="field"><span data-i18n="fleet_cmd_server">Server (IP address or DNS name)</span><input type="text" id="fc-host" class="form-input" autocomplete="off" spellcheck="false"></label>
       <label class="field"><span data-i18n="roam_net_port">Port</span><input type="number" id="fc-port" class="form-input" min="1" max="65535" value="443"></label>
-      <label class="field" style="cursor:pointer;justify-content:space-between"><span data-i18n="roam_link_tls">TLS (wss://)</span><span class="sw"><input type="checkbox" id="fc-tls" checked><i></i></span></label>
+      <label class="field fc-tls-row" style="cursor:pointer;justify-content:space-between"><span data-i18n="roam_link_tls">TLS (wss://)</span><span class="sw"><input type="checkbox" id="fc-tls" checked><i></i></span></label>
       <label class="field"><span data-i18n="roam_link_user">Username</span><input type="text" id="fc-user" class="form-input" autocomplete="off" spellcheck="false"></label>
       <label class="field"><span data-i18n="roam_net_pass">Password</span><input type="password" id="fc-pass" class="form-input" autocomplete="new-password" placeholder="empty = Brew password" data-i18n-placeholder="fleet_cmd_pass_ph"></label>
     </div>
-    <div class="help-text" id="fc-msg" style="margin-top:8px;color:var(--danger)"></div>
+    </div>
+    <div class="help-text" data-i18n="fc_grant" style="margin-top:10px"></div>
+    <div class="help-text" id="fc-msg" role="alert" style="margin-top:8px;color:var(--danger)"></div>
     <div class="modal-actions">
       <button class="btn" onclick="fleetCmdClose()" data-i18n="cancel">Cancel</button>
       <button class="btn btn-primary" id="fc-save" onclick="fleetCmdSave()" data-i18n="fleet_cmd_save">Save and restart</button>
@@ -8087,6 +8116,17 @@ function paintIcons(root){
 // ── i18n ─────────────────────────────────────────────────────────────────
 const LANGS={
   en:{
+    "fc_mode": "Connection mode",
+    "fc_auto": "Automatic · Brew Core",
+    "fc_manual": "Manual",
+    "fc_account": "Brew user · {login}",
+    "fc_no_core": "Automatic mode requires a primary network with a Brew server, TLS and valid credentials.",
+    "fc_waiting": "Waiting for the selected Brew Core to advertise Fleet Control support.",
+    "fc_follows": "The channel uses the primary Brew profile. If you switch networks, the new Core takes over with the same permissions.",
+    "fc_grant": "Saving restarts the station and allows the server to change its settings, restart it and install updates.",
+    "fc_bad_port": "Enter a port between 1 and 65535.",
+    "fc_password": "Enter the password for this manual connection.",
+    "fc_suspended": "Suspended. Remote management resumes when a compatible Brew Core connects. Turn off to revoke access.",
     cfg_not_loaded:'The config was not loaded from the station, so nothing is saved. Open the Config page again.',cfg_changed_elsewhere:'The config changed on the station since this page loaded it. Nothing was saved.',cfg_changed_redo:'The form now shows the current config: make your change again.',cfg_changed_title:'Config changed elsewhere',cfg_changed_reload_raw:'The config file changed on the station since this editor loaded it (form, another page or tab, Fleet Control). Your text was not saved.\nLoad the current file? Your changes in this editor are lost; copy them first if you need them.',cfg_changed_reload:'Load current file',cfg_reloaded:'Current config loaded',
     log_page:'Page',secp_keys_n:'key(s)',
     rxl_title:'RX alignment (dBm)',rxl_help:'Feed a continuous TETRA test signal of a known level into the RX input of the SDR (transmitter on a dummy load, after a warm-up of about 25 minutes), enter the level and press Take over. Repeat in 1 dB steps. From two points on, levels are shown in dBm. The table must be measured again after every change of the RX gain or of the SDR; a change of hardware cannot be detected.',rxl_cell:'Cell',rxl_table:'Table',rxl_offset:'Correction in front of the SDR (dB)',rxl_set:'Set',rxl_new:'New table',rxl_rename:'Rename',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Clear table',rxl_del_table:'Delete table',rxl_live:'Measured now',rxl_level_in:'Level at the RX input (dBm)',rxl_take:'Take over',rxl_step:'Then lower the field by (dB)',rxl_step_help:'Only a typing aid: after every Take over, the level field is lowered by this many dB, so a row of steps needs only the generator and one key. Example: 1 and a start at -40 gives -41, -42 and so on. 0 leaves the field as it is, a negative value counts upwards. It changes nothing about the measurement.',rxl_live_hint:'mean over 1 s · moving ±{s} dB',rxl_no_live:'no level: the receiver of this cell is not running',rxl_settings:'Applies to: {s}',rxl_no_rx:'The receive settings of this cell are not known yet.',rxl_st_valid:'Table valid: {n}',rxl_st_type:'Type table in use: {n}',rxl_st_invalid:'Table not valid: measured at other receive settings',rxl_st_not_rising:'Points do not fit: a higher level measured lower. Delete the wrong point.',rxl_st_none:'No table: levels stay in dBFS',rxl_coarse:'coarse steps',rxl_coarse_long:'Steps wider than 1 dB: reduced validity between the points.',rxl_kind_imported:'imported',rxl_kind_type:'type table',rxl_other_settings:'other receive settings',rxl_no_table:'no table yet',rxl_start:'Create a table first (New table).',rxl_few:'At least two points are needed.',rxl_range:'Measured from {lo} to {hi} dBm ({n} points). Outside, the curve is continued and the value marked with ≈.',rxl_type_long:'Table of the device type, not measured on this device: values are marked with ≈ until you measure your own.',rxl_measured_at:'Measured at: {s}.',rxl_th_dbm:'Level at the input (dBm)',rxl_th_s:'S value',rxl_th_dbfs:'Measured (dBFS)',rxl_offset_help:'The table is measured at the RX input of the SDR. Everything between your reference point (for example the antenna socket or the duplexer input) and the SDR goes into this one value: cable, duplexer, filter, preamplifier. A loss is positive (3 dB of cable and duplexer loss: 3), a gain negative (preamplifier with 15 dB: -15); the level shown is the one at the SDR plus this value. Measure it, do not estimate it. 0: levels are shown at the RX input of the SDR. The S value is shown either way.',rxl_th_diff:'Difference (dB)',rxl_th_spread:'Moving',rxl_th_at:'Measured at',rxl_del:'Delete',rxl_name_prompt:'Name of the table (for example SDR and RX gain):',rxl_need_level:'Enter a level in dB (for example -90 or -90,5).',rxl_clear_confirm:'Remove all points of this table?',rxl_del_table_confirm:'Delete this table with all its points?',rxl_import_confirm:'An imported table applies to the current receive settings of this cell. Only a table measured on this very hardware is an alignment; a table of another device is a type table at best. Import?',rxl_err:'Not done: {e}',rxl_ref_sdr:'at the RX input of the SDR',rxl_ref_ant:'at the reference point (correction set)',rxl_continued:'outside the measured range',rxl_type_note:'type table, not measured on this device',txs_title:'TX signal (ETSI measurement, carrier trim)',txs_help:'Both settings are off by default and apply live without a restart. They act on the primary cell\'s SDR. The measurement looks at the signal the station generates, before the SDR: errors of the SDR and the PA are only visible on a spectrum analyser at the antenna output.',txs_etsi:'ETSI TX measurement (vector error and residual carrier per TS 100 392-2 clause 6.6.1.2)',txs_etsi_help:'On: EVM is the RMS vector error after an ideal receive filter, over one burst of 255 symbols, and the carrier value is the residual carrier C0. Limits: RMS below 10 %, peak below 30 %, residual carrier below -26 dB. Off: the quick estimate as before.',txs_dc_i:'TX DC offset I (full scale)',txs_dc_q:'TX DC offset Q (full scale)',txs_apply:'Apply',txs_off:'Off (0)',txs_dc_help:'Carrier leakage trim: adds a small constant to I and Q of the TX signal to cancel the LO leakage of the SDR. Watch the carrier on a spectrum analyser at the antenna output and change I and Q in small steps (± changes 0.0001) until it is lowest. 0 changes nothing in the TX signal. Allowed range ±0.05.',txs_st_etsi:'ETSI measurement on',txs_st_quick:'quick estimate',txs_st_trim:'DC trim active',txs_st_notrim:'no DC trim',txs_na:'no SoapySDR on this station',txs_err:'Not done: {e}',txs_live:'Applied live.',txs_saved:'Saved, applies after the next restart.',txs_range:'I and Q must be numbers between -{m} and {m}.',txs_peak:'peak',txs_evm_etsi:'Vector error (ETSI)',txs_c0:'Residual carrier (ETSI)',txs_hint_etsi:'ETSI cl. 6.6.1.2 · one burst after receive filter · generated signal before the SDR',
@@ -8583,8 +8623,8 @@ const LANGS={
     roam_brew_off:'Brew is not configured: roaming between stations is off, cells of this station still work.',roam_link_up:'connected',roam_link_down:'not connected',roam_ext:'Server features',roam_feat_roam:'Roaming',roam_feat_calls:'Calls',roam_feat_cells:'Cells',roam_feat_groups:'Groups',roam_feat_net:'Multi Network',roam_feat_other:'Other',roam_feat_fleet:'Fleet Control',
     maint_title:'Maintenance: work on this base station in progress',maint_sub:'Set by {by} from the Brew server · ends in {min} min',maint_sub_noby:'Set from the Brew server · ends in {min} min',maint_live_title:'Live system update: RF on!',maint_live_sub:'The station is building a new version and stays on the air; the service restarts when it is done. Do not change settings now.',
     fleet_desc:'Station management by SwMI (BrewServer)',fleet_key:'Fleet Control',fleet_on:'on',fleet_off:'off',fleet_not_connected:'control channel not connected',
-    fleet_cmd_title:'Fleet Control: control channel',fleet_cmd_help:'Fleet Control runs over the control channel to the Brew server, which is not configured yet. Enter the server; the user is your Brew login, an empty password takes the Brew password. Saving restarts the service.',
-    fleet_cmd_server:'Server (IP address or DNS name)',fleet_cmd_pass_ph:'empty = Brew password',fleet_cmd_save:'Save and restart',fleet_need_host:'Please enter the server.',
+    fleet_cmd_title:'Fleet Control: control channel',fleet_cmd_help:'Enter the control server details. An empty password keeps the saved login for the same destination. Without a saved login, only the same Brew server, port and user over TLS can reuse the Brew password.',
+    fleet_cmd_server:'Server (IP address or DNS name)',fleet_cmd_pass_ph:'Brew password only for the same TLS login',fleet_cmd_save:'Save and restart',fleet_need_host:'Please enter the server.',
     fleet_restarting:'Control channel saved: the station restarts and connects with Fleet Control on.',
     roam_dbm_hint:'At the radio (MS power term 0): no access below {fail} dBm, relinquishable below {fast} dBm, improvable below {slow} dBm (clause 18.3.4.5; Docs/cell-reselection.md).',
     roam_help_fast_th:'FAST_RESELECT_THRESHOLD (clause 18.5.4): below it (C1 in dB above the access level) the serving cell is "relinquishable" and the radio moves to a neighbour better by the fast hysteresis, also during a call. 0-30 dB in 2 dB steps; default 10.',
@@ -9082,6 +9122,17 @@ const LANGS={
     tg_cat_system_ip:'Info IP sistem',tg_cat_system_ip_hint:'După pornire și la schimbarea unei adrese: nume gazdă, LAN, WAN și Wi-Fi',
   },
   de:{
+    "fc_mode": "Verbindungsmodus",
+    "fc_auto": "Automatisch · Brew-Core",
+    "fc_manual": "Manuell",
+    "fc_account": "Brew-Benutzer · {login}",
+    "fc_no_core": "Der automatische Modus erfordert ein Hauptnetz mit Brew-Server, TLS und gültigen Zugangsdaten.",
+    "fc_waiting": "Warten auf die Meldung des gewählten Brew-Cores, dass er Fleet Control unterstützt.",
+    "fc_follows": "Der Kanal verwendet das Brew-Profil des Hauptnetzes. Bei einem Netzwechsel erhält der neue Core dieselben Berechtigungen.",
+    "fc_grant": "Speichern startet die Station neu und erlaubt dem Server, Einstellungen zu ändern, die Station neu zu starten und Updates zu installieren.",
+    "fc_bad_port": "Geben Sie einen Port zwischen 1 und 65535 ein.",
+    "fc_password": "Geben Sie das Passwort für diese manuelle Verbindung ein.",
+    "fc_suspended": "Pausiert. Die Fernverwaltung wird wieder aufgenommen, sobald ein kompatibler Brew-Core verbunden ist. Zum Widerrufen ausschalten.",
     cfg_not_loaded:'Die Config wurde nicht von der Station geladen, deshalb wird nichts gespeichert. Öffne die Seite Config noch einmal.',cfg_changed_elsewhere:'Die Config wurde auf der Station geändert, seit diese Seite sie geladen hat. Es wurde nichts gespeichert.',cfg_changed_redo:'Das Formular zeigt jetzt die aktuelle Config: mach deine Änderung noch einmal.',cfg_changed_title:'Config wurde woanders geändert',cfg_changed_reload_raw:'Die Config-Datei wurde auf der Station geändert, seit dieser Editor sie geladen hat (Formular, andere Seite oder Tab, Fleet Control). Dein Text wurde nicht gespeichert.\nAktuelle Datei laden? Deine Änderungen in diesem Editor gehen verloren; kopier sie vorher, wenn du sie brauchst.',cfg_changed_reload:'Aktuelle Datei laden',cfg_reloaded:'Aktuelle Config geladen',
     log_page:'Seite',secp_keys_n:'Schlüssel',
     rxl_title:'RX-Abgleich (dBm)',rxl_help:'Ein TETRA-Dauersignal mit bekanntem Pegel am RX-Eingang des SDR einspeisen (Sender an der Dummyload, nach etwa 25 Minuten Einlaufphase), den Pegel eintragen und Übernehmen drücken. In 1-dB-Schritten wiederholen. Ab zwei Punkten werden Pegel in dBm angezeigt. Nach jeder Änderung der RX-Verstärkung oder des SDR muss die Tabelle neu gemessen werden; eine geänderte Hardware kann nicht erkannt werden.',rxl_cell:'Zelle',rxl_table:'Tabelle',rxl_offset:'Korrekturwert vor dem SDR (dB)',rxl_set:'Setzen',rxl_new:'Neue Tabelle',rxl_rename:'Umbenennen',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Tabelle leeren',rxl_del_table:'Tabelle löschen',rxl_live:'Gemessen jetzt',rxl_level_in:'Pegel am RX-Eingang (dBm)',rxl_take:'Übernehmen',rxl_step:'Danach Feld verringern um (dB)',rxl_step_help:'Nur eine Tipphilfe: nach jedem Übernehmen wird das Pegelfeld um so viele dB kleiner gestellt, damit eine Messreihe nur den Generator und eine Taste braucht. Beispiel: 1 und Start bei -40 ergibt -41, -42 und so weiter. 0 lässt das Feld, wie es ist, ein negativer Wert zählt nach oben. An der Messung ändert es nichts.',rxl_live_hint:'Mittel über 1 s · Schwankung ±{s} dB',rxl_no_live:'kein Pegel: der Empfänger dieser Zelle läuft nicht',rxl_settings:'Gilt für: {s}',rxl_no_rx:'Die Empfangseinstellungen dieser Zelle sind noch nicht bekannt.',rxl_st_valid:'Tabelle gültig: {n}',rxl_st_type:'Typ-Tabelle in Verwendung: {n}',rxl_st_invalid:'Tabelle ungültig: bei anderen Empfangseinstellungen gemessen',rxl_st_not_rising:'Punkte passen nicht zusammen: ein höherer Pegel wurde niedriger gemessen. Den falschen Punkt löschen.',rxl_st_none:'Keine Tabelle: Pegel bleiben in dBFS',rxl_coarse:'grobe Schritte',rxl_coarse_long:'Schritte größer als 1 dB: reduzierte Aussagekraft zwischen den Punkten.',rxl_kind_imported:'importiert',rxl_kind_type:'Typ-Tabelle',rxl_other_settings:'andere Empfangseinstellungen',rxl_no_table:'noch keine Tabelle',rxl_start:'Zuerst eine Tabelle anlegen (Neue Tabelle).',rxl_few:'Es braucht mindestens zwei Punkte.',rxl_range:'Gemessen von {lo} bis {hi} dBm ({n} Punkte). Außerhalb wird die Kurve fortgesetzt und der Wert mit ≈ gekennzeichnet.',rxl_type_long:'Tabelle des Gerätetyps, nicht an diesem Gerät gemessen: Werte tragen ≈, bis selbst gemessen wurde.',rxl_measured_at:'Gemessen bei: {s}.',rxl_th_dbm:'Pegel am Eingang (dBm)',rxl_th_s:'S-Stufe',rxl_th_dbfs:'Gemessen (dBFS)',rxl_offset_help:'Die Tabelle wird am RX-Eingang des SDR gemessen. Alles zwischen deinem Bezugspunkt (zum Beispiel Antennenbuchse oder Duplexer-Eingang) und dem SDR kommt in diesen einen Wert: Kabel, Duplexer, Filter, Vorverstärker. Eine Dämpfung ist positiv (3 dB Kabel und Duplexer: 3), eine Verstärkung negativ (Vorverstärker mit 15 dB: -15); angezeigt wird der Pegel am SDR plus dieser Wert. Den Wert messen, nicht schätzen. 0: Pegel gelten am RX-Eingang des SDR. Die S-Stufe wird in beiden Fällen angezeigt.',rxl_th_diff:'Differenz (dB)',rxl_th_spread:'Schwankung',rxl_th_at:'Gemessen am',rxl_del:'Löschen',rxl_name_prompt:'Name der Tabelle (zum Beispiel SDR und RX-Verstärkung):',rxl_need_level:'Einen Pegel in dB eintragen (zum Beispiel -90 oder -90,5).',rxl_clear_confirm:'Alle Punkte dieser Tabelle entfernen?',rxl_del_table_confirm:'Diese Tabelle mit allen Punkten löschen?',rxl_import_confirm:'Eine importierte Tabelle gilt für die aktuellen Empfangseinstellungen dieser Zelle. Ein Abgleich ist nur eine Tabelle, die an genau dieser Hardware gemessen wurde; die Tabelle eines anderen Geräts ist höchstens eine Typ-Tabelle. Importieren?',rxl_err:'Nicht ausgeführt: {e}',rxl_ref_sdr:'am RX-Eingang des SDR',rxl_ref_ant:'am Bezugspunkt (Korrekturwert gesetzt)',rxl_continued:'außerhalb des gemessenen Bereichs',rxl_type_note:'Typ-Tabelle, nicht an diesem Gerät gemessen',txs_title:'TX-Signal (ETSI-Messung, Träger-Trim)',txs_help:'Beide Einstellungen sind standardmäßig aus und wirken sofort ohne Neustart. Sie gelten für das SDR der Hauptzelle. Gemessen wird das Signal, das die Station erzeugt, vor dem SDR: Fehler von SDR und PA sieht nur ein Spektrumanalysator am Antennenausgang.',txs_etsi:'ETSI-TX-Messung (Vektorfehler und Restträger nach TS 100 392-2 Abschnitt 6.6.1.2)',txs_etsi_help:'Ein: EVM ist der RMS-Vektorfehler nach einem idealen Empfangsfilter über einen Burst von 255 Symbolen, der Trägerwert ist der Restträger C0. Grenzen: RMS unter 10 %, Spitze unter 30 %, Restträger unter -26 dB. Aus: die schnelle Schätzung wie bisher.',txs_dc_i:'TX-DC-Offset I (Vollaussteuerung)',txs_dc_q:'TX-DC-Offset Q (Vollaussteuerung)',txs_apply:'Übernehmen',txs_off:'Aus (0)',txs_dc_help:'Trägerleckage-Trim: addiert eine kleine Konstante zu I und Q des Sendesignals, um die LO-Leckage des SDR auszulöschen. Den Träger am Spektrumanalysator am Antennenausgang beobachten und I und Q in kleinen Schritten ändern (± ändert um 0,0001), bis er am niedrigsten ist. 0 ändert nichts am Sendesignal. Erlaubt ±0,05.',txs_st_etsi:'ETSI-Messung ein',txs_st_quick:'schnelle Schätzung',txs_st_trim:'DC-Trim aktiv',txs_st_notrim:'kein DC-Trim',txs_na:'kein SoapySDR an dieser Station',txs_err:'Nicht ausgeführt: {e}',txs_live:'Sofort übernommen.',txs_saved:'Gespeichert, gilt nach dem nächsten Neustart.',txs_range:'I und Q müssen Zahlen zwischen -{m} und {m} sein.',txs_peak:'Spitze',txs_evm_etsi:'Vektorfehler (ETSI)',txs_c0:'Restträger (ETSI)',txs_hint_etsi:'ETSI Abschn. 6.6.1.2 · ein Burst nach Empfangsfilter · erzeugtes Signal vor dem SDR',
@@ -9817,9 +9868,9 @@ const LANGS={
     fleet_off:'aus',
     fleet_not_connected:'Steuerkanal nicht verbunden',
     fleet_cmd_title:'Fleet Control: Steuerkanal',
-    fleet_cmd_help:'Fleet Control läuft über den Steuerkanal zum Brew-Server, der noch nicht eingerichtet ist. Den Server eintragen; der Benutzer ist dein Brew-Login, ein leeres Passwort nimmt das Brew-Passwort. Beim Speichern startet der Dienst neu.',
+    fleet_cmd_help:'Geben Sie den Steuerserver an. Ein leeres Passwort behält den gespeicherten Zugang für dasselbe Ziel. Ohne gespeicherten Zugang ist das Brew-Passwort nur bei gleichem Server, Port und Benutzer mit TLS möglich.',
     fleet_cmd_server:'Server (IP-Adresse oder DNS-Name)',
-    fleet_cmd_pass_ph:'leer = Brew-Passwort',
+    fleet_cmd_pass_ph:'Brew-Passwort nur für denselben TLS-Zugang',
     fleet_cmd_save:'Speichern und neu starten',
     fleet_need_host:'Bitte den Server eintragen.',
     fleet_restarting:'Steuerkanal gespeichert: die Station startet neu und verbindet sich mit eingeschaltetem Fleet Control.',
@@ -10425,6 +10476,17 @@ const LANGS={
     tg_cat_system_ip_hint:'Nach einem Start und wenn sich eine Adresse ändert: Hostname, LAN, WAN und WLAN',
   },
   es:{
+    "fc_mode": "Modo de conexión",
+    "fc_auto": "Automático · Core Brew",
+    "fc_manual": "Manual",
+    "fc_account": "Usuario de Brew · {login}",
+    "fc_no_core": "El modo automático requiere una red principal con servidor Brew, TLS y credenciales válidas.",
+    "fc_waiting": "Esperando que el Core Brew seleccionado anuncie compatibilidad con el control de flota.",
+    "fc_follows": "El canal usa el perfil Brew de la red principal. Si cambia de red, el nuevo Core tendrá los mismos permisos.",
+    "fc_grant": "Al guardar, la estación se reinicia y autoriza al servidor a cambiar la configuración, reiniciar la estación e instalar actualizaciones.",
+    "fc_bad_port": "Indique un puerto entre 1 y 65535.",
+    "fc_password": "Introduzca la contraseña de esta conexión manual.",
+    "fc_suspended": "En pausa. La gestión remota se reanudará al conectar con un Core Brew compatible. Desactive esta opción para revocar el permiso.",
     cfg_not_loaded:'La configuración no se cargó desde la estación, así que no se guarda nada. Abre de nuevo la página Config.',cfg_changed_elsewhere:'La configuración cambió en la estación desde que esta página la cargó. No se guardó nada.',cfg_changed_redo:'El formulario muestra ahora la configuración actual: haz tu cambio de nuevo.',cfg_changed_title:'La configuración cambió en otro sitio',cfg_changed_reload_raw:'El archivo de configuración cambió en la estación desde que este editor lo cargó (formulario, otra página o pestaña, Fleet Control). Tu texto no se guardó.\n¿Cargar el archivo actual? Se pierden tus cambios en este editor; cópialos antes si los necesitas.',cfg_changed_reload:'Cargar el archivo actual',cfg_reloaded:'Configuración actual cargada',
     log_page:'Página',secp_keys_n:'clave(s)',
     rxl_title:'Ajuste de RX (dBm)',rxl_help:'Inyecta una señal de prueba TETRA continua de nivel conocido en la entrada RX del SDR (transmisor en carga artificial, tras unos 25 minutos de calentamiento), escribe el nivel y pulsa Aceptar. Repite en pasos de 1 dB. A partir de dos puntos los niveles se muestran en dBm. La tabla debe medirse de nuevo tras cada cambio de la ganancia RX o del SDR; un cambio de hardware no se puede detectar.',rxl_cell:'Celda',rxl_table:'Tabla',rxl_offset:'Corrección antes del SDR (dB)',rxl_set:'Fijar',rxl_new:'Tabla nueva',rxl_rename:'Renombrar',rxl_export:'Exportar',rxl_import:'Importar',rxl_clear:'Vaciar tabla',rxl_del_table:'Borrar tabla',rxl_live:'Medido ahora',rxl_level_in:'Nivel en la entrada RX (dBm)',rxl_take:'Aceptar',rxl_step:'Después bajar el campo en (dB)',rxl_step_help:'Solo una ayuda para escribir: tras cada Aceptar el campo de nivel baja estos dB, para que una serie de pasos solo necesite el generador y una tecla. Ejemplo: 1 y un inicio en -40 da -41, -42, etc. 0 deja el campo como está, un valor negativo cuenta hacia arriba. No cambia nada en la medida.',rxl_live_hint:'media de 1 s · variación ±{s} dB',rxl_no_live:'sin nivel: el receptor de esta celda no está en marcha',rxl_settings:'Válido para: {s}',rxl_no_rx:'Aún no se conocen los ajustes de recepción de esta celda.',rxl_st_valid:'Tabla válida: {n}',rxl_st_type:'Tabla de tipo en uso: {n}',rxl_st_invalid:'Tabla no válida: medida con otros ajustes de recepción',rxl_st_not_rising:'Los puntos no encajan: un nivel más alto se midió más bajo. Borra el punto erróneo.',rxl_st_none:'Sin tabla: los niveles siguen en dBFS',rxl_coarse:'pasos gruesos',rxl_coarse_long:'Pasos de más de 1 dB: validez reducida entre los puntos.',rxl_kind_imported:'importada',rxl_kind_type:'tabla de tipo',rxl_other_settings:'otros ajustes de recepción',rxl_no_table:'aún sin tabla',rxl_start:'Crea primero una tabla (Tabla nueva).',rxl_few:'Hacen falta al menos dos puntos.',rxl_range:'Medido de {lo} a {hi} dBm ({n} puntos). Fuera de ese margen la curva se prolonga y el valor se marca con ≈.',rxl_type_long:'Tabla del tipo de dispositivo, no medida en este equipo: los valores llevan ≈ hasta que midas la tuya.',rxl_measured_at:'Medida con: {s}.',rxl_th_dbm:'Nivel en la entrada (dBm)',rxl_th_s:'Valor S',rxl_th_dbfs:'Medido (dBFS)',rxl_offset_help:'La tabla se mide en la entrada RX del SDR. Todo lo que hay entre tu punto de referencia (por ejemplo el conector de antena o la entrada del duplexor) y el SDR entra en este único valor: cable, duplexor, filtro, preamplificador. Una pérdida es positiva (3 dB de cable y duplexor: 3), una ganancia negativa (preamplificador de 15 dB: -15); se muestra el nivel en el SDR más este valor. Mídelo, no lo estimes. 0: los niveles valen en la entrada RX del SDR. El valor S se muestra en ambos casos.',rxl_th_diff:'Diferencia (dB)',rxl_th_spread:'Variación',rxl_th_at:'Medido el',rxl_del:'Borrar',rxl_name_prompt:'Nombre de la tabla (por ejemplo SDR y ganancia RX):',rxl_need_level:'Escribe un nivel en dB (por ejemplo -90 o -90,5).',rxl_clear_confirm:'¿Quitar todos los puntos de esta tabla?',rxl_del_table_confirm:'¿Borrar esta tabla con todos sus puntos?',rxl_import_confirm:'Una tabla importada vale para los ajustes de recepción actuales de esta celda. Solo es un ajuste una tabla medida en este mismo hardware; la tabla de otro equipo es como mucho una tabla de tipo. ¿Importar?',rxl_err:'No realizado: {e}',rxl_ref_sdr:'en la entrada RX del SDR',rxl_ref_ant:'en el punto de referencia (corrección fijada)',rxl_continued:'fuera del margen medido',rxl_type_note:'tabla de tipo, no medida en este equipo',txs_title:'Señal TX (medida ETSI, ajuste de portadora)',txs_help:'Ambos ajustes están desactivados por defecto y se aplican en vivo sin reiniciar. Actúan sobre el SDR de la celda principal. La medida analiza la señal que genera la estación, antes del SDR: los errores del SDR y del PA solo se ven con un analizador de espectro en la salida de antena.',txs_etsi:'Medida TX ETSI (error vectorial y portadora residual según TS 100 392-2 apartado 6.6.1.2)',txs_etsi_help:'Activada: EVM es el error vectorial RMS tras un filtro de recepción ideal, sobre una ráfaga de 255 símbolos, y el valor de portadora es la portadora residual C0. Límites: RMS por debajo del 10 %, pico por debajo del 30 %, portadora residual por debajo de -26 dB. Desactivada: la estimación rápida de antes.',txs_dc_i:'Offset DC TX I (fondo de escala)',txs_dc_q:'Offset DC TX Q (fondo de escala)',txs_apply:'Aplicar',txs_off:'Desactivar (0)',txs_dc_help:'Ajuste de fuga de portadora: suma una pequeña constante a I y Q de la señal TX para cancelar la fuga del LO del SDR. Observa la portadora con un analizador de espectro en la salida de antena y cambia I y Q en pasos pequeños (± cambia 0,0001) hasta que sea mínima. 0 no cambia nada en la señal TX. Margen permitido ±0,05.',txs_st_etsi:'medida ETSI activa',txs_st_quick:'estimación rápida',txs_st_trim:'ajuste DC activo',txs_st_notrim:'sin ajuste DC',txs_na:'esta estación no tiene SoapySDR',txs_err:'No realizado: {e}',txs_live:'Aplicado en vivo.',txs_saved:'Guardado, se aplica tras el próximo reinicio.',txs_range:'I y Q deben ser números entre -{m} y {m}.',txs_peak:'pico',txs_evm_etsi:'Error vectorial (ETSI)',txs_c0:'Portadora residual (ETSI)',txs_hint_etsi:'ETSI apdo. 6.6.1.2 · una ráfaga tras filtro de recepción · señal generada antes del SDR',
@@ -10461,8 +10523,8 @@ const LANGS={
     roam_brew_off:'Brew no está configurado: el roaming entre estaciones está apagado, las celdas de esta estación siguen funcionando.',roam_link_up:'conectado',roam_link_down:'sin conexión',roam_ext:'Funciones del servidor',roam_feat_roam:'Roaming',roam_feat_calls:'Llamadas',roam_feat_cells:'Celdas',roam_feat_groups:'Grupos',roam_feat_net:'Multi Network',roam_feat_other:'Otras',roam_feat_fleet:'Fleet Control',
     maint_title:'Mantenimiento: se está trabajando en esta estación base',maint_sub:'Activado por {by} desde el servidor Brew · termina en {min} min',maint_sub_noby:'Activado desde el servidor Brew · termina en {min} min',maint_live_title:'Actualización en vivo: ¡RF activa!',maint_live_sub:'La estación compila una nueva versión y sigue en el aire; el servicio se reinicia al terminar. No cambie la configuración ahora.',
     fleet_desc:'Gestión de la estación por la SwMI (BrewServer)',fleet_key:'Fleet Control',fleet_on:'activado',fleet_off:'desactivado',fleet_not_connected:'canal de control sin conexión',
-    fleet_cmd_title:'Fleet Control: canal de control',fleet_cmd_help:'Fleet Control funciona por el canal de control al servidor Brew, que aún no está configurado. Introduce el servidor; el usuario es tu login de Brew, una contraseña vacía usa la contraseña de Brew. Al guardar se reinicia el servicio.',
-    fleet_cmd_server:'Servidor (dirección IP o nombre DNS)',fleet_cmd_pass_ph:'vacía = contraseña de Brew',fleet_cmd_save:'Guardar y reiniciar',fleet_need_host:'Introduce el servidor.',
+    fleet_cmd_title:'Fleet Control: canal de control',fleet_cmd_help:'Introduzca los datos del servidor de control. Deje la contraseña en blanco para mantener la guardada para este destino. Si no hay ninguna, solo puede usar la de Brew con el mismo servidor, puerto y usuario y con TLS.',
+    fleet_cmd_server:'Servidor (dirección IP o nombre DNS)',fleet_cmd_pass_ph:'Clave de Brew solo para la misma conexión TLS',fleet_cmd_save:'Guardar y reiniciar',fleet_need_host:'Introduce el servidor.',
     fleet_restarting:'Canal de control guardado: la estación se reinicia y se conecta con Fleet Control activado.',
     roam_dbm_hint:'En la radio (término de potencia 0): sin acceso por debajo de {fail} dBm, celda abandonable por debajo de {fast} dBm, mejorable por debajo de {slow} dBm (cláusula 18.3.4.5; Docs/cell-reselection.md).',
     roam_help_fast_th:'FAST_RESELECT_THRESHOLD (cláusula 18.5.4): por debajo (C1 en dB sobre el nivel de acceso) la celda servidora es «abandonable» y la radio pasa a una vecina mejor en la histéresis rápida, también durante una llamada. 0-30 dB en pasos de 2; por defecto 10.',
@@ -11027,6 +11089,17 @@ const LANGS={
   },
 // Portuguese (Portugal) and French translations by Gustavo Encarnação — CS7ATL.
   pt:{
+    "fc_mode": "Modo de ligação",
+    "fc_auto": "Automático · Core Brew",
+    "fc_manual": "Manual",
+    "fc_account": "Utilizador Brew · {login}",
+    "fc_no_core": "Para usar o modo automático, selecione uma rede principal com servidor Brew, TLS e credenciais válidas.",
+    "fc_waiting": "A aguardar que o Core Brew selecionado anuncie suporte para a gestão de frota.",
+    "fc_follows": "O canal usa o servidor e as credenciais da rede principal. Se mudar de rede, o novo Core assume as mesmas permissões.",
+    "fc_grant": "Ao guardar, a estação reinicia e autoriza o servidor a alterar a configuração, reiniciar a estação e instalar atualizações.",
+    "fc_bad_port": "Indique uma porta entre 1 e 65535.",
+    "fc_password": "Introduza a palavra-passe desta ligação manual.",
+    "fc_suspended": "Suspensa. A gestão remota será retomada quando um Core Brew compatível se ligar. Desative esta opção para retirar a autorização.",
     sys_clock:'Relógio da CPU',sys_clock_val:'{n} MHz (máximo {m} MHz)',sys_power:'Alimentação',sys_th_ok:'OK: sem subtensão nem limitação desde o arranque',sys_th_now:'agora: {l}',sys_th_past:'desde o arranque: {l}',sys_th_uv:'subtensão',sys_th_cap:'frequência limitada',sys_th_thr:'desempenho limitado',sys_th_hot:'limite de temperatura',
     "presence_notice_title": "A verificação de presença está ativa. Desative-a, por favor.", "presence_notice_body": "Esta estação envia um D-LOCATION UPDATE COMMAND a cada rádio que permaneça em silêncio durante {secs} s. Em cada verificação, alguns rádios indicam uma breve perda de sinal ou voltam a registar-se. Se a autenticação estiver ativa, a verificação também pode desencadear uma nova autenticação. Recomendamos vivamente que desative a verificação de presença.", "presence_notice_off": "Desligar agora (recomendado)", "presence_notice_keep": "Manter ligada", "presence_notice_ack": "Compreendo que a verificação de presença pode causar erros. Se ocorrerem erros, a primeira medida que tomarei será desativá-la.", "presence_notice_done_title": "Verificação de presença desligada", "presence_notice_done": "A verificação de presença está agora desligada em todas as células (verificado na estação em funcionamento).", "presence_notice_still": "A verificação de presença continua ativa. O intervalo em uso é de {run} s e o intervalo guardado é de {cfg} s. Defina o intervalo como 0 na página Infraestrutura.", "presence_notice_gone": "Com a verificação de presença desativada, um rádio que perca a ligação sem se desregistar continua ativo nesta estação até à próxima verificação do registo periódico (a cada {period}). Nessa altura, a estação desregista-o.", "presence_notice_gone_never": "Com a verificação de presença desativada, um rádio que perca a ligação sem se desregistar continua ativo nesta estação porque a verificação do registo periódico também está desativada (periodic_registration_secs = 0).", "presence_period_h": "{n} h", "presence_period_min": "{n} min",
     "ui_language":"Idioma",
@@ -12510,7 +12583,7 @@ const LANGS={
     "sys_lang_browser": "Idioma do navegador (sem predefinição)",
     "sys_lang_confirm": "Definir {lang} como idioma predefinido da estação? O serviço FlowStation vai reiniciar e a estação ficará cerca de 20 s fora do ar.",
     "fleet_off_title": "Desativar a Gestão de frota?",
-    "fleet_off_body1": "A Gestão de frota será desativada. Até a voltar a ativar aqui, o servidor Brew deixará de poder gerir esta estação base à distância, incluindo atualizações, reinícios, manutenção e alterações à configuração.",
+    "fleet_off_body1": "O servidor Brew deixará de poder gerir a frota nesta estação. O canal de controlo continua disponível para outros comandos remotos, incluindo o reinício. Para bloquear todos os comandos, desligue também o canal em Comando e controlo remotos.",
     "fleet_off_body2": "Tem a certeza? O administrador do sistema e os gestores de frota serão notificados. A desativação ficará no registo de alterações do servidor Brew.",
     "fleet_off_understood": "Compreendi",
     "fleet_off_yes": "Sim, desativar",
@@ -12760,7 +12833,7 @@ const LANGS={
     "roam_need_id_carrier": "O identificador da célula e a portadora são obrigatórios.",
     "roam_need_la": "A célula principal precisa de uma área de localização.",
     "roam_unsaved": "Há alterações por guardar.",
-    "roam_confirm_save": "Guardar as definições de roaming? As alterações são aplicadas de imediato. A estação só reinicia se alguma delas não puder ser aplicada em funcionamento.",
+    "roam_confirm_save": "Guardar as definições de infraestrutura? As alterações são aplicadas de imediato. A estação só reinicia se alguma delas não puder ser aplicada em funcionamento.",
     "roam_brew_off": "O Brew não está configurado. O roaming entre estações está desativado, mas as células desta estação continuam a funcionar.",
     "roam_link_up": "ligado",
     "roam_link_down": "sem ligação",
@@ -12783,9 +12856,9 @@ const LANGS={
     "fleet_off": "desativada",
     "fleet_not_connected": "canal de controlo sem ligação",
     "fleet_cmd_title": "Canal de controlo da gestão de frota",
-    "fleet_cmd_help": "A gestão de frota usa o canal de controlo para comunicar com o servidor Brew. Este canal ainda não está configurado. Introduza o endereço do servidor. O nome de utilizador é o do Brew. Deixe o campo da palavra-passe em branco para usar a do Brew. Ao guardar, o serviço reinicia.",
+    "fleet_cmd_help": "Indique os dados do servidor de controlo. Deixe a palavra-passe em branco para manter a que está guardada para este destino. Se ainda não houver nenhuma, só pode usar a do Brew com o mesmo servidor, porta e utilizador, com TLS.",
     "fleet_cmd_server": "Servidor (endereço IP ou nome DNS)",
-    "fleet_cmd_pass_ph": "Em branco para usar a palavra-passe do Brew",
+    "fleet_cmd_pass_ph": "Palavra-passe manual",
     "fleet_cmd_save": "Guardar e reiniciar",
     "fleet_need_host": "Introduza o endereço do servidor.",
     "fleet_restarting": "As definições do canal de controlo foram guardadas. A estação vai reiniciar e estabelecer a ligação com a gestão de frota ativada.",
@@ -12799,13 +12872,13 @@ const LANGS={
     "cfg_presence_ph": "0 = desativada",
     "roam_tel_title": "Telemetria",
     "roam_cmd_title": "Comando e controlo remotos",
-    "roam_telemetry_help": "Na secção [telemetry], configure o envio em tempo real do estado da estação (rádios, chamadas, células e posição) por WebSocket para um servidor de telemetria, por exemplo, um servidor Brew que apresente a estação no mapa. Com o envio desativado, os valores ficam guardados, mas a estação não estabelece a ligação. Ao guardar, a estação reinicia.",
-    "roam_command_help": "O canal de controlo liga a estação a um servidor por WebSocket. Para autorizar a gestão remota pelo servidor, ative também a gestão de frota. Se desligar o canal, a gestão de frota é desativada e as definições da ligação ficam guardadas.",
+    "roam_telemetry_help": "A estação envia por WebSocket dados em tempo real sobre rádios, chamadas, células e posição. O servidor de telemetria pode usar estes dados para mostrar a estação num mapa. Ao desativar o envio, a estação mantém as definições. Ao guardar, só reinicia se necessário.",
+    "roam_command_help": "Este canal permite ao servidor enviar comandos remotos, incluindo SDS, DGNA e reinícios. A gestão de frota exige autorização adicional. Ao desligar o canal, desativa também a gestão de frota e mantém as definições da ligação.",
     "roam_link_on": "Ligar",
     "roam_link_host": "Servidor (host)",
     "roam_link_tls": "TLS (wss://)",
     "roam_link_user": "Nome de utilizador",
-    "roam_link_pass_saved": "Guardada (deixe em branco para manter)",
+    "roam_link_pass_saved": "Deixe vazio para manter",
     "roam_link_ca_field": "Certificado da CA (opcional)",
     "roam_link_ca_tls": "O certificado da CA em «{what}» requer TLS. Ative o TLS ou limpe o campo do certificado da CA.",
     "roam_link_need_host": "Para ativar «{what}», indique o servidor (host).",
@@ -14238,7 +14311,11 @@ function applyLang(){
     renderAsteriskStatus,renderDetectedTelegramChats,
     lstRenderRoster,lstRenderScan,lstRenderActivity,lstRenderSdsInbox,
     refreshProfileSelectTranslations,
-    ()=>{if(roamData)roamRenderBrew();renderFleetBadge();renderMaintBanner();},
+    ()=>{
+      if(roamData){roamRenderBrew();roamCmdMode();roamLinkState('tel');}
+      if(document.getElementById('fleet-cmd-modal').classList.contains('open'))fleetCmdMode();
+      renderFleetBadge();renderMaintBanner();
+    },
     ()=>{if(btsInfoCache)renderBtsInfo(btsInfoCache);},
     ()=>{if(cellsCache)renderCells(cellsCache.cells,cellsCache.siteLinked);},
     ()=>{if(rfCellsCache)renderRfCells(rfCellsCache.cells,rfCellsCache.siteLinked);},
@@ -22773,9 +22850,9 @@ function roamRenderBrew(){
 /* ── Fleet Control (Docs/fleet-control.md): switch, control channel dialog, sidebar field ── */
 let fleetState=null;
 function fleetRow(){
-  const f=(roamData&&roamData.fleet_control)||fleetState;if(!f||!f.offered)return '';
-  return '<label class="roam-fleet"><span class="rf-text"><b>'+escHtml(t('fleet_key'))+'</b><span class="rf-sub">'+escHtml(t('fleet_desc'))+'</span></span>'+
-    '<span class="sw"><input type="checkbox" id="rm-fleet-on"'+(f.enabled?' checked':'')+' onchange="fleetToggle(this.checked)"><i></i></span></label>';
+  const f=fleetProfile();if(!f.offered&&!f.enabled&&!f.suspended)return '';
+  return '<label class="roam-fleet"><span class="rf-text"><b>'+escHtml(t('fleet_key'))+'</b><span class="rf-sub">'+escHtml(t(f.suspended?'fc_suspended':'fleet_desc'))+'</span></span>'+
+    '<span class="sw"><input type="checkbox" id="rm-fleet-on"'+(f.enabled||f.suspended?' checked':'')+' onchange="fleetToggle(this.checked)"><i></i></span></label>';
 }
 async function fleetPost(body){
   const r=await fetch('/api/fleet-control',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -22799,29 +22876,73 @@ async function fleetToggle(on){
   await refreshFleetControl();
   if(roamData&&fleetState)roamData.fleet_control=fleetState;
 }
-function fleetCmdOpen(){
-  const f=(roamData&&roamData.fleet_control)||fleetState||{};
-  // The server address is never pre-filled (Sebastian); the user is the Brew login.
-  document.getElementById('fc-host').value='';
-  document.getElementById('fc-port').value='443';
-  document.getElementById('fc-tls').checked=true;
-  document.getElementById('fc-user').value=f.brew_login||'';
-  document.getElementById('fc-pass').value='';
-  setText('fc-msg','');
-  document.getElementById('fleet-cmd-modal').classList.add('open');
-  setTimeout(()=>document.getElementById('fc-host').focus(),30);
+function fleetProfile(){
+  return (roamData&&roamData.fleet_control)||fleetState||{};
 }
-function fleetCmdClose(){document.getElementById('fleet-cmd-modal').classList.remove('open');}
+function fleetError(msg){
+  if(msg.startsWith('command.password'))return t('fc_password');
+  if(msg.startsWith('command: automatic mode needs')||msg.startsWith('command: no compatible'))return t('fc_no_core');
+  return msg;
+}
+// Only the station resolves the login. Never copy a Core address or a password into the manual form.
+function showCoreMode(prefix,active){
+  const mode=document.getElementById(prefix+'-mode');
+  const preview=document.getElementById(prefix+'-preview');
+  const auto=mode.value==='auto', f=fleetProfile(), target=f.automatic_target;
+  mode.disabled=!active;
+  mode.querySelector('[value="auto"]').disabled=!target;
+  document.getElementById(prefix+'-manual').hidden=auto;
+  preview.hidden=!auto&&!!target;
+  preview.replaceChildren();
+  if(auto&&target){
+    const host=target.host.includes(':')?'['+target.host+']':target.host;
+    const url=document.createElement('strong');
+    url.textContent='wss://'+host+':'+target.port+'/';
+    preview.append(url,document.createTextNode(t('fc_account',{login:f.brew_login})));
+  }
+  if(!preview.hidden){
+    const messages=!target?['fc_no_core']:target.available?['fc_follows']:['fc_waiting','fc_follows'];
+    for(const key of messages){
+      const help=document.createElement('div');help.className='help-text';
+      help.textContent=t(key);preview.append(help);
+    }
+  }
+}
+function fleetCmdMode(){
+  setText('fc-msg','');
+  showCoreMode('fc',true);
+}
+function fleetCmdOpen(){
+  const f=fleetProfile(), saved=roamData&&roamData.command;
+  document.getElementById('fc-mode').value=f.automatic_target&&(!saved||saved.automatic||!saved.host)?'auto':'manual';
+  document.getElementById('fc-host').value=saved?.host||'';
+  document.getElementById('fc-port').value=saved?.port||443;
+  document.getElementById('fc-tls').checked=saved?.host?!!saved.use_tls:true;
+  document.getElementById('fc-user').value=saved?.username||f.brew_login||'';
+  document.getElementById('fc-pass').value='';
+  document.getElementById('fc-pass').placeholder=t(saved?.password_set?'roam_link_pass_saved':'fleet_cmd_pass_ph');
+  fleetCmdMode();
+  document.getElementById('fleet-cmd-modal').classList.add('open');
+  document.getElementById('fc-mode').focus();
+}
+function fleetCmdClose(){
+  document.getElementById('fc-pass').value='';
+  document.getElementById('fleet-cmd-modal').classList.remove('open');
+  document.getElementById('rm-fleet-on')?.focus();
+}
 async function fleetCmdSave(){
   const v=id=>document.getElementById(id).value.trim();
-  if(!v('fc-host')){setText('fc-msg',t('fleet_need_host'));return;}
-  const port=parseInt(v('fc-port')||'443',10);
-  const body={enabled:true,command:{host:v('fc-host'),port:port,use_tls:document.getElementById('fc-tls').checked,username:v('fc-user'),password:document.getElementById('fc-pass').value}};
+  const automatic=v('fc-mode')==='auto';
+  if(automatic&&!fleetProfile().automatic_target){setText('fc-msg',t('fc_no_core'));return;}
+  if(!automatic&&!v('fc-host')){setText('fc-msg',t('fleet_need_host'));return;}
+  const port=Number(v('fc-port')||'443');
+  if(!automatic&&(!Number.isInteger(port)||port<1||port>65535)){setText('fc-msg',t('fc_bad_port'));return;}
+  const body={enabled:true,command:automatic?{automatic:true}:{host:v('fc-host'),port,use_tls:document.getElementById('fc-tls').checked,username:v('fc-user'),password:document.getElementById('fc-pass').value}};
   const btn=document.getElementById('fc-save');btn.disabled=true;
   try{
     await fleetPost(body);
     fleetCmdClose();setText('roam-msg',t('fleet_restarting'));
-  }catch(e){setText('fc-msg',String(e.message||e));}
+  }catch(e){setText('fc-msg',fleetError(String(e.message||e)));}
   finally{btn.disabled=false;}
 }
 async function refreshFleetControl(){
@@ -22837,6 +22958,15 @@ async function refreshFleetControl(){
   }catch{return;}
   renderFleetBadge();
   renderMaintBanner();
+  if(roamData&&fleetState&&Object.hasOwn(fleetState,'offered')){
+    const old=roamData.fleet_control;
+    roamData.fleet_control=fleetState;
+    if(old?.offered!==fleetState.offered||old?.enabled!==fleetState.enabled||old?.suspended!==fleetState.suspended)roamRenderBrew();
+    if(JSON.stringify(old?.automatic_target)!==JSON.stringify(fleetState.automatic_target)||old?.brew_login!==fleetState.brew_login){
+      roamCmdMode();
+      if(document.getElementById('fleet-cmd-modal').classList.contains('open'))fleetCmdMode();
+    }
+  }
 }
 function renderMaintBanner(){
   const b=document.getElementById('maint-banner');if(!b)return;
@@ -22856,7 +22986,7 @@ function renderMaintBanner(){
 function renderFleetBadge(){
   // Sidebar under Health: only when the server supports Fleet Control; green on, red off.
   const b=document.getElementById('fleet-badge'),l=document.getElementById('fleet-badge-label');if(!b||!l)return;
-  const f=fleetState;if(!f||!f.offered){b.style.display='none';return;}
+  const f=fleetState;if(!f||!f.offered||f.suspended){b.style.display='none';return;}
   l.textContent=t(f.enabled?'fleet_on':'fleet_off');
   l.style.color=f.enabled?'#3fb950':'var(--danger)';
   b.style.display='flex';
@@ -23300,6 +23430,8 @@ function roamRenderLinks(){
     vcSet('rm-'+p+'-ca',l&&l.ca_cert?l.ca_cert:'');
     roamLinkState(p);
   });
+  vcSet('rm-cmd-mode',(roamData.command?.automatic||(!roamData.command&&fleetProfile().automatic_target))?'auto':'manual');
+  roamCmdMode();
   const l=roamData.telemetry;
   vcSet('rm-tel-site',l?l.site_name:'');
   // Not configured yet: start from Vienna. Configured without a position: leave it empty.
@@ -23310,7 +23442,14 @@ function roamRenderLinks(){
 async function roamCmdToggle(box){
   const was=!!(roamData&&roamData.command&&roamData.command.enabled);
   if(!box.checked&&was&&!await confirmTwice(t('cmd_off_title'),t('cmd_off_body1'),t('cmd_off_body2')))box.checked=true;
-  roamLinkState('cmd');
+  roamCmdMode();
+}
+function roamCmdMode(){
+  const on=document.getElementById('rm-cmd-on').checked;
+  showCoreMode('rm-cmd',on);
+  const auto=document.getElementById('rm-cmd-mode').value==='auto';
+  document.querySelectorAll('#rm-cmd-manual input').forEach(el=>el.disabled=!on||auto);
+  setText('rm-cmd-state',t(on?(auto?'fc_auto':'fc_manual'):'roam_mn_off'));
 }
 function roamLinkState(p){
   const on=!!(document.getElementById('rm-'+p+'-on')||{}).checked;
@@ -23318,6 +23457,9 @@ function roamLinkState(p){
 }
 function roamLinkBody(p,withPos){
   const val=id=>((document.getElementById(id)||{}).value||'');
+  if(p==='cmd'&&val('rm-cmd-mode')==='auto'){
+    return {enabled:document.getElementById('rm-cmd-on').checked,automatic:true};
+  }
   const port=parseInt(val('rm-'+p+'-port'),10);
   const b={
     enabled:!!(document.getElementById('rm-'+p+'-on')||{}).checked,
@@ -23335,6 +23477,7 @@ function roamLinkBody(p,withPos){
   return b;
 }
 function roamLinkCheck(b,title){
+  if(b.automatic)return b.enabled&&!fleetProfile().automatic_target&&!(roamData.command?.automatic&&roamData.command.enabled)?t('fc_no_core'):'';
   if(b.enabled&&!b.host)return t('roam_link_need_host',{what:title});
   if(b.ca_cert&&!b.use_tls)return t('roam_link_ca_tls',{what:title});
   if(b.latitude!==undefined&&(Number.isNaN(b.latitude)||Number.isNaN(b.longitude)||(b.latitude==null)!==(b.longitude==null)))return t('roam_tel_need_pos');
@@ -23366,9 +23509,21 @@ async function roamSave(extra){
   // server logs it (admins and fleet managers see it) before the channel goes away.
   {const f=(roamData&&roamData.fleet_control)||fleetState;
    if(roamData.command&&roamData.command.enabled&&!body.command.enabled&&f&&f.enabled){try{await fleetPost({enabled:false});await new Promise(r=>setTimeout(r,1500));}catch(e){}}}
+  // An unrelated save must not overwrite an existing automatic link, including a suspended one.
+  if(body.command?.automatic&&roamData.command?.automatic&&body.command.enabled===roamData.command.enabled)delete body.command;
   try{
     const r=await fetch('/api/roaming',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    setText('roam-msg',await r.text());
+    const message=await r.text();
+    if(r.ok&&body.command){
+      const {password,...saved}=body.command;
+      const previous=roamData.command;
+      roamData.command={...previous,...saved,automatic:!!saved.automatic,
+        password_set:saved.automatic?!!previous?.password_set:!!saved.username&&!!(password||previous?.password_set)};
+      const field=document.getElementById('rm-cmd-pass');
+      field.value='';
+      field.placeholder=roamData.command.password_set?t('roam_link_pass_saved'):'';
+    }
+    setText('roam-msg',r.ok?message:fleetError(message));
     return r.ok;
   }catch(e){setText('roam-msg',String(e));return false;}
 }
@@ -26219,6 +26374,25 @@ mod tests {
             }
             out.insert(key, text(&mut i));
         }
+    }
+
+    #[test]
+    fn portuguese_dashboard_covers_english_texts_and_placeholders() {
+        let (en, pt) = (lang_table("en"), lang_table("pt"));
+        let placeholders = |s: &str| {
+            let mut vars: Vec<_> = s.split('{').skip(1)
+                .filter_map(|part| part.split_once('}'))
+                .map(|(key, _)| key.to_owned())
+                .filter(|key| !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .collect();
+            vars.sort();
+            vars
+        };
+        for (k, v) in en {
+            assert!(pt.get(&k).is_some_and(|s| !s.trim().is_empty()), "missing Portuguese text for {k}");
+            assert_eq!(placeholders(&v), placeholders(&pt[&k]), "Portuguese placeholders of {k}");
+        }
+        assert!(H.contains("escHtml(t('fleet_key'))"));
     }
 
     /// Sebastian 2026-12-15: the German dashboard was half English (1232 of 2187 texts fell back).

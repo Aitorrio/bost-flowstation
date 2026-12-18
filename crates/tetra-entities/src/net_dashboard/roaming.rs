@@ -432,6 +432,9 @@ fn link_section_json(table: &Table, key: &str) -> JsonValue {
         "username": s("username"),
         "password_set": t.get("password").and_then(|v| v.as_str()).is_some_and(|p| !p.is_empty()),
     });
+    if key == "command" {
+        out["automatic"] = json!(t.get("automatic").and_then(|v| v.as_bool()).unwrap_or(false));
+    }
     if key == "telemetry" {
         out["site_name"] = json!(s("site_name"));
         out["latitude"] = json!(f("latitude"));
@@ -453,6 +456,23 @@ pub(crate) fn apply_link_section(table: &mut Table, key: &str, v: &JsonValue) ->
         None | Some(JsonValue::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| format!("{key}.enabled must be true or false"))?,
     };
+    if key == "command" {
+        let automatic = obj.get("automatic").map(|v| v.as_bool().ok_or("command.automatic must be true or false")).transpose()?.unwrap_or(false);
+        if automatic || (!enabled && !obj.contains_key("host")) {
+            if obj.keys().any(|k| !matches!(k.as_str(), "enabled" | "automatic")) {
+                return Err("command: mode changes cannot override manual settings".into());
+            }
+            if enabled {
+                let section = table_mut(table, key)?;
+                section.remove("enabled");
+                section.insert("automatic".into(), TomlValue::Boolean(true));
+            } else if let Some(section) = table.get_mut(key).and_then(|v| v.as_table_mut()) {
+                section.insert("enabled".into(), TomlValue::Boolean(false));
+                section.remove("fleet_control");
+            }
+            return Ok(());
+        }
+    }
     let text = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or_default().to_string();
     let host = text("host");
     if host.contains(char::is_whitespace) {
@@ -485,6 +505,23 @@ pub(crate) fn apply_link_section(table: &mut Table, key: &str, v: &JsonValue) ->
     let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or_default().to_string();
 
     let section = table_mut(table, key)?;
+    if key == "command" {
+        // A saved secret belongs only to its original manual destination and trust settings.
+        if !username.is_empty() && password.is_empty() && section.contains_key("password") {
+            let saved = |k: &str| section.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+            if saved("host") != host || saved("username") != username
+                || section.get("port").and_then(|v| v.as_integer()) != Some(port)
+                || section.get("use_tls").and_then(|v| v.as_bool()).unwrap_or(false) != use_tls
+                || ca_cert.as_deref().is_some_and(|p| p != saved("ca_cert"))
+            {
+                return Err("command.password: enter a password for this manual destination".into());
+            }
+        }
+        section.remove("automatic");
+        if !enabled {
+            section.remove("fleet_control");
+        }
+    }
     if enabled {
         section.remove("enabled");
     } else {
@@ -790,6 +827,13 @@ pub fn apply_roaming(original: &str, body: &JsonValue) -> Result<String, String>
     collapse_single_network(&mut table);
     let text = super::profiles::render_keeping_comments(original, &table)?;
     let mut cfg = parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
+    // Refuse an unavailable new selection, but keep a previously chosen mode
+    // suspended when the operator changes to an incompatible network.
+    if obj.get("command").is_some_and(|cmd| {
+        cmd.get("automatic").and_then(|v| v.as_bool()) == Some(true) && cmd.get("enabled").and_then(|v| v.as_bool()) != Some(false)
+    }) && cfg.control.is_none() {
+        return Err("command: automatic mode needs a primary Brew login with TLS".into());
+    }
     cfg.validate().map_err(|e| format!("resulting config is invalid: {e}"))?;
     // What the cells will broadcast: own list plus siblings must still fit and stay unique.
     cfg.add_sibling_neighbours();
@@ -1430,6 +1474,32 @@ main_carrier = 1525
     }
 
     #[test]
+    fn automatic_command_preserves_manual_settings_and_never_uses_them_as_fallback() {
+        let base = BASE.replace("tls = false", "tls = true");
+        let manual = json!({"command":{"enabled":true,"host":"manual.example","port":9443,"username":"u","password":"manual-secret"}});
+        let auto = json!({"command":{"enabled":true,"automatic":true}});
+        let original = apply_roaming(&base, &manual).unwrap();
+        let text = apply_roaming(&original, &auto).unwrap();
+        let c = parsing::from_toml_str(&text).unwrap().control.unwrap();
+        assert_eq!((c.host.as_str(), c.port, c.use_tls), ("brew.example", 3000, true));
+        assert!(c.automatic && !c.fleet_control);
+        let s = roaming_json(write(&text).str(), None).unwrap();
+        assert_eq!(s["command"]["automatic"], true);
+        assert_eq!(s["command"]["host"], "manual.example");
+        assert!(!s.to_string().contains("manual-secret"));
+        let off = apply_roaming(&text, &json!({"command":{"enabled":false}})).unwrap();
+        assert!(parsing::from_toml_str(&off).unwrap().control.is_none());
+        let mut back = manual;
+        back["command"]["password"] = json!("");
+        let back = apply_roaming(&off, &back).unwrap();
+        let c = parsing::from_toml_str(&back).unwrap().control.unwrap();
+        assert!(!c.automatic && c.host == "manual.example" && c.credentials.unwrap().1.as_ref() == "manual-secret");
+        assert!(apply_roaming(BASE, &auto).is_err());
+        assert!(apply_roaming(&base, &json!({"command":{"automatic":true,"host":"bad.example"}})).is_err());
+        assert!(apply_roaming(&base, &json!({"command":{"automatic":"true"}})).is_err());
+    }
+
+    #[test]
     fn telemetry_and_command_are_saved_switched_and_read_back_without_password() {
         // Nothing configured: both null.
         let f = write(BASE);
@@ -1450,7 +1520,7 @@ main_carrier = 1525
         assert_eq!(t.site_location, Some((48.2082, 16.3738)));
         let c = cfg.control.as_ref().expect("command on");
         assert_eq!((c.host.as_str(), c.port, c.use_tls), ("control.example", 8443, false));
-        assert_eq!(c.credentials, Some(("1000002".into(), "ctl-secret".into())));
+        assert_eq!(c.credentials.as_ref().map(|(u, p)| (u.as_str(), p.as_ref())), Some(("1000002", "ctl-secret")));
 
         // The page's GET shows the values but never a password.
         let f = write(&text);
@@ -1480,7 +1550,7 @@ main_carrier = 1525
         let on = json!({"command": {"enabled": true, "host": "control.example", "port": 8443, "use_tls": false, "username": "1000002", "password": ""}});
         let text = apply_roaming(&text, &on).unwrap();
         let cfg = parsing::from_toml_str(&text).unwrap();
-        assert_eq!(cfg.control.unwrap().credentials, Some(("1000002".into(), "ctl-secret".into())));
+        assert_eq!(cfg.control.unwrap().credentials.unwrap().1.as_ref(), "ctl-secret");
 
         // No login and no position; off with nothing filled in removes the section.
         let plain = json!({
