@@ -421,7 +421,7 @@ const FLEET_KEYS: &[&str] = &["cells_add", "cells_remove", "brew", "ota", "net_i
 ///   server's config editor and the Home Mode Display / ISSI whitelist cards send only what
 ///   changed), applied last. Keys and passwords are refused here.
 ///
-/// An empty password keeps the saved one. A key this station does not know is refused, so an
+/// An empty Brew password keeps the saved one for the same login. An unknown key is refused, so an
 /// older station never drops part of a change silently.
 pub fn apply_changes(original: &str, changes: &JsonValue) -> Result<String, String> {
     let obj = changes.as_object().ok_or("changes must be a JSON object")?;
@@ -496,7 +496,24 @@ pub fn apply_changes(original: &str, changes: &JsonValue) -> Result<String, Stri
 
     if let Some(list) = obj.get("raw").filter(|r| !r.is_null()) {
         let mut table: Table = toml::from_str(&text).map_err(|e| format!("config does not parse: {e}"))?;
+        let before = table.clone();
         apply_raw(&mut table, list)?;
+        // Raw patches are applied after the typed forms. They must not redirect
+        // a saved login (including a password supplied in the same request).
+        for (name, next) in roaming::brew_links(&table) {
+            if let Some((_, saved)) = roaming::brew_links(&before).find(|(old, _)| *old == name) {
+                if saved.get("password").and_then(TomlValue::as_str).is_some_and(|p| !p.is_empty()) {
+                    roaming::check_brew_destination(saved, next)?;
+                }
+            }
+        }
+        if let (Some(saved), Some(next)) = (before.get("command"), table.get("command")) {
+            if saved.get("password").is_some()
+                && ["host", "port", "use_tls", "ca_cert", "username"].iter().any(|k| saved.get(*k) != next.get(*k))
+            {
+                return Err("command.password: enter a password for this manual destination".into());
+            }
+        }
         text = crate::net_dashboard::profiles::render_keeping_comments(&text, &table)?;
     }
 
@@ -842,7 +859,7 @@ fleet_control = true
         assert!(commented.contains("# Home server") && commented.contains("# My notes"), "fixture");
         // The server: a page field (brew), a cell value and a single value of the file.
         let changes = json!({
-            "brew": {"host": "other.example.org", "port": 443, "tls": true, "username": 1000002, "password": ""},
+            "brew": {"host": "other.example.org", "port": 443, "tls": true, "username": 1000002, "password": "other"},
             "cells": [{"id": 0, "colour_code": 5}],
             "raw": [{"path": ["cell_info", "location_area"], "value": 7}],
         });
@@ -912,13 +929,30 @@ fleet_control = true
     }
 
     #[test]
-    fn brew_link_keeps_the_password_when_empty() {
-        let t = apply_changes(BASE, &json!({"brew": {"host": "other.example.org", "port": 8443, "tls": true, "username": 1000009, "password": ""}})).unwrap();
+    fn brew_link_keeps_the_password_when_empty_for_the_same_login() {
+        let t = apply_changes(BASE, &json!({"brew": {"host": "brew.example.org", "port": 443, "tls": true, "username": 1000002, "password": ""}})).unwrap();
         let table: Table = toml::from_str(&t).unwrap();
         let b = table["brew"].as_table().unwrap();
-        assert_eq!(b["host"].as_str(), Some("other.example.org"));
-        assert_eq!(b["username"].as_integer(), Some(1000009));
+        assert_eq!(b["host"].as_str(), Some("brew.example.org"));
+        assert_eq!(b["username"].as_integer(), Some(1000002));
         assert_eq!(b["password"].as_str(), Some("topsecret"));
+    }
+
+    #[test]
+    fn automatic_control_rejects_redirecting_a_saved_login() {
+        let auto = BASE.replace("[command]", "[command]\nautomatic = true");
+        let brew = json!({"host":"brew.example.org", "port":443, "tls":true, "username":1000002, "password":""});
+        for (key, value) in [("host", json!("other.example.org")), ("port", json!(8443)), ("tls", json!(false)), ("username", json!(7))] {
+            let mut changed = brew.clone();
+            changed[key] = value.clone();
+            assert!(apply_changes(&auto, &json!({"brew":changed})).unwrap_err().contains("brew.password"));
+            let raw = json!([{"path":["brew",key],"value":value}]);
+            assert!(apply_changes(&auto, &json!({"raw":raw})).unwrap_err().contains("brew.password"));
+            changed["password"] = json!("new-login");
+            assert!(apply_changes(&auto, &json!({"brew":changed})).is_ok());
+        }
+        let raw = json!([{"path":["command","host"],"value":"elsewhere.example.org"}]);
+        assert!(apply_changes(&auto, &json!({"raw":raw})).unwrap_err().contains("command.password"));
     }
 
     #[test]

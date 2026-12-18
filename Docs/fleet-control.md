@@ -71,6 +71,11 @@ No Brew credentials are copied to this section or returned to the dashboard.
 Saved manual values stay in the file and are ignored while automatic mode is
 selected. An unavailable Core suspends the channel until it becomes available.
 
+Selecting a saved Brew profile uses that profile's own login. When editing a
+profile or a network, re-enter its password if the host, port, TLS setting
+or username changes. This also applies before automatic mode is turned on,
+so a hidden password cannot be silently carried over to a different Core.
+
 ### Manual
 
 Existing manual configurations keep their settings. For a new manual channel
@@ -273,8 +278,10 @@ server still requires a cell for every network.
   `cells_add`, `cells_remove`, `brew`, `ota`, `net_info`, `raw`. `raw`:
   `[{path, value?, remove?}]`, single values of the file (the server's config
   editor, Home Mode Display and ISSI whitelist cards), applied last; paths
-  through a password or key name and `***` values are refused. An empty password
-  keeps the old one; a new carrier moves the cell's SoapySDR frequencies. On
+  through a password or key name and `***` values are refused. An empty Brew
+  password keeps the old one only for the same destination and user. Use the
+  typed fields with a password to change a stored login's destination. A new
+  carrier moves the cell's SoapySDR frequencies. On
   `ok` the station saves `<config>.fleet-backup`, writes
   `<config>.fleet-pending.json` (old/new hash, window, who, when), writes the
   new config and restarts 3 s later.

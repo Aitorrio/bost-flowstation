@@ -229,9 +229,31 @@ fn apply_reregister(table: &mut Table, list: &JsonValue) -> Result<(), String> {
     Ok(())
 }
 
+/// Include secondary links: any of them may later become the automatic control peer.
+pub(crate) fn brew_links(root: &Table) -> impl Iterator<Item = (Option<&str>, &Table)> {
+    let classic = root.get("brew").and_then(TomlValue::as_table).map(|b| (None, b));
+    let networks = root.get("networks").and_then(TomlValue::as_table).into_iter().flatten();
+    classic.into_iter().chain(networks.filter_map(|(name, network)| {
+        Some((Some(name.as_str()), network.get("brew")?.as_table()?))
+    }))
+}
+
+/// Never carry a hidden Brew password to a new login. Automatic control uses
+/// Basic over TLS, even if the primary Brew session itself uses Digest.
+pub(crate) fn check_brew_destination(saved: &Table, next: &Table) -> Result<(), String> {
+    let port = |b: &Table| b.get("port").and_then(TomlValue::as_integer).unwrap_or(443);
+    let tls = |b: &Table| b.get("tls").and_then(TomlValue::as_bool).unwrap_or(false);
+    if saved.get("host") != next.get("host") || port(saved) != port(next)
+        || tls(saved) != tls(next) || saved.get("username") != next.get("username")
+    {
+        return Err("brew.password: re-enter the password after changing the server, port, TLS or username".into());
+    }
+    Ok(())
+}
+
 /// A network's own Brew server from the page (`"brew": {"host", "port", "tls", "username",
 /// "password"}`) as `[networks.<name>.brew]`. Keys the page does not edit stay as they are; an
-/// empty password keeps the saved one.
+/// empty password keeps the saved one for an unchanged destination.
 fn apply_network_brew(entry: &mut Table, b: &JsonValue, name: &str) -> Result<(), String> {
     if entry.contains_key("via") {
         return Err(format!("networks.{name}: give either its own Brew server or via, not both"));
@@ -241,7 +263,7 @@ fn apply_network_brew(entry: &mut Table, b: &JsonValue, name: &str) -> Result<()
 
 /// A Brew link (`{"host", "port", "tls", "username", "password"}`) as the `brew` table of `entry`
 /// (a network entry, or the root for the classic `[brew]`). Keys not given here stay as they are;
-/// an empty password keeps the saved one. `what` names it in errors.
+/// an empty password keeps the saved one for the same login. `what` names it in errors.
 pub(crate) fn apply_brew_link(entry: &mut Table, b: &JsonValue, what: &str) -> Result<(), String> {
     let what = what.to_string();
     let obj = b.as_object().ok_or_else(|| format!("{what} must be an object"))?;
@@ -260,16 +282,20 @@ pub(crate) fn apply_brew_link(entry: &mut Table, b: &JsonValue, what: &str) -> R
     let username = int_in(obj.get("username").unwrap_or(&JsonValue::Null), &format!("{what}.username"), 0, u32::MAX as i64)?;
     let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or_default();
     let brew = table_mut(entry, "brew")?;
-    if password.is_empty() && !brew.get("password").is_some_and(|p| p.is_str()) {
-        return Err(format!("{what}.password is required"));
-    }
-    brew.insert("host".into(), TomlValue::String(host.to_string()));
-    brew.insert("port".into(), TomlValue::Integer(port));
-    brew.insert("tls".into(), TomlValue::Boolean(tls));
-    brew.insert("username".into(), TomlValue::Integer(username));
-    if !password.is_empty() {
+    let mut next = Table::new();
+    next.insert("host".into(), TomlValue::String(host.to_string()));
+    next.insert("port".into(), TomlValue::Integer(port));
+    next.insert("tls".into(), TomlValue::Boolean(tls));
+    next.insert("username".into(), TomlValue::Integer(username));
+    if password.is_empty() {
+        if !brew.get("password").is_some_and(|p| p.is_str()) {
+            return Err(format!("{what}.password is required"));
+        }
+        check_brew_destination(brew, &next)?;
+    } else {
         brew.insert("password".into(), TomlValue::String(password.to_string()));
     }
+    brew.extend(next);
     Ok(())
 }
 
@@ -1397,10 +1423,15 @@ main_carrier = 1525
         let v = roaming_json(f.str(), None).unwrap();
         assert_eq!(v["networks"].as_array().unwrap().iter().find(|n| n["name"] == "lab").unwrap()["mode"], "core");
 
-        // Changed again with an empty password: the saved one stays.
-        let again = json!({"networks": [{"name": "lab", "mcc": 901, "mnc": 1234, "brew": {"host": "core2.example.org", "port": 3000, "tls": false, "username": 1000002, "password": ""}}]});
+        // The saved login stays with this network's destination.
+        let mut again = json!({"networks": [{"name": "lab", "mcc": 901, "mnc": 1234, "brew": brew}]});
+        again["networks"][0]["brew"]["password"] = json!("");
+        assert!(apply_roaming(&text, &again).unwrap().contains("password = \"pw\""));
+        again["networks"][0]["brew"]["host"] = json!("core2.example.org");
+        assert!(apply_roaming(&text, &again).unwrap_err().contains("brew.password"));
+        again["networks"][0]["brew"]["password"] = json!("pw2");
         let text = apply_roaming(&text, &again).unwrap();
-        assert!(text.contains("core2.example.org") && text.contains("password = \"pw\""), "{text}");
+        assert!(text.contains("core2.example.org") && text.contains("password = \"pw2\""), "{text}");
 
         for bad in [
             json!({"networks": [{"name": "lab", "mcc": 901, "mnc": 1234, "via": "home", "brew": brew}]}),
