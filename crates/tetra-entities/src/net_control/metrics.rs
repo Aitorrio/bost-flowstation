@@ -1,5 +1,5 @@
-//! Fleet Control (`metrics-v1`): the station reports its load and temperatures to the server once a
-//! minute, for the server's graphs and alarms (Fleet Control phase 7).
+//! Fleet Control (`metrics-v1`): the station reports its load and temperatures every five seconds
+//! for the server's graphs and alarms (Fleet Control phase 7).
 //!
 //! [`ControlResponse::FleetMetrics`] carries the CPU load averaged over the last interval, the CPU
 //! temperature, per cell the RF state and the SDR temperature, the registered radios, the calls in
@@ -7,6 +7,8 @@
 //! switch is on; older servers never see it. Protocol: `Docs/fleet-control.md`.
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,10 @@ use super::commands::{CellMetrics, ControlResponse};
 pub const CAP_METRICS: &str = "metrics-v1";
 
 /// How often the station sends its metrics.
-pub const METRICS_INTERVAL: Duration = Duration::from_secs(60);
+pub const METRICS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Keep sensor discovery at its original cadence, even on hosts without a sensor.
+const SENSOR_DISCOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The first report after a connect or after the switch went on comes this much later (it needs a
 /// CPU load sample and the SDR's first temperature reading).
@@ -50,16 +55,46 @@ fn sdr_temp(cell: u8, now: Instant) -> Option<f32> {
 #[derive(Debug, Default)]
 pub struct CpuSampler {
     last: Option<(u64, u64)>,
+    // Cache the path (or absence of a sensor), never an old temperature.
+    sensor: Option<(Instant, Option<PathBuf>)>,
 }
 
 impl CpuSampler {
     /// Percent busy since the previous call (`None` on the first call or without `/proc/stat`).
     pub fn sample(&mut self) -> Option<f32> {
-        let now = std::fs::read_to_string("/proc/stat").ok().and_then(|s| parse_cpu_line(&s))?;
-        let pct = self.last.and_then(|prev| cpu_pct(prev, now));
-        self.last = Some(now);
-        pct
+        let reading = if cfg!(target_os = "linux") {
+            std::fs::File::open("/proc/stat").ok().and_then(read_cpu_totals)
+        } else {
+            None
+        };
+        // Restart the measurement window after a missed read.
+        let previous = std::mem::replace(&mut self.last, reading);
+        cpu_pct(previous?, reading?)
     }
+
+    fn temperature(&mut self, now: Instant, discover: impl FnOnce() -> Option<(PathBuf, f32)>) -> Option<f32> {
+        if let Some((at, path)) = &mut self.sensor
+            && now.saturating_duration_since(*at) < SENSOR_DISCOVERY_INTERVAL
+        {
+            let value = read_temp(path.as_deref()?);
+            if value.is_none() {
+                *path = None;
+            }
+            return value;
+        }
+        let (path, value) = discover().unzip();
+        self.sensor = Some((now, path));
+        value
+    }
+}
+
+// Read just enough for the aggregate "cpu" line (ten 64-bit counters).
+// Avoid copying the per-core and interrupt tables or trusting a partial line.
+fn read_cpu_totals(mut source: impl Read) -> Option<(u64, u64)> {
+    let mut buf = [0; 256];
+    let len = source.read(&mut buf).ok()?;
+    let end = buf[..len].iter().position(|&b| b == b'\n')?;
+    parse_cpu_line(std::str::from_utf8(&buf[..end]).ok()?)
 }
 
 /// `(total, idle)` jiffies of the first line of `/proc/stat` (idle includes iowait).
@@ -68,14 +103,20 @@ pub fn parse_cpu_line(stat: &str) -> Option<(u64, u64)> {
     if !line.starts_with("cpu ") {
         return None;
     }
-    let nums: Vec<u64> = line.split_whitespace().skip(1).filter_map(|n| n.parse().ok()).collect();
-    if nums.len() < 4 {
-        return None;
-    }
-    let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
     // guest / guest_nice are already part of user / nice.
-    let total: u64 = nums.iter().take(8).sum();
-    Some((total, idle))
+    let mut totals = [0_u64; 8];
+    let mut fields = line.split_ascii_whitespace().skip(1);
+    for (i, counter) in totals.iter_mut().enumerate() {
+        let Some(field) = fields.next() else {
+            if i < 4 {
+                return None;
+            }
+            break;
+        };
+        *counter = field.parse().ok()?;
+    }
+    let total = totals.iter().copied().try_fold(0_u64, u64::checked_add)?;
+    Some((total, totals[3] + totals[4]))
 }
 
 /// Percent busy between two `(total, idle)` samples, one decimal.
@@ -92,10 +133,19 @@ pub fn cpu_pct(prev: (u64, u64), now: (u64, u64)) -> Option<f32> {
 /// CPU temperature: the first sane thermal zone (Raspberry Pi `cpu-thermal`, x86 `x86_pkg_temp`),
 /// else a hwmon CPU driver (`coretemp`, `k10temp`, `cpu_thermal`).
 pub fn cpu_temp_c() -> Option<f32> {
-    let read_milli = |p: &std::path::Path| -> Option<f32> {
-        let t = std::fs::read_to_string(p).ok()?.trim().parse::<i64>().ok()? as f32 / 1000.0;
-        (t > 0.0 && t < 150.0).then_some(t)
-    };
+    discover_cpu_temp().map(|(_, value)| value)
+}
+
+fn read_temp(path: &Path) -> Option<f32> {
+    let t = std::fs::read_to_string(path).ok()?.trim().parse::<i64>().ok()? as f32 / 1000.0;
+    (t > 0.0 && t < 150.0).then(|| (t * 10.0).round() / 10.0)
+}
+
+fn discover_cpu_temp() -> Option<(PathBuf, f32)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let probe = |path: PathBuf| read_temp(&path).map(|value| (path, value));
     let mut zones: Vec<_> = std::fs::read_dir("/sys/class/thermal")
         .into_iter()
         .flatten()
@@ -112,9 +162,9 @@ pub fn cpu_temp_c() -> Option<f32> {
             let t = typed(p);
             t.contains("cpu") || t.contains("x86_pkg") || t.contains("soc")
         })
-        .and_then(|p| read_milli(&p.join("temp")));
+        .and_then(|p| probe(p.join("temp")));
     if cpu_zone.is_some() {
-        return cpu_zone.map(|t| (t * 10.0).round() / 10.0);
+        return cpu_zone;
     }
     let mut hwmons: Vec<_> = std::fs::read_dir("/sys/class/hwmon")
         .into_iter()
@@ -126,16 +176,15 @@ pub fn cpu_temp_c() -> Option<f32> {
     for h in &hwmons {
         let name = std::fs::read_to_string(h.join("name")).unwrap_or_default();
         if matches!(name.trim(), "coretemp" | "k10temp" | "cpu_thermal" | "zenpower") {
-            if let Some(t) = read_milli(&h.join("temp1_input")) {
-                return Some((t * 10.0).round() / 10.0);
+            if let Some(sensor) = probe(h.join("temp1_input")) {
+                return Some(sensor);
             }
         }
     }
     zones
         .iter()
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("thermal_zone")))
-        .find_map(|p| read_milli(&p.join("temp")))
-        .map(|t| (t * 10.0).round() / 10.0)
+        .find_map(|p| probe(p.join("temp")))
 }
 
 /// Name of an RF state on the wire.
@@ -171,12 +220,13 @@ pub fn report(
 /// The metrics report from the live sources.
 pub fn collect(cpu: &mut CpuSampler) -> ControlResponse {
     let now = Instant::now();
+    let standby = crate::service_control::is_standby();
     let cells = crate::rf_status::get_all()
         .into_iter()
         .map(|(id, s)| CellMetrics {
             cell: id.0,
             // Suspended radio stack (RF kill switch): the last state would read "online".
-            rf: if crate::service_control::is_standby() { "standby".to_string() } else { rf_name(s.state).to_string() },
+            rf: if standby { "standby" } else { rf_name(s.state) }.to_string(),
             sdr_temp_c: sdr_temp(id.0, now),
             detail: if s.state == crate::rf_status::RfState::Error {
                 s.detail.chars().take(200).collect()
@@ -188,7 +238,7 @@ pub fn collect(cpu: &mut CpuSampler) -> ControlResponse {
     let health = crate::health::registry().overall_level().as_str().to_ascii_lowercase();
     report(
         cpu.sample(),
-        cpu_temp_c(),
+        cpu.temperature(now, discover_cpu_temp),
         cells,
         crate::health::registry().registered_radios(),
         crate::net_dashboard::ota_remote::active_calls(),
@@ -214,6 +264,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_complete_aggregate_cpu_line_is_used() {
+        let mut stat = std::io::Cursor::new(format!("cpu  1 2 3 4 5 6 7 8 9 10\n{}", "intr 1 2 3\n".repeat(1000)));
+        assert_eq!(read_cpu_totals(&mut stat), Some((36, 9)));
+        assert!(stat.position() <= 256);
+        assert_eq!(read_cpu_totals(&b"cpu 1 2 3 4"[..]), None);
+        assert_eq!(read_cpu_totals(&b"cpu 1 2 x 4 5\n"[..]), None);
+    }
+
+    #[test]
+    fn sensor_discovery_is_bounded_even_when_missing_or_removed() {
+        let mut cpu = CpuSampler::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let cached = || -> Option<(PathBuf, f32)> { panic!("unexpected sensor scan") };
+        assert_eq!(cpu.temperature(start, || None), None);
+        assert_eq!(cpu.temperature(at(55), cached), None);
+        let path = std::env::temp_dir().join(format!("fleet-temp-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "43200").unwrap();
+        assert_eq!(cpu.temperature(at(60), || Some((path.clone(), 42.0))), Some(42.0));
+        assert_eq!(cpu.temperature(at(65), cached), Some(43.2));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(cpu.temperature(at(70), cached), None);
+        assert_eq!(cpu.temperature(at(115), cached), None);
+        assert_eq!(cpu.temperature(at(120), || None), None);
+    }
+
+    #[test]
     fn report_carries_every_reading() {
         let r = report(
             Some(12.5),
@@ -229,7 +306,7 @@ mod tests {
             "ok",
         );
         let json = serde_json::to_value(&r).unwrap();
-        assert_eq!(json["FleetMetrics"]["interval_secs"], 60);
+        assert_eq!(json["FleetMetrics"]["interval_secs"], 5);
         assert_eq!(json["FleetMetrics"]["cpu_pct"], 12.5);
         assert_eq!(json["FleetMetrics"]["cells"][0]["sdr_temp_c"], 41.0);
         assert_eq!(json["FleetMetrics"]["radios"], 3);

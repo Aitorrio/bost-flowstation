@@ -6,6 +6,7 @@ English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
 ## Sin publicar — Publicación de versiones desde un fork
 
+- Con **Fleet Control** activado y un servidor compatible, la estación envía las métricas cada 5 segundos. Para reducir el trabajo del equipo, lee solo el inicio de la tabla de CPU y busca el sensor de temperatura como máximo una vez por minuto. El ping de telemetría mantiene su intervalo de 2 segundos.
 - **Infraestructura → Fleet Control** permite seguir al Core Brew de la red principal por TLS o usar una conexión manual. La gestión remota sigue desactivada hasta que la actives. Al editar el acceso a Brew, vuelve a introducir la contraseña si cambias el servidor, el puerto, la opción TLS o el usuario.
 - El panel ya dispone de una traducción completa al portugués de Portugal, incluidos los ajustes de telemetría y Fleet Control.
 

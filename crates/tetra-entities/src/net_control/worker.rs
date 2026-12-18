@@ -391,8 +391,8 @@ impl<T: NetworkTransport> ControlWorker<T> {
         }
     }
 
-    /// Send the metrics report every minute to a server offering Fleet Control while the switch is
-    /// on (`metrics-v1`). The first one comes a few seconds after the connect or the switch-on.
+    /// Send metrics every five seconds while Fleet Control is offered and enabled (`metrics-v1`).
+    /// A delayed worker sends one current report and schedules the next from now.
     fn report_metrics(&mut self, now: Instant) {
         if !self.connected || !self.fleet_offered || !self.fleet_enabled() {
             self.next_metrics = None;
@@ -731,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_every_minute_only_with_the_switch_and_a_fleet_server() {
+    fn metrics_every_five_seconds_only_with_the_switch_and_a_fleet_server() {
         // A server without Fleet Control never gets metrics.
         let mut old = ControlWorker::new(HashMap::new(), MockTransport::new().with_brew_extensions(&["bts-info"])).with_shared(station(true));
         old.metrics_source = fake_metrics;
@@ -756,15 +756,41 @@ mod tests {
         assert_eq!(metrics_sent(&worker), 0);
         worker.report_metrics(t0 + Duration::from_secs(25)); // first report 5 s after the switch-on
         assert_eq!(metrics_sent(&worker), 1);
-        worker.report_metrics(t0 + Duration::from_secs(60));
+        worker.report_metrics(t0 + Duration::from_secs(29));
         assert_eq!(metrics_sent(&worker), 1);
-        worker.report_metrics(t0 + Duration::from_secs(85)); // then every 60 s
+        worker.report_metrics(t0 + Duration::from_secs(30));
         assert_eq!(metrics_sent(&worker), 2);
         let last = sent(&worker).into_iter().rev().find(|r| matches!(r, ControlResponse::FleetMetrics { .. })).unwrap();
-        assert!(matches!(last, ControlResponse::FleetMetrics { interval_secs: 60, radios: 2, .. }));
+        assert!(matches!(last, ControlResponse::FleetMetrics { interval_secs: 5, radios: 2, .. }));
         shared.state_write().fleet_control.enabled = false;
         worker.report_metrics(t0 + Duration::from_secs(200));
         assert_eq!(metrics_sent(&worker), 2, "switch off again: no more metrics");
+    }
+
+    #[test]
+    fn metrics_skip_missed_reports_and_start_a_new_window_on_reconnect() {
+        let mut worker = ControlWorker::new(
+            HashMap::new(),
+            MockTransport::new().with_brew_extensions(&[fleet::EXT_FLEET_CONTROL]),
+        )
+        .with_shared(station(true));
+        worker.metrics_source = fake_metrics;
+        worker.try_connect();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for s in [0, 5, 68, 68, 69, 72] {
+            worker.report_metrics(at(s));
+        }
+        assert_eq!(metrics_sent(&worker), 2);
+        worker.transport.disconnect();
+        worker.connected = false;
+        worker.set_fleet_link(false);
+        worker.try_connect();
+        worker.report_metrics(at(73));
+        worker.report_metrics(at(77));
+        assert_eq!(metrics_sent(&worker), 2);
+        worker.report_metrics(at(78));
+        assert_eq!(metrics_sent(&worker), 3);
     }
 
     #[test]
