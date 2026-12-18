@@ -50,6 +50,11 @@ impl<T> LiveLink<T> {
         (Self { cfg, seen, last, key, build }, config)
     }
 
+    /// A connect or receive can span a reload. Do not use the transport for a different peer.
+    pub fn is_current(&self) -> bool {
+        self.cfg.config_generation() == self.seen || digest(&(self.key)(&self.cfg.config())) == self.last
+    }
+
     /// `Some(change)` when the link's settings changed since the last call: `Some(transport)` to
     /// switch to, `None` to switch the link off.
     pub fn poll(&mut self) -> Option<Option<T>> {
@@ -124,7 +129,9 @@ mod tests {
             }),
         );
         assert!(initial.is_none());
+        assert!(!link.is_current());
         assert_eq!(link.poll(), Some(Some("updated".to_string())));
+        assert!(link.is_current());
         assert!(link.poll().is_none());
     }
 }

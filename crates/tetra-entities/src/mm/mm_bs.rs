@@ -3976,7 +3976,15 @@ impl MmBs {
     fn commit_air_change(&mut self, target: Option<tetra_config::bluestation::CfgAie>, from: Option<u8>, to: Option<u8>) {
         let mut cfg = (*self.config.config()).clone();
         cfg.security.aie = target;
-        self.config.state_write().air_change = None;
+        {
+            let mut state = self.config.state_write();
+            state.air_change = None;
+            // The dashboard can revoke Fleet Control without reloading the config.
+            // Committing the radio change must not reinstate the old permission.
+            if let Some(channel) = &mut cfg.control {
+                channel.fleet_control = state.fleet_control.enabled;
+            }
+        }
         if let Err(e) = self.config.replace_config(cfg) {
             tracing::error!("MM: security change could not be committed: {e}");
             return;
@@ -5910,6 +5918,26 @@ mod presence_tests {
         mm.follow_air_change(&mut queue, at.add_timeslots(AIR_CHANGE_COMMIT_SLOTS));
         assert_eq!(mm.config.config().security.aie.as_ref().map(|a| a.sck_vn), Some(9));
         assert!(mm.config.state_read().air_change.is_none());
+    }
+
+    #[test]
+    fn radio_change_preserves_a_live_fleet_revocation() {
+        let (mut mm, _) = station();
+        let mut cfg = (*mm.config.config()).clone();
+        cfg.control = Some(tetra_config::bluestation::CfgControl {
+            host: "test.example".into(),
+            port: 443,
+            use_tls: true,
+            ca_cert: None,
+            credentials: None,
+            automatic: false,
+            fleet_control: true,
+        });
+        mm.config.replace_config(cfg).unwrap();
+        mm.config.state_write().fleet_control.enabled = false;
+        mm.commit_air_change(Some(class2(9)), None, Some(2));
+        assert!(!mm.config.state_read().fleet_control.enabled);
+        assert!(!mm.config.config().control.as_ref().unwrap().fleet_control);
     }
 
     #[test]

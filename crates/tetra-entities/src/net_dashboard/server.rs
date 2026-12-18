@@ -6399,8 +6399,7 @@ fn serve_fleet_control(stream: PrefixedConn, config_path: &str, shared: Option<&
         Ok(s) => s,
         Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
     };
-    let brew_password = shared.and_then(|s| s.config().brew.as_ref().and_then(|b| b.password.as_ref().map(|p| p.val.clone())));
-    match apply(&original, &req, brew_password.as_deref()) {
+    match apply(&original, &req) {
         Ok(FleetChange::NeedCommand) => http_json_response(stream, 200, r#"{"ok":false,"need_command":true}"#),
         Ok(FleetChange::Write { text, enabled, restart }) => {
             if let Err(e) = atomic_write(config_path, &text) {
@@ -8081,7 +8080,7 @@ fn save_config_profile(config_path: &str, profile_name: &str, content: &str) -> 
     // placeholder over a real credential — the same corruption write_config_validated guards against
     // for the active config, which the profile path previously skipped.
     let content = match std::fs::read_to_string(&profile_path) {
-        Ok(current) => unmask_config_secrets(content, &current),
+        Ok(current) => resolve_editor_secrets(content, &current)?,
         Err(_) => content.to_string(),
     };
 
@@ -8348,6 +8347,34 @@ fn unmask_e2ee_config_keys(body: &str, current: &str) -> String {
     replace_config_spans(body, edits)
 }
 
+/// A stored Brew password may also authenticate the automatic control channel. Bind each
+/// mask to its original network and login before accepting an edit from either TOML editor.
+fn resolve_editor_secrets(body: &str, current: &str) -> Result<String, String> {
+    use super::roaming::{brew_links, check_brew_destination};
+
+    let Ok(posted) = toml::from_str::<toml::Table>(body) else {
+        // Let normal validation report the syntax error on the still-masked input.
+        return Ok(body.to_string());
+    };
+    let resolved = unmask_config_secrets(body, current);
+    let masked = |link: &toml::Table| link.get("password").and_then(|v| v.as_str()).is_some_and(value_is_masked_secret);
+    if brew_links(&posted).any(|(_, link)| masked(link)) {
+        let retype = "brew.password: re-enter the password for this Brew login";
+        let saved = toml::from_str::<toml::Table>(current).map_err(|_| retype)?;
+        let restored = toml::from_str::<toml::Table>(&resolved).map_err(|_| retype)?;
+        for (name, next) in brew_links(&posted).filter(|(_, link)| masked(link)) {
+            let (_, old) = brew_links(&saved).find(|(id, _)| *id == name).ok_or(retype)?;
+            check_brew_destination(old, next)?;
+            // The line-based restorer must never substitute a different section's password.
+            let (_, actual) = brew_links(&restored).find(|(id, _)| *id == name).ok_or(retype)?;
+            if old.get("password") != actual.get("password") {
+                return Err(retype.into());
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// Restore secret values that the editor posted back still masked, from the currently-stored config.
 ///
 /// `serve_config_get` masks secrets (`password`, `bot_token`, `rwth_core_authkey`, `ami_password`)
@@ -8473,7 +8500,7 @@ fn write_config_validated(config_path: &str, body: &str) -> Result<(), (u16, Str
     // Secrets are served to the editor masked; restore any still-masked value from the stored config
     // so a save that didn't retype a password keeps the real one instead of persisting the mask.
     let body = match std::fs::read_to_string(config_path) {
-        Ok(current) => unmask_config_secrets(body, &current),
+        Ok(current) => resolve_editor_secrets(body, &current).map_err(|e| (400, e))?,
         Err(_) => body.to_string(),
     };
     let body = body.as_str();
@@ -8544,7 +8571,7 @@ fn sc3_reload_refusal(class3_required: bool, new: &tetra_config::bluestation::St
 /// writing anything. Used by `POST /api/config/validate` so the editor can flag errors before save.
 fn validate_config_body(config_path: &str, body: &str) -> Result<(), (u16, String)> {
     let body = match std::fs::read_to_string(config_path) {
-        Ok(current) => unmask_config_secrets(body, &current),
+        Ok(current) => resolve_editor_secrets(body, &current).map_err(|e| (400, e))?,
         Err(_) => body.to_string(),
     };
     match tetra_config::bluestation::parsing::from_toml_str(&body) {
@@ -11266,6 +11293,40 @@ dest_issi = 2632585
         // No usable hash baked in -> cannot tell.
         assert_eq!(binary_built_from("unknown", head), None);
         assert_eq!(binary_built_from("", head), None);
+    }
+
+    #[test]
+    fn automatic_control_toml_edit_cannot_move_a_masked_brew_login() {
+        let dir = std::env::temp_dir().join(format!("fs_brew_edit_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let path = file.to_str().unwrap();
+        let profile = dir.join("other.toml");
+        let stored = format!(
+            "{MINIMAL_CONFIG}\n[brew]\nhost = \"one.example\"\nport = 443\ntls = true\nusername = 12345\n\
+             password = \"original-secret\"\n\n[command]\nautomatic = true\n"
+        );
+        std::fs::write(path, &stored).unwrap();
+        std::fs::write(&profile, &stored).unwrap();
+        let served = mask_config_secrets(&stored);
+        super::validate_config_body(path, &served).unwrap();
+        let invalid = format!("{served}\n[broken");
+        assert_eq!(super::resolve_editor_secrets(&invalid, &stored).unwrap(), invalid);
+        let moved = served.replace("one.example", "two.example");
+        let (code, message) = super::validate_config_body(path, &moved).unwrap_err();
+        assert_eq!(code, 400);
+        assert!(!message.contains("original-secret"));
+        assert!(matches!(write_config_validated(path, &moved), Err((400, _))));
+        assert!(save_config_profile(path, "other.toml", &moved).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), stored);
+        assert_eq!(std::fs::read_to_string(profile).unwrap(), stored);
+        let network = stored.replace("[brew]", "[networks.home.brew]");
+        let changed = mask_config_secrets(&network).replace("port = 443", "port = 8443");
+        assert!(super::resolve_editor_secrets(&changed, &network).is_err());
+        let explicit = stored.replace("one.example", "two.example").replace("original-secret", "fresh-secret");
+        write_config_validated(path, &explicit).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), explicit);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The reported "passwords corrupted with random symbols" bug: secrets are served masked, and a
