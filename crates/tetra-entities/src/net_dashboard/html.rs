@@ -1452,6 +1452,18 @@ td code{
 .roam-fleet{display:flex;align-items:center;gap:12px;margin:10px 0 4px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;cursor:pointer;}
 .roam-fleet .rf-text{flex:1;min-width:0;line-height:1.35;}
 .roam-fleet .rf-sub{display:block;font-size:11.5px;color:var(--muted);}
+.core-mode{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:8px 0;}
+.core-mode select.form-input{width:auto;max-width:100%;min-width:0;}
+.core-summary{margin:10px 0;border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--bg3);overflow-wrap:anywhere;}
+.core-summary strong{display:block;font:600 13px var(--mono);color:var(--text);margin-bottom:6px;}
+.core-summary .help-text{margin-top:8px;}
+.core-summary[hidden],#fc-manual[hidden],#rm-cmd-manual[hidden]{display:none;}
+#fleet-cmd-modal .modal-actions{flex-wrap:wrap;}
+#fleet-cmd-modal .field .form-input{min-width:0;}
+@media(max-width:500px){
+  .core-mode select.form-input{width:100%;}
+  #fleet-cmd-modal .field:not(.fc-tls-row){flex-direction:column;align-items:stretch;gap:5px;}
+}
 .hw-row--fleet{cursor:pointer;}
 .hw-row--fleet .hw-glyph{color:var(--accent2);background:color-mix(in srgb,var(--accent2) 12%,transparent);}
 .badge-red{background:rgba(255,77,109,0.1);color:var(--danger);border-color:rgba(255,77,109,0.3);}
@@ -4253,7 +4265,7 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
           <span class="hw-val" id="health-badge-label">—</span>
         </span>
       </div>
-      <div id="fleet-badge" class="hw-row hw-row--fleet" style="display:none" title="Fleet Control" onclick="showPage('roaming',document.getElementById('nav-roaming'))">
+      <div id="fleet-badge" class="hw-row hw-row--fleet" style="display:none" title="Fleet Control" data-i18n-title="fleet_key" onclick="showPage('roaming',document.getElementById('nav-roaming'))">
         <span class="hw-glyph" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
                stroke-linecap="round" stroke-linejoin="round">
@@ -6847,7 +6859,14 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
             <span class="sw-text" data-i18n="roam_link_on">Connect</span>
             <span class="sw"><input type="checkbox" id="rm-cmd-on" onchange="roamCmdToggle(this)"><i></i></span>
           </label>
-          <div class="group-list">
+          <label class="core-mode"><span data-i18n="fc_mode">Control channel</span>
+            <select id="rm-cmd-mode" class="form-input" onchange="roamCmdMode()">
+              <option value="manual" data-i18n="fc_manual">Manual</option>
+              <option value="auto" data-i18n="fc_auto">Automatic · Brew Core</option>
+            </select>
+          </label>
+          <div id="rm-cmd-preview" class="core-summary" aria-live="polite" hidden></div>
+          <div class="group-list" id="rm-cmd-manual">
             <label class="field"><span data-i18n="roam_link_host">Server (host)</span><input type="text" id="rm-cmd-host" class="form-input" autocomplete="off" spellcheck="false"></label>
             <label class="field"><span data-i18n="roam_net_port">Port</span><input type="number" id="rm-cmd-port" class="form-input" min="1" max="65535" placeholder="443"></label>
             <label class="field" style="cursor:pointer"><input type="checkbox" id="rm-cmd-tls"> <span><span data-i18n="roam_link_tls">TLS (wss://)</span></span></label>
@@ -7564,17 +7583,27 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
 
 <!-- ── SDS Modal ── -->
 <div class="modal-overlay" id="fleet-cmd-modal">
-  <div class="modal" style="width:min(460px,95vw)">
-    <div class="modal-title" data-i18n="fleet_cmd_title">Fleet Control: control channel</div>
-    <div class="help-text" style="margin-bottom:10px" data-i18n="fleet_cmd_help">Fleet Control runs over the control channel to the Brew server, which is not configured yet.</div>
+  <div class="modal" style="width:min(480px,95vw)" role="dialog" aria-modal="true" aria-labelledby="fc-title">
+    <div id="fc-title" class="modal-title" data-i18n="fleet_cmd_title">Fleet Control: control channel</div>
+    <label class="core-mode"><span data-i18n="fc_mode">Control channel</span>
+      <select id="fc-mode" class="form-input" onchange="fleetCmdMode()">
+        <option value="auto" data-i18n="fc_auto">Automatic · Brew Core</option>
+        <option value="manual" data-i18n="fc_manual">Manual</option>
+      </select>
+    </label>
+    <div id="fc-preview" class="core-summary" aria-live="polite" hidden></div>
+    <div id="fc-manual">
+    <div class="help-text" style="margin-bottom:10px" data-i18n="fleet_cmd_help"></div>
     <div class="group-list">
       <label class="field"><span data-i18n="fleet_cmd_server">Server (IP address or DNS name)</span><input type="text" id="fc-host" class="form-input" autocomplete="off" spellcheck="false"></label>
       <label class="field"><span data-i18n="roam_net_port">Port</span><input type="number" id="fc-port" class="form-input" min="1" max="65535" value="443"></label>
-      <label class="field" style="cursor:pointer;justify-content:space-between"><span data-i18n="roam_link_tls">TLS (wss://)</span><span class="sw"><input type="checkbox" id="fc-tls" checked><i></i></span></label>
+      <label class="field fc-tls-row" style="cursor:pointer;justify-content:space-between"><span data-i18n="roam_link_tls">TLS (wss://)</span><span class="sw"><input type="checkbox" id="fc-tls" checked><i></i></span></label>
       <label class="field"><span data-i18n="roam_link_user">Username</span><input type="text" id="fc-user" class="form-input" autocomplete="off" spellcheck="false"></label>
       <label class="field"><span data-i18n="roam_net_pass">Password</span><input type="password" id="fc-pass" class="form-input" autocomplete="new-password" placeholder="empty = Brew password" data-i18n-placeholder="fleet_cmd_pass_ph"></label>
     </div>
-    <div class="help-text" id="fc-msg" style="margin-top:8px;color:var(--danger)"></div>
+    </div>
+    <div class="help-text" data-i18n="fc_grant" style="margin-top:10px"></div>
+    <div class="help-text" id="fc-msg" role="alert" style="margin-top:8px;color:var(--danger)"></div>
     <div class="modal-actions">
       <button class="btn" onclick="fleetCmdClose()" data-i18n="cancel">Cancel</button>
       <button class="btn btn-primary" id="fc-save" onclick="fleetCmdSave()" data-i18n="fleet_cmd_save">Save and restart</button>
@@ -8091,6 +8120,17 @@ function paintIcons(root){
 // ── i18n ─────────────────────────────────────────────────────────────────
 const LANGS={
   en:{
+    "fc_mode": "Connection mode",
+    "fc_auto": "Automatic · Brew Core",
+    "fc_manual": "Manual",
+    "fc_account": "Brew user · {login}",
+    "fc_no_core": "Automatic mode requires a primary network with a Brew server, TLS and valid credentials.",
+    "fc_waiting": "Waiting for the selected Brew Core to advertise Fleet Control support.",
+    "fc_follows": "The channel uses the primary Brew profile. If you switch networks, the new Core takes over with the same permissions.",
+    "fc_grant": "Saving restarts the station and allows the server to change its settings, restart it and install updates.",
+    "fc_bad_port": "Enter a port between 1 and 65535.",
+    "fc_password": "Enter the password for this manual connection.",
+    "fc_suspended": "Suspended. Remote management resumes when a compatible Brew Core connects. Turn off to revoke access.",
     cfg_not_loaded:'The config was not loaded from the station, so nothing is saved. Open the Config page again.',cfg_changed_elsewhere:'The config changed on the station since this page loaded it. Nothing was saved.',cfg_changed_redo:'The form now shows the current config: make your change again.',cfg_changed_title:'Config changed elsewhere',cfg_changed_reload_raw:'The config file changed on the station since this editor loaded it (form, another page or tab, Fleet Control). Your text was not saved.\nLoad the current file? Your changes in this editor are lost; copy them first if you need them.',cfg_changed_reload:'Load current file',cfg_reloaded:'Current config loaded',
     log_page:'Page',secp_keys_n:'key(s)',
     rxl_title:'RX alignment (dBm)',rxl_help:'Feed a continuous TETRA test signal of a known level into the RX input of the SDR (transmitter on a dummy load, after a warm-up of about 25 minutes), enter the level and press Take over. Repeat in 1 dB steps. From two points on, levels are shown in dBm. The table must be measured again after every change of the RX gain or of the SDR; a change of hardware cannot be detected.',rxl_cell:'Cell',rxl_table:'Table',rxl_offset:'Correction in front of the SDR (dB)',rxl_set:'Set',rxl_new:'New table',rxl_rename:'Rename',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Clear table',rxl_del_table:'Delete table',rxl_live:'Measured now',rxl_level_in:'Level at the RX input (dBm)',rxl_take:'Take over',rxl_step:'Then lower the field by (dB)',rxl_step_help:'Only a typing aid: after every Take over, the level field is lowered by this many dB, so a row of steps needs only the generator and one key. Example: 1 and a start at -40 gives -41, -42 and so on. 0 leaves the field as it is, a negative value counts upwards. It changes nothing about the measurement.',rxl_live_hint:'mean over 1 s · moving ±{s} dB',rxl_no_live:'no level: the receiver of this cell is not running',rxl_settings:'Applies to: {s}',rxl_no_rx:'The receive settings of this cell are not known yet.',rxl_st_valid:'Table valid: {n}',rxl_st_type:'Type table in use: {n}',rxl_st_invalid:'Table not valid: measured at other receive settings',rxl_st_not_rising:'Points do not fit: a higher level measured lower. Delete the wrong point.',rxl_st_none:'No table: levels stay in dBFS',rxl_coarse:'coarse steps',rxl_coarse_long:'Steps wider than 1 dB: reduced validity between the points.',rxl_kind_imported:'imported',rxl_kind_type:'type table',rxl_other_settings:'other receive settings',rxl_no_table:'no table yet',rxl_start:'Create a table first (New table).',rxl_few:'At least two points are needed.',rxl_range:'Measured from {lo} to {hi} dBm ({n} points). Outside, the curve is continued and the value marked with ≈.',rxl_type_long:'Table of the device type, not measured on this device: values are marked with ≈ until you measure your own.',rxl_measured_at:'Measured at: {s}.',rxl_th_dbm:'Level at the input (dBm)',rxl_th_s:'S value',rxl_th_dbfs:'Measured (dBFS)',rxl_offset_help:'The table is measured at the RX input of the SDR. Everything between your reference point (for example the antenna socket or the duplexer input) and the SDR goes into this one value: cable, duplexer, filter, preamplifier. A loss is positive (3 dB of cable and duplexer loss: 3), a gain negative (preamplifier with 15 dB: -15); the level shown is the one at the SDR plus this value. Measure it, do not estimate it. 0: levels are shown at the RX input of the SDR. The S value is shown either way.',rxl_th_diff:'Difference (dB)',rxl_th_spread:'Moving',rxl_th_at:'Measured at',rxl_del:'Delete',rxl_name_prompt:'Name of the table (for example SDR and RX gain):',rxl_need_level:'Enter a level in dB (for example -90 or -90,5).',rxl_clear_confirm:'Remove all points of this table?',rxl_del_table_confirm:'Delete this table with all its points?',rxl_import_confirm:'An imported table applies to the current receive settings of this cell. Only a table measured on this very hardware is an alignment; a table of another device is a type table at best. Import?',rxl_err:'Not done: {e}',rxl_ref_sdr:'at the RX input of the SDR',rxl_ref_ant:'at the reference point (correction set)',rxl_continued:'outside the measured range',rxl_type_note:'type table, not measured on this device',txs_title:'TX signal (ETSI measurement, carrier trim)',txs_help:'Both settings are off by default and apply live without a restart. They act on the primary cell\'s SDR. The measurement looks at the signal the station generates, before the SDR: errors of the SDR and the PA are only visible on a spectrum analyser at the antenna output.',txs_etsi:'ETSI TX measurement (vector error and residual carrier per TS 100 392-2 clause 6.6.1.2)',txs_etsi_help:'On: EVM is the RMS vector error after an ideal receive filter, over one burst of 255 symbols, and the carrier value is the residual carrier C0. Limits: RMS below 10 %, peak below 30 %, residual carrier below -26 dB. Off: the quick estimate as before.',txs_dc_i:'TX DC offset I (full scale)',txs_dc_q:'TX DC offset Q (full scale)',txs_apply:'Apply',txs_off:'Off (0)',txs_dc_help:'Carrier leakage trim: adds a small constant to I and Q of the TX signal to cancel the LO leakage of the SDR. Watch the carrier on a spectrum analyser at the antenna output and change I and Q in small steps (± changes 0.0001) until it is lowest. 0 changes nothing in the TX signal. Allowed range ±0.05.',txs_st_etsi:'ETSI measurement on',txs_st_quick:'quick estimate',txs_st_trim:'DC trim active',txs_st_notrim:'no DC trim',txs_na:'no SoapySDR on this station',txs_err:'Not done: {e}',txs_live:'Applied live.',txs_saved:'Saved, applies after the next restart.',txs_range:'I and Q must be numbers between -{m} and {m}.',txs_peak:'peak',txs_evm_etsi:'Vector error (ETSI)',txs_c0:'Residual carrier (ETSI)',txs_hint_etsi:'ETSI cl. 6.6.1.2 · one burst after receive filter · generated signal before the SDR',
@@ -8587,8 +8627,8 @@ const LANGS={
     roam_brew_off:'Brew is not configured: roaming between stations is off, cells of this station still work.',roam_link_up:'connected',roam_link_down:'not connected',roam_ext:'Server features',roam_feat_roam:'Roaming',roam_feat_calls:'Calls',roam_feat_cells:'Cells',roam_feat_groups:'Groups',roam_feat_net:'Multi Network',roam_feat_other:'Other',roam_feat_fleet:'Fleet Control',
     maint_title:'Maintenance: work on this base station in progress',maint_sub:'Set by {by} from the Brew server · ends in {min} min',maint_sub_noby:'Set from the Brew server · ends in {min} min',maint_live_title:'Live system update: RF on!',maint_live_sub:'The station is building a new version and stays on the air; the service restarts when it is done. Do not change settings now.',
     fleet_desc:'Station management by SwMI (BrewServer)',fleet_key:'Fleet Control',fleet_on:'on',fleet_off:'off',fleet_not_connected:'control channel not connected',
-    fleet_cmd_title:'Fleet Control: control channel',fleet_cmd_help:'Fleet Control runs over the control channel to the Brew server, which is not configured yet. Enter the server; the user is your Brew login, an empty password takes the Brew password. Saving restarts the service.',
-    fleet_cmd_server:'Server (IP address or DNS name)',fleet_cmd_pass_ph:'empty = Brew password',fleet_cmd_save:'Save and restart',fleet_need_host:'Please enter the server.',
+    fleet_cmd_title:'Fleet Control: control channel',fleet_cmd_help:'Enter the control server details. An empty password keeps the saved login for the same destination. Without a saved login, only the same Brew server, port and user over TLS can reuse the Brew password.',
+    fleet_cmd_server:'Server (IP address or DNS name)',fleet_cmd_pass_ph:'Brew password only for the same TLS login',fleet_cmd_save:'Save and restart',fleet_need_host:'Please enter the server.',
     fleet_restarting:'Control channel saved: the station restarts and connects with Fleet Control on.',
     roam_dbm_hint:'At the radio (MS power term 0): no access below {fail} dBm, relinquishable below {fast} dBm, improvable below {slow} dBm (clause 18.3.4.5; Docs/cell-reselection.md).',
     roam_help_fast_th:'FAST_RESELECT_THRESHOLD (clause 18.5.4): below it (C1 in dB above the access level) the serving cell is "relinquishable" and the radio moves to a neighbour better by the fast hysteresis, also during a call. 0-30 dB in 2 dB steps; default 10.',
@@ -8840,7 +8880,7 @@ const LANGS={
     cfg_help_brew_port:'Brew WebSocket/TCP port (often 3003).',
     cfg_help_brew_tls:'Use TLS for Brew. Match what the Brew server expects.',
     cfg_help_brew_user:'Brew username / SSID (numeric ISSI-style id for this BTS on the core).',
-    cfg_help_brew_pass:'Brew password. Leave masked (••••) to keep the current secret when saving.',
+    cfg_help_brew_pass:'Re-enter the Brew password if you change the server, port, TLS setting or username. Otherwise leave it masked (••••) to keep it.',
     cfg_help_brew_reconnect:'Seconds to wait before reconnecting after Brew drops. Default 15.',cfg_brew_rereg:'Re-registration',cfg_brew_rereg_min:'Re-registration every (min, 10–600)',cfg_help_brew_rereg:'Send every radio\'s registration and groups to the Brew server again every N minutes (10 to 600), only while no call runs. Helps when the server stops sending a group\'s calls after a long quiet time. Off = only when a radio registers. Same setting as on the Infrastructure page.',cfg_brew_livewait:'Live change: wait for calls (s, 0–600)',cfg_brew_liveimm:'Live change: apply immediately, also during calls',cfg_help_brew_live:'A saved change of the Brew link (server, login, timers) is applied without a restart. While calls run over the link it waits until they are over, at most this many seconds (default 60), then reconnects anyway. With "apply immediately" it reconnects at once and running network calls drop.',
     cfg_help_brew_sds:'Forward SDS between air and Brew when enabled.',
     cfg_help_brew_rssi:'Export RSSI telemetry toward Brew (extra traffic). Off unless you need it.',
@@ -9090,6 +9130,17 @@ const LANGS={
     tg_cat_system_ip:'Info IP sistem',tg_cat_system_ip_hint:'După pornire și la schimbarea unei adrese: nume gazdă, LAN, WAN și Wi-Fi',
   },
   de:{
+    "fc_mode": "Verbindungsmodus",
+    "fc_auto": "Automatisch · Brew-Core",
+    "fc_manual": "Manuell",
+    "fc_account": "Brew-Benutzer · {login}",
+    "fc_no_core": "Der automatische Modus erfordert ein Hauptnetz mit Brew-Server, TLS und gültigen Zugangsdaten.",
+    "fc_waiting": "Warten auf die Meldung des gewählten Brew-Cores, dass er Fleet Control unterstützt.",
+    "fc_follows": "Der Kanal verwendet das Brew-Profil des Hauptnetzes. Bei einem Netzwechsel erhält der neue Core dieselben Berechtigungen.",
+    "fc_grant": "Speichern startet die Station neu und erlaubt dem Server, Einstellungen zu ändern, die Station neu zu starten und Updates zu installieren.",
+    "fc_bad_port": "Geben Sie einen Port zwischen 1 und 65535 ein.",
+    "fc_password": "Geben Sie das Passwort für diese manuelle Verbindung ein.",
+    "fc_suspended": "Pausiert. Die Fernverwaltung wird wieder aufgenommen, sobald ein kompatibler Brew-Core verbunden ist. Zum Widerrufen ausschalten.",
     cfg_not_loaded:'Die Config wurde nicht von der Station geladen, deshalb wird nichts gespeichert. Öffne die Seite Config noch einmal.',cfg_changed_elsewhere:'Die Config wurde auf der Station geändert, seit diese Seite sie geladen hat. Es wurde nichts gespeichert.',cfg_changed_redo:'Das Formular zeigt jetzt die aktuelle Config: mach deine Änderung noch einmal.',cfg_changed_title:'Config wurde woanders geändert',cfg_changed_reload_raw:'Die Config-Datei wurde auf der Station geändert, seit dieser Editor sie geladen hat (Formular, andere Seite oder Tab, Fleet Control). Dein Text wurde nicht gespeichert.\nAktuelle Datei laden? Deine Änderungen in diesem Editor gehen verloren; kopier sie vorher, wenn du sie brauchst.',cfg_changed_reload:'Aktuelle Datei laden',cfg_reloaded:'Aktuelle Config geladen',
     log_page:'Seite',secp_keys_n:'Schlüssel',
     rxl_title:'RX-Abgleich (dBm)',rxl_help:'Ein TETRA-Dauersignal mit bekanntem Pegel am RX-Eingang des SDR einspeisen (Sender an der Dummyload, nach etwa 25 Minuten Einlaufphase), den Pegel eintragen und Übernehmen drücken. In 1-dB-Schritten wiederholen. Ab zwei Punkten werden Pegel in dBm angezeigt. Nach jeder Änderung der RX-Verstärkung oder des SDR muss die Tabelle neu gemessen werden; eine geänderte Hardware kann nicht erkannt werden.',rxl_cell:'Zelle',rxl_table:'Tabelle',rxl_offset:'Korrekturwert vor dem SDR (dB)',rxl_set:'Setzen',rxl_new:'Neue Tabelle',rxl_rename:'Umbenennen',rxl_export:'Export',rxl_import:'Import',rxl_clear:'Tabelle leeren',rxl_del_table:'Tabelle löschen',rxl_live:'Gemessen jetzt',rxl_level_in:'Pegel am RX-Eingang (dBm)',rxl_take:'Übernehmen',rxl_step:'Danach Feld verringern um (dB)',rxl_step_help:'Nur eine Tipphilfe: nach jedem Übernehmen wird das Pegelfeld um so viele dB kleiner gestellt, damit eine Messreihe nur den Generator und eine Taste braucht. Beispiel: 1 und Start bei -40 ergibt -41, -42 und so weiter. 0 lässt das Feld, wie es ist, ein negativer Wert zählt nach oben. An der Messung ändert es nichts.',rxl_live_hint:'Mittel über 1 s · Schwankung ±{s} dB',rxl_no_live:'kein Pegel: der Empfänger dieser Zelle läuft nicht',rxl_settings:'Gilt für: {s}',rxl_no_rx:'Die Empfangseinstellungen dieser Zelle sind noch nicht bekannt.',rxl_st_valid:'Tabelle gültig: {n}',rxl_st_type:'Typ-Tabelle in Verwendung: {n}',rxl_st_invalid:'Tabelle ungültig: bei anderen Empfangseinstellungen gemessen',rxl_st_not_rising:'Punkte passen nicht zusammen: ein höherer Pegel wurde niedriger gemessen. Den falschen Punkt löschen.',rxl_st_none:'Keine Tabelle: Pegel bleiben in dBFS',rxl_coarse:'grobe Schritte',rxl_coarse_long:'Schritte größer als 1 dB: reduzierte Aussagekraft zwischen den Punkten.',rxl_kind_imported:'importiert',rxl_kind_type:'Typ-Tabelle',rxl_other_settings:'andere Empfangseinstellungen',rxl_no_table:'noch keine Tabelle',rxl_start:'Zuerst eine Tabelle anlegen (Neue Tabelle).',rxl_few:'Es braucht mindestens zwei Punkte.',rxl_range:'Gemessen von {lo} bis {hi} dBm ({n} Punkte). Außerhalb wird die Kurve fortgesetzt und der Wert mit ≈ gekennzeichnet.',rxl_type_long:'Tabelle des Gerätetyps, nicht an diesem Gerät gemessen: Werte tragen ≈, bis selbst gemessen wurde.',rxl_measured_at:'Gemessen bei: {s}.',rxl_th_dbm:'Pegel am Eingang (dBm)',rxl_th_s:'S-Stufe',rxl_th_dbfs:'Gemessen (dBFS)',rxl_offset_help:'Die Tabelle wird am RX-Eingang des SDR gemessen. Alles zwischen deinem Bezugspunkt (zum Beispiel Antennenbuchse oder Duplexer-Eingang) und dem SDR kommt in diesen einen Wert: Kabel, Duplexer, Filter, Vorverstärker. Eine Dämpfung ist positiv (3 dB Kabel und Duplexer: 3), eine Verstärkung negativ (Vorverstärker mit 15 dB: -15); angezeigt wird der Pegel am SDR plus dieser Wert. Den Wert messen, nicht schätzen. 0: Pegel gelten am RX-Eingang des SDR. Die S-Stufe wird in beiden Fällen angezeigt.',rxl_th_diff:'Differenz (dB)',rxl_th_spread:'Schwankung',rxl_th_at:'Gemessen am',rxl_del:'Löschen',rxl_name_prompt:'Name der Tabelle (zum Beispiel SDR und RX-Verstärkung):',rxl_need_level:'Einen Pegel in dB eintragen (zum Beispiel -90 oder -90,5).',rxl_clear_confirm:'Alle Punkte dieser Tabelle entfernen?',rxl_del_table_confirm:'Diese Tabelle mit allen Punkten löschen?',rxl_import_confirm:'Eine importierte Tabelle gilt für die aktuellen Empfangseinstellungen dieser Zelle. Ein Abgleich ist nur eine Tabelle, die an genau dieser Hardware gemessen wurde; die Tabelle eines anderen Geräts ist höchstens eine Typ-Tabelle. Importieren?',rxl_err:'Nicht ausgeführt: {e}',rxl_ref_sdr:'am RX-Eingang des SDR',rxl_ref_ant:'am Bezugspunkt (Korrekturwert gesetzt)',rxl_continued:'außerhalb des gemessenen Bereichs',rxl_type_note:'Typ-Tabelle, nicht an diesem Gerät gemessen',txs_title:'TX-Signal (ETSI-Messung, Träger-Trim)',txs_help:'Beide Einstellungen sind standardmäßig aus und wirken sofort ohne Neustart. Sie gelten für das SDR der Hauptzelle. Gemessen wird das Signal, das die Station erzeugt, vor dem SDR: Fehler von SDR und PA sieht nur ein Spektrumanalysator am Antennenausgang.',txs_etsi:'ETSI-TX-Messung (Vektorfehler und Restträger nach TS 100 392-2 Abschnitt 6.6.1.2)',txs_etsi_help:'Ein: EVM ist der RMS-Vektorfehler nach einem idealen Empfangsfilter über einen Burst von 255 Symbolen, der Trägerwert ist der Restträger C0. Grenzen: RMS unter 10 %, Spitze unter 30 %, Restträger unter -26 dB. Aus: die schnelle Schätzung wie bisher.',txs_dc_i:'TX-DC-Offset I (Vollaussteuerung)',txs_dc_q:'TX-DC-Offset Q (Vollaussteuerung)',txs_apply:'Übernehmen',txs_off:'Aus (0)',txs_dc_help:'Trägerleckage-Trim: addiert eine kleine Konstante zu I und Q des Sendesignals, um die LO-Leckage des SDR auszulöschen. Den Träger am Spektrumanalysator am Antennenausgang beobachten und I und Q in kleinen Schritten ändern (± ändert um 0,0001), bis er am niedrigsten ist. 0 ändert nichts am Sendesignal. Erlaubt ±0,05.',txs_st_etsi:'ETSI-Messung ein',txs_st_quick:'schnelle Schätzung',txs_st_trim:'DC-Trim aktiv',txs_st_notrim:'kein DC-Trim',txs_na:'kein SoapySDR an dieser Station',txs_err:'Nicht ausgeführt: {e}',txs_live:'Sofort übernommen.',txs_saved:'Gespeichert, gilt nach dem nächsten Neustart.',txs_range:'I und Q müssen Zahlen zwischen -{m} und {m} sein.',txs_peak:'Spitze',txs_evm_etsi:'Vektorfehler (ETSI)',txs_c0:'Restträger (ETSI)',txs_hint_etsi:'ETSI Abschn. 6.6.1.2 · ein Burst nach Empfangsfilter · erzeugtes Signal vor dem SDR',
@@ -9825,9 +9876,9 @@ const LANGS={
     fleet_off:'aus',
     fleet_not_connected:'Steuerkanal nicht verbunden',
     fleet_cmd_title:'Fleet Control: Steuerkanal',
-    fleet_cmd_help:'Fleet Control läuft über den Steuerkanal zum Brew-Server, der noch nicht eingerichtet ist. Den Server eintragen; der Benutzer ist dein Brew-Login, ein leeres Passwort nimmt das Brew-Passwort. Beim Speichern startet der Dienst neu.',
+    fleet_cmd_help:'Geben Sie den Steuerserver an. Ein leeres Passwort behält den gespeicherten Zugang für dasselbe Ziel. Ohne gespeicherten Zugang ist das Brew-Passwort nur bei gleichem Server, Port und Benutzer mit TLS möglich.',
     fleet_cmd_server:'Server (IP-Adresse oder DNS-Name)',
-    fleet_cmd_pass_ph:'leer = Brew-Passwort',
+    fleet_cmd_pass_ph:'Brew-Passwort nur für denselben TLS-Zugang',
     fleet_cmd_save:'Speichern und neu starten',
     fleet_need_host:'Bitte den Server eintragen.',
     fleet_restarting:'Steuerkanal gespeichert: die Station startet neu und verbindet sich mit eingeschaltetem Fleet Control.',
@@ -10280,7 +10331,7 @@ const LANGS={
     cfg_help_brew_port:'Brew-Port für WebSocket/TCP (oft 3003).',
     cfg_help_brew_tls:'TLS für Brew verwenden. Muss zum Brew-Server passen.',
     cfg_help_brew_user:'Brew-Benutzername / SSID (numerische Kennung im ISSI-Stil für diese BTS am Server).',
-    cfg_help_brew_pass:'Brew-Passwort. Maskiert lassen (••••), um beim Speichern das aktuelle Passwort zu behalten.',
+    cfg_help_brew_pass:'Bei Änderungen an Brew-Server, Port, TLS oder Benutzername das Passwort erneut eingeben. Sonst maskiert lassen (••••), um es zu behalten.',
     cfg_help_brew_reconnect:'Wartezeit in Sekunden, bevor nach einem Brew-Abbruch neu verbunden wird. Standard 15.',
     cfg_brew_rereg:'Neuanmeldung',
     cfg_brew_rereg_min:'Neuanmeldung alle (min, 10–600)',
@@ -10440,6 +10491,17 @@ const LANGS={
     tg_cat_system_ip_hint:'Nach einem Start und wenn sich eine Adresse ändert: Hostname, LAN, WAN und WLAN',
   },
   es:{
+    "fc_mode": "Modo de conexión",
+    "fc_auto": "Automático · Core Brew",
+    "fc_manual": "Manual",
+    "fc_account": "Usuario de Brew · {login}",
+    "fc_no_core": "El modo automático requiere una red principal con servidor Brew, TLS y credenciales válidas.",
+    "fc_waiting": "Esperando que el Core Brew seleccionado anuncie compatibilidad con el control de flota.",
+    "fc_follows": "El canal usa el perfil Brew de la red principal. Si cambia de red, el nuevo Core tendrá los mismos permisos.",
+    "fc_grant": "Al guardar, la estación se reinicia y autoriza al servidor a cambiar la configuración, reiniciar la estación e instalar actualizaciones.",
+    "fc_bad_port": "Indique un puerto entre 1 y 65535.",
+    "fc_password": "Introduzca la contraseña de esta conexión manual.",
+    "fc_suspended": "En pausa. La gestión remota se reanudará al conectar con un Core Brew compatible. Desactive esta opción para revocar el permiso.",
     cfg_not_loaded:'La configuración no se cargó desde la estación, así que no se guarda nada. Abre de nuevo la página Config.',cfg_changed_elsewhere:'La configuración cambió en la estación desde que esta página la cargó. No se guardó nada.',cfg_changed_redo:'El formulario muestra ahora la configuración actual: haz tu cambio de nuevo.',cfg_changed_title:'La configuración cambió en otro sitio',cfg_changed_reload_raw:'El archivo de configuración cambió en la estación desde que este editor lo cargó (formulario, otra página o pestaña, Fleet Control). Tu texto no se guardó.\n¿Cargar el archivo actual? Se pierden tus cambios en este editor; cópialos antes si los necesitas.',cfg_changed_reload:'Cargar el archivo actual',cfg_reloaded:'Configuración actual cargada',
     log_page:'Página',secp_keys_n:'clave(s)',
     rxl_title:'Ajuste de RX (dBm)',rxl_help:'Inyecta una señal de prueba TETRA continua de nivel conocido en la entrada RX del SDR (transmisor en carga artificial, tras unos 25 minutos de calentamiento), escribe el nivel y pulsa Aceptar. Repite en pasos de 1 dB. A partir de dos puntos los niveles se muestran en dBm. La tabla debe medirse de nuevo tras cada cambio de la ganancia RX o del SDR; un cambio de hardware no se puede detectar.',rxl_cell:'Celda',rxl_table:'Tabla',rxl_offset:'Corrección antes del SDR (dB)',rxl_set:'Fijar',rxl_new:'Tabla nueva',rxl_rename:'Renombrar',rxl_export:'Exportar',rxl_import:'Importar',rxl_clear:'Vaciar tabla',rxl_del_table:'Borrar tabla',rxl_live:'Medido ahora',rxl_level_in:'Nivel en la entrada RX (dBm)',rxl_take:'Aceptar',rxl_step:'Después bajar el campo en (dB)',rxl_step_help:'Solo una ayuda para escribir: tras cada Aceptar el campo de nivel baja estos dB, para que una serie de pasos solo necesite el generador y una tecla. Ejemplo: 1 y un inicio en -40 da -41, -42, etc. 0 deja el campo como está, un valor negativo cuenta hacia arriba. No cambia nada en la medida.',rxl_live_hint:'media de 1 s · variación ±{s} dB',rxl_no_live:'sin nivel: el receptor de esta celda no está en marcha',rxl_settings:'Válido para: {s}',rxl_no_rx:'Aún no se conocen los ajustes de recepción de esta celda.',rxl_st_valid:'Tabla válida: {n}',rxl_st_type:'Tabla de tipo en uso: {n}',rxl_st_invalid:'Tabla no válida: medida con otros ajustes de recepción',rxl_st_not_rising:'Los puntos no encajan: un nivel más alto se midió más bajo. Borra el punto erróneo.',rxl_st_none:'Sin tabla: los niveles siguen en dBFS',rxl_coarse:'pasos gruesos',rxl_coarse_long:'Pasos de más de 1 dB: validez reducida entre los puntos.',rxl_kind_imported:'importada',rxl_kind_type:'tabla de tipo',rxl_other_settings:'otros ajustes de recepción',rxl_no_table:'aún sin tabla',rxl_start:'Crea primero una tabla (Tabla nueva).',rxl_few:'Hacen falta al menos dos puntos.',rxl_range:'Medido de {lo} a {hi} dBm ({n} puntos). Fuera de ese margen la curva se prolonga y el valor se marca con ≈.',rxl_type_long:'Tabla del tipo de dispositivo, no medida en este equipo: los valores llevan ≈ hasta que midas la tuya.',rxl_measured_at:'Medida con: {s}.',rxl_th_dbm:'Nivel en la entrada (dBm)',rxl_th_s:'Valor S',rxl_th_dbfs:'Medido (dBFS)',rxl_offset_help:'La tabla se mide en la entrada RX del SDR. Todo lo que hay entre tu punto de referencia (por ejemplo el conector de antena o la entrada del duplexor) y el SDR entra en este único valor: cable, duplexor, filtro, preamplificador. Una pérdida es positiva (3 dB de cable y duplexor: 3), una ganancia negativa (preamplificador de 15 dB: -15); se muestra el nivel en el SDR más este valor. Mídelo, no lo estimes. 0: los niveles valen en la entrada RX del SDR. El valor S se muestra en ambos casos.',rxl_th_diff:'Diferencia (dB)',rxl_th_spread:'Variación',rxl_th_at:'Medido el',rxl_del:'Borrar',rxl_name_prompt:'Nombre de la tabla (por ejemplo SDR y ganancia RX):',rxl_need_level:'Escribe un nivel en dB (por ejemplo -90 o -90,5).',rxl_clear_confirm:'¿Quitar todos los puntos de esta tabla?',rxl_del_table_confirm:'¿Borrar esta tabla con todos sus puntos?',rxl_import_confirm:'Una tabla importada vale para los ajustes de recepción actuales de esta celda. Solo es un ajuste una tabla medida en este mismo hardware; la tabla de otro equipo es como mucho una tabla de tipo. ¿Importar?',rxl_err:'No realizado: {e}',rxl_ref_sdr:'en la entrada RX del SDR',rxl_ref_ant:'en el punto de referencia (corrección fijada)',rxl_continued:'fuera del margen medido',rxl_type_note:'tabla de tipo, no medida en este equipo',txs_title:'Señal TX (medida ETSI, ajuste de portadora)',txs_help:'Ambos ajustes están desactivados por defecto y se aplican en vivo sin reiniciar. Actúan sobre el SDR de la celda principal. La medida analiza la señal que genera la estación, antes del SDR: los errores del SDR y del PA solo se ven con un analizador de espectro en la salida de antena.',txs_etsi:'Medida TX ETSI (error vectorial y portadora residual según TS 100 392-2 apartado 6.6.1.2)',txs_etsi_help:'Activada: EVM es el error vectorial RMS tras un filtro de recepción ideal, sobre una ráfaga de 255 símbolos, y el valor de portadora es la portadora residual C0. Límites: RMS por debajo del 10 %, pico por debajo del 30 %, portadora residual por debajo de -26 dB. Desactivada: la estimación rápida de antes.',txs_dc_i:'Offset DC TX I (fondo de escala)',txs_dc_q:'Offset DC TX Q (fondo de escala)',txs_apply:'Aplicar',txs_off:'Desactivar (0)',txs_dc_help:'Ajuste de fuga de portadora: suma una pequeña constante a I y Q de la señal TX para cancelar la fuga del LO del SDR. Observa la portadora con un analizador de espectro en la salida de antena y cambia I y Q en pasos pequeños (± cambia 0,0001) hasta que sea mínima. 0 no cambia nada en la señal TX. Margen permitido ±0,05.',txs_st_etsi:'medida ETSI activa',txs_st_quick:'estimación rápida',txs_st_trim:'ajuste DC activo',txs_st_notrim:'sin ajuste DC',txs_na:'esta estación no tiene SoapySDR',txs_err:'No realizado: {e}',txs_live:'Aplicado en vivo.',txs_saved:'Guardado, se aplica tras el próximo reinicio.',txs_range:'I y Q deben ser números entre -{m} y {m}.',txs_peak:'pico',txs_evm_etsi:'Error vectorial (ETSI)',txs_c0:'Portadora residual (ETSI)',txs_hint_etsi:'ETSI apdo. 6.6.1.2 · una ráfaga tras filtro de recepción · señal generada antes del SDR',
@@ -10476,8 +10538,8 @@ const LANGS={
     roam_brew_off:'Brew no está configurado: el roaming entre estaciones está apagado, las celdas de esta estación siguen funcionando.',roam_link_up:'conectado',roam_link_down:'sin conexión',roam_ext:'Funciones del servidor',roam_feat_roam:'Roaming',roam_feat_calls:'Llamadas',roam_feat_cells:'Celdas',roam_feat_groups:'Grupos',roam_feat_net:'Multi Network',roam_feat_other:'Otras',roam_feat_fleet:'Fleet Control',
     maint_title:'Mantenimiento: se está trabajando en esta estación base',maint_sub:'Activado por {by} desde el servidor Brew · termina en {min} min',maint_sub_noby:'Activado desde el servidor Brew · termina en {min} min',maint_live_title:'Actualización en vivo: ¡RF activa!',maint_live_sub:'La estación compila una nueva versión y sigue en el aire; el servicio se reinicia al terminar. No cambie la configuración ahora.',
     fleet_desc:'Gestión de la estación por la SwMI (BrewServer)',fleet_key:'Fleet Control',fleet_on:'activado',fleet_off:'desactivado',fleet_not_connected:'canal de control sin conexión',
-    fleet_cmd_title:'Fleet Control: canal de control',fleet_cmd_help:'Fleet Control funciona por el canal de control al servidor Brew, que aún no está configurado. Introduce el servidor; el usuario es tu login de Brew, una contraseña vacía usa la contraseña de Brew. Al guardar se reinicia el servicio.',
-    fleet_cmd_server:'Servidor (dirección IP o nombre DNS)',fleet_cmd_pass_ph:'vacía = contraseña de Brew',fleet_cmd_save:'Guardar y reiniciar',fleet_need_host:'Introduce el servidor.',
+    fleet_cmd_title:'Fleet Control: canal de control',fleet_cmd_help:'Introduzca los datos del servidor de control. Deje la contraseña en blanco para mantener la guardada para este destino. Si no hay ninguna, solo puede usar la de Brew con el mismo servidor, puerto y usuario y con TLS.',
+    fleet_cmd_server:'Servidor (dirección IP o nombre DNS)',fleet_cmd_pass_ph:'Clave de Brew solo para la misma conexión TLS',fleet_cmd_save:'Guardar y reiniciar',fleet_need_host:'Introduce el servidor.',
     fleet_restarting:'Canal de control guardado: la estación se reinicia y se conecta con Fleet Control activado.',
     roam_dbm_hint:'En la radio (término de potencia 0): sin acceso por debajo de {fail} dBm, celda abandonable por debajo de {fast} dBm, mejorable por debajo de {slow} dBm (cláusula 18.3.4.5; Docs/cell-reselection.md).',
     roam_help_fast_th:'FAST_RESELECT_THRESHOLD (cláusula 18.5.4): por debajo (C1 en dB sobre el nivel de acceso) la celda servidora es «abandonable» y la radio pasa a una vecina mejor en la histéresis rápida, también durante una llamada. 0-30 dB en pasos de 2; por defecto 10.',
@@ -10777,7 +10839,7 @@ const LANGS={
     cfg_help_brew_port:'Puerto Brew (a menudo 3003).',
     cfg_help_brew_tls:'Usar TLS con Brew. Debe coincidir con el servidor.',
     cfg_help_brew_user:'Usuario / SSID Brew (id numérico de esta BTS en el core).',
-    cfg_help_brew_pass:'Contraseña Brew. Deja la máscara (••••) para no cambiar la actual al guardar.',
+    cfg_help_brew_pass:'Si cambias el servidor Brew, el puerto, la opción TLS o el usuario, vuelve a introducir la contraseña. En los demás casos, déjala oculta (••••) para conservarla.',
     cfg_help_brew_reconnect:'Segundos de espera antes de reconectar tras una caída de Brew. Default 15.',cfg_brew_rereg:'Re-registro',cfg_brew_rereg_min:'Re-registro cada (min, 10–600)',cfg_help_brew_rereg:'Envía de nuevo el registro y los grupos de cada radio al servidor Brew cada N minutos (10 a 600), solo mientras no haya ninguna llamada. Ayuda cuando el servidor deja de enviar las llamadas de un grupo tras mucho tiempo en silencio. Apagado = solo cuando una radio se registra. Es el mismo ajuste que en la página Infrastructure.',cfg_brew_livewait:'Cambio en caliente: esperar a las llamadas (s, 0–600)',cfg_brew_liveimm:'Cambio en caliente: aplicar enseguida, también durante llamadas',cfg_help_brew_live:'Un cambio guardado del enlace Brew (servidor, acceso, temporizadores) se aplica sin reiniciar. Mientras haya llamadas por el enlace espera a que terminen, como mucho estos segundos (60 por defecto), y luego reconecta igualmente. Con «aplicar enseguida» reconecta al momento y las llamadas de red en curso se cortan.',
     cfg_help_brew_sds:'Reenvía SDS entre aire y Brew si está activo.',
     cfg_help_brew_rssi:'Exporta telemetría RSSI hacia Brew (más tráfico). Off salvo que lo necesites.',
@@ -11046,30 +11108,27 @@ const LANGS={
   },
 // Portuguese (Portugal) and French translations by Gustavo Encarnação — CS7ATL.
   pt:{
-    sys_clock:'Relógio da CPU',sys_clock_val:'{n} MHz (máximo {m} MHz)',sys_power:'Alimentação',sys_th_ok:'OK: sem subtensão nem limitação desde o arranque',sys_th_now:'agora: {l}',sys_th_past:'desde o arranque: {l}',sys_th_uv:'subtensão',sys_th_cap:'relógio limitado',sys_th_thr:'limitada',sys_th_hot:'limite de temperatura',
-    "presence_notice_title": "A verificação de presença está ligada: desligue-a, por favor!", "presence_notice_body": "Esta estação envia a cada rádio que esteve em silêncio {secs} s um D-LOCATION UPDATE COMMAND. Isso causa problemas com muitos rádios: alguns perdem o sinal por instantes ou registam-se de novo em cada verificação e, com autenticação, uma verificação pode iniciar uma nova autenticação. Recomendamos vivamente que a desligue.", "presence_notice_off": "Desligar agora (recomendado)", "presence_notice_keep": "Manter ligada", "presence_notice_ack": "Sei o que estou a fazer: a verificação de presença pode causar erros. Se surgirem erros, desligo-a primeiro.", "presence_notice_done_title": "Verificação de presença desligada", "presence_notice_done": "A verificação de presença está agora desligada em todas as células (verificado na estação em funcionamento).", "presence_notice_still": "A verificação de presença continua ligada: em funcionamento {run} s, guardada {cfg} s. Coloque-a a 0 na página Infrastructure.", "presence_notice_gone": "Com ela desligada, um rádio que perde a ligação sem se desregistar continua ativo nesta estação até a próxima verificação de registo periódico o desregistar (a cada {period}).", "presence_notice_gone_never": "Com ela desligada, um rádio que perde a ligação sem se desregistar continua ativo nesta estação, porque a verificação de registo periódico também está desligada (periodic_registration_secs = 0).", "presence_period_h": "{n} h", "presence_period_min": "{n} min",
+    "fc_mode": "Modo de ligação",
+    "fc_auto": "Automático · Core Brew",
+    "fc_manual": "Manual",
+    "fc_account": "Utilizador Brew · {login}",
+    "fc_no_core": "Para usar o modo automático, selecione uma rede principal com servidor Brew, TLS e credenciais válidas.",
+    "fc_waiting": "A aguardar que o Core Brew selecionado anuncie suporte para a gestão de frota.",
+    "fc_follows": "O canal usa o servidor e as credenciais da rede principal. Se mudar de rede, o novo Core assume as mesmas permissões.",
+    "fc_grant": "Ao guardar, a estação reinicia e autoriza o servidor a alterar a configuração, reiniciar a estação e instalar atualizações.",
+    "fc_bad_port": "Indique uma porta entre 1 e 65535.",
+    "fc_password": "Introduza a palavra-passe desta ligação manual.",
+    "fc_suspended": "Suspensa. A gestão remota será retomada quando um Core Brew compatível se ligar. Desative esta opção para retirar a autorização.",
+    sys_clock:'Relógio da CPU',sys_clock_val:'{n} MHz (máximo {m} MHz)',sys_power:'Alimentação',sys_th_ok:'OK: sem subtensão nem limitação desde o arranque',sys_th_now:'agora: {l}',sys_th_past:'desde o arranque: {l}',sys_th_uv:'subtensão',sys_th_cap:'frequência limitada',sys_th_thr:'desempenho limitado',sys_th_hot:'limite de temperatura',
+    "presence_notice_title": "A verificação de presença está ativa. Desative-a, por favor.", "presence_notice_body": "Esta estação envia um D-LOCATION UPDATE COMMAND a cada rádio que permaneça em silêncio durante {secs} s. Em cada verificação, alguns rádios indicam uma breve perda de sinal ou voltam a registar-se. Se a autenticação estiver ativa, a verificação também pode desencadear uma nova autenticação. Recomendamos vivamente que desative a verificação de presença.", "presence_notice_off": "Desligar agora (recomendado)", "presence_notice_keep": "Manter ligada", "presence_notice_ack": "Compreendo que a verificação de presença pode causar erros. Se ocorrerem erros, a primeira medida que tomarei será desativá-la.", "presence_notice_done_title": "Verificação de presença desligada", "presence_notice_done": "A verificação de presença está agora desligada em todas as células (verificado na estação em funcionamento).", "presence_notice_still": "A verificação de presença continua ativa. O intervalo em uso é de {run} s e o intervalo guardado é de {cfg} s. Defina o intervalo como 0 na página Infraestrutura.", "presence_notice_gone": "Com a verificação de presença desativada, um rádio que perca a ligação sem se desregistar continua ativo nesta estação até à próxima verificação do registo periódico (a cada {period}). Nessa altura, a estação desregista-o.", "presence_notice_gone_never": "Com a verificação de presença desativada, um rádio que perca a ligação sem se desregistar continua ativo nesta estação porque a verificação do registo periódico também está desativada (periodic_registration_secs = 0).", "presence_period_h": "{n} h", "presence_period_min": "{n} min",
     "ui_language":"Idioma",
-    "roam_tel_title":"Telemetria",
     "roam_tel_mode":"Modo de telemetria",
     "roam_tel_auto":"Automática",
     "roam_tel_manual":"Manual",
     "roam_tel_disabled":"Desativada",
     "roam_tel_unavailable":"Modo automático indisponível",
-    "roam_tel_auto_to":"A estação vai usar o login Brew para enviar o estado dos rádios, grupos e células e as métricas do sistema para {host}:{port} via TLS. O envio exclui voz, SDS e localização.",
-    "roam_tel_auto_unavailable":"O modo automático requer um login Brew da HamTetra com TLS e todas as células na mesma rede. Escolhe Manual para usar outro servidor.",
-    "roam_telemetry_help":"Escolhe Automática para usar o login Brew da estação ou Manual para configurar um servidor WebSocket. Desativada interrompe o envio e mantém as definições guardadas. Ao guardar, a estação reinicia.",
-    "roam_link_host":"Servidor (host)",
-    "roam_net_port":"Porta",
-    "roam_link_ca_field":"Certificado da CA (opcional)",
-    "roam_link_user":"Nome de utilizador",
-    "roam_net_pass":"Palavra-passe",
-    "roam_link_pass_saved":"Guardada (deixa em branco para manter)",
-    "roam_link_ca_tls":"Ativa o TLS em {what} ou remove o certificado da CA.",
-    "roam_link_need_host":"Indica o servidor para {what}.",
-    "roam_tel_site":"Nome do local (opcional)",
-    "roam_tel_lat":"Latitude (graus decimais)",
-    "roam_tel_lon":"Longitude (graus decimais)",
-    "roam_tel_need_pos":"Indica a latitude e a longitude em graus decimais ou deixa ambos os campos em branco.",
+    "roam_tel_auto_to":"A estação usa as credenciais do Brew para enviar o estado dos rádios, grupos e células e as métricas do sistema para {host}:{port} via TLS. O envio exclui voz, SDS e localização.",
+    "roam_tel_auto_unavailable":"O modo automático requer credenciais Brew da HamTetra com TLS e todas as células na mesma rede. Escolha Manual para usar outro servidor.",
     "sys_power_reporting": "{n} sensor(es) a enviar dados",
     "sys_power_total": "Total: {value} W",
     "dapnet_no_messages": "Ainda não há mensagens DAPNET",
@@ -11157,11 +11216,11 @@ const LANGS={
     "setup_backend_key": "Backend configurado",
     "setup_device_key": "Dispositivo",
     "setup_unit_key": "Unidade de serviço",
-    "setup_helper_key": "Helper",
+    "setup_helper_key": "Programa auxiliar",
     "setup_installing": "A instalar {driver}…",
-    "setup_session": "A sessão expirou — inicia sessão novamente e repete a operação.",
+    "setup_session": "A sessão expirou. Inicie sessão novamente e repita a operação.",
     "setup_install_fail": "A instalação falhou",
-    "setup_drv_ok": "Driver instalado (OK).",
+    "setup_drv_ok": "Controlador instalado com êxito.",
     "wiz_welcome_title": "Bem-vindo ao Bost FlowStation",
     "wiz_welcome_body": "Este assistente configura o SDR, os parâmetros RF e o arranque automático via systemd. O painel mantém-se disponível mesmo quando o rádio está desligado.",
     "wiz_skip": "Ignorar e manter os valores predefinidos",
@@ -11171,19 +11230,19 @@ const LANGS={
     "wiz_finish": "Concluir",
     "wiz_skip_now": "Ignorar por agora",
     "wiz_sdr_title": "Selecionar SDR",
-    "wiz_sdr_help": "Procura dispositivos SoapySDR ou instala um driver (SXceiver / Lime / µCell / USRP / Pluto).",
+    "wiz_sdr_help": "Procure dispositivos SoapySDR ou instale um controlador (SXceiver / Lime / µCell / USRP / Pluto).",
     "wiz_device_args": "Argumentos do dispositivo",
     "wiz_reboot_title": "A reiniciar o Pi…",
-    "wiz_reboot_body": "O µCell precisa de um reinício para carregar o device-tree overlay. A página será restabelecida automaticamente.",
-    "wiz_reboot_confirm": "Driver µCell instalado. Reiniciar o Pi agora para permitir o acesso à placa?",
+    "wiz_reboot_body": "É necessário reiniciar o Pi para carregar o «device-tree overlay» do µCell. A página voltará a ficar disponível automaticamente.",
+    "wiz_reboot_confirm": "Controlador do µCell instalado. Reiniciar o Pi agora para permitir o acesso à placa?",
     "wiz_params_title": "RF / Rede / Brew",
-    "wiz_params_help": "Usa os formulários da aba Configuração para editar todos os parâmetros ou mantém, por agora, os valores do exemplo.",
+    "wiz_params_help": "Use os formulários do separador Configuração para editar todos os parâmetros ou mantenha, por agora, os valores do exemplo.",
     "wiz_use_defaults": "Usar os valores da configuração atual",
     "wiz_open_config": "Abrir formulários de configuração",
     "wiz_rf_title": "Ativar RF",
-    "wiz_rf_help": "Define phy_io.backend = SoapySdr, grava a cadeia de configuração do dispositivo e reinicia o serviço.",
+    "wiz_rf_help": "Esta opção define phy_io.backend = SoapySdr, guarda a cadeia de configuração do dispositivo e reinicia o serviço.",
     "wiz_auto_title": "Arranque automático",
-    "wiz_auto_help": "Ativa a unidade systemd para a estação voltar a arrancar após um reinício.",
+    "wiz_auto_help": "Certifique-se de que a unidade do systemd está ativada para que a estação volte a arrancar após um reinício.",
     "sdslog": "Registo SDS",
     "th_dir": "Sentido",
     "th_from": "Origem",
@@ -11206,11 +11265,11 @@ const LANGS={
     "rf_live": "em tempo real",
     "rf_stale": "desatualizado",
     "rf_visualizers": "Visualizações",
-    "rf_spectrum": "Espectro DSP de TX (pré-PA)",
+    "rf_spectrum": "Espetro de TX no DSP (pré-PA)",
     "rf_constellation": "Constelação DSP de TX",
     "rf_hint_spectrum": "em tempo real · FFT de 512 pontos",
     "rf_hint_constellation": "π/4-DQPSK",
-    "rf_waterfall": "Waterfall do espectro de TX",
+    "rf_waterfall": "Espetro de TX em cascata",
     "rf_hint_waterfall": "contínuo · viridis",
     "rf_quality": "Qualidade do sinal",
     "rf_hint_quality": "medida pré-PA · calculada a partir da mesma amostra DSP",
@@ -11218,7 +11277,7 @@ const LANGS={
     "rf_papr": "PAPR",
     "rf_carrier": "Fuga de portadora",
     "rf_obw": "Largura de banda ocupada (99%)",
-    "rf_dc": "Offset DC (I/Q)",
+    "rf_dc": "Desvio DC (I/Q)",
     "rf_iqa": "Desequilíbrio de amplitude I/Q",
     "rf_iqp": "Desequilíbrio de fase I/Q",
     "rf_hw_health": "Estado do hardware",
@@ -11254,7 +11313,7 @@ const LANGS={
     "circuits": "circuitos em utilização",
     "registered_terminals": "Rádios registados",
     "cells_title": "Células",
-    "cells_help": "Cada SDR adicional disponibiliza mais uma célula. Escolhe uma portadora livre; as frequências seguem o plano de frequências da célula principal. A estação reinicia para aplicar as alterações.",
+    "cells_help": "Cada SDR adicional disponibiliza mais uma célula. Escolha uma portadora livre. As frequências seguem o plano de frequências da célula principal. A estação reinicia para aplicar as alterações.",
     "cells_carrier": "Portadora",
     "cells_cc": "Código de cor",
     "cells_add": "Adicionar célula",
@@ -11262,7 +11321,7 @@ const LANGS={
     "cells_cell": "Célula {n}",
     "cells_radios": "{n} rádio(s)",
     "cells_single": "Uma célula",
-    "rf_cells_note": "Seleciona uma célula para apresentar o respetivo SDR nesta página.",
+    "rf_cells_note": "Selecione um SDR para ver as respetivas medições nesta página. As células do mesmo SDR partilham essas medições.",
     "cells_linked": "Células interligadas",
     "cells_independent": "Células independentes",
     "cells_need_fields": "O dispositivo e a portadora são obrigatórios.",
@@ -11281,9 +11340,9 @@ const LANGS={
     "bts_sec_carrier": "Portadora",
     "cfg_secondary_carrier": "Portadora secundária",
     "cfg_dual_hint": "Permitido ±{d} em relação à principal (Fs {fs} kHz)",
-    "cfg_dual_help": "Segunda portadora de tráfego no mesmo SDR. A portadora secundária tem de caber na banda passante definida pela taxa de amostragem; Fs é obtida do SDR em execução (ou 600 kHz por predefinição).",
-    "dc_enter_carrier": "Número da portadora secundária (ex.: portadora principal ±1):",
-    "dc_bad_carrier": "Introduz um número de portadora válido.",
+    "cfg_dual_help": "Segunda portadora de tráfego no mesmo SDR. A portadora secundária tem de ficar dentro da banda passante definida pela taxa de amostragem. A estação obtém a taxa de amostragem (Fs) do SDR em funcionamento ou usa o valor predefinido de 600 kHz.",
+    "dc_enter_carrier": "Número da portadora secundária (por exemplo, portadora principal ±1)",
+    "dc_bad_carrier": "Introduza um número de portadora válido.",
     "dc_confirm_on": "Ativar duas portadoras? Isto REINICIA a estação base e interrompe brevemente todas as chamadas em curso.",
     "dc_confirm_off": "Desativar duas portadoras? Isto REINICIA a estação base e interrompe brevemente todas as chamadas em curso.",
     "dc_applying": "A aplicar…",
@@ -11328,16 +11387,16 @@ const LANGS={
     "whitelist_title": "Lista de ISSI autorizados",
     "whitelist_add": "Adicionar ISSI",
     "whitelist_empty": "Lista vazia — rede aberta (qualquer rádio pode registar-se).",
-    "whitelist_help": "Faz parte do perfil da célula. Vazia = rede aberta. No formulário de um perfil, Guardar grava a lista nesse perfil; nas Definições em execução, Aplicar e reiniciar grava apenas a configuração ativa.",
+    "whitelist_help": "Esta lista faz parte do perfil da célula. Se estiver vazia, a rede fica aberta. No formulário do perfil, selecione «Guardar» para associar a lista ao perfil. Em «Definições em execução», a opção «Aplicar e reiniciar» só atualiza a configuração ativa.",
     "whitelist_cell_banner": "Controlo de acesso da célula «{cell}». É guardado com esse perfil, não com o perfil Brew.",
-    "whitelist_live_banner": "Controlo de acesso do config.toml em execução. Aplicar e reiniciar grava-o na estação em funcionamento.",
-    "whitelist_sheet_new": "Controlo de acesso do novo perfil de célula. Guardar grava-o com o perfil.",
-    "whitelist_need_cell": "Seleciona primeiro um perfil de célula.",
+    "whitelist_live_banner": "Controlo de acesso do ficheiro config.toml ativo. Selecione «Aplicar e reiniciar» para guardar as alterações na estação em funcionamento.",
+    "whitelist_sheet_new": "Controlo de acesso do novo perfil de célula. Selecione «Guardar» para o associar ao perfil.",
+    "whitelist_need_cell": "Selecione primeiro um perfil de célula.",
     "whitelist_enforced": "RESTRITO",
     "whitelist_open": "ABERTO",
-    "whitelist_invalid": "Introduz um ISSI válido (1–16777215).",
+    "whitelist_invalid": "Introduza um ISSI válido (1–16777215).",
     "remote_title": "Controlo remoto (U-STATUS)",
-    "remote_help": "Os rádios autorizados enviam um U-STATUS para o ISSI 9999. Cada código de estado corresponde a uma ação (IP, temperatura, informação, reinício…). As alterações são aplicadas de imediato e guardadas no config.toml; não fazem parte dos perfis de célula/Brew.",
+    "remote_help": "Os rádios autorizados enviam um U-STATUS para o ISSI 9999. Cada código de estado corresponde a uma ação (IP, temperatura, informação, reinício…). As alterações são aplicadas de imediato e guardadas no ficheiro config.toml. São independentes dos perfis de célula e dos perfis Brew.",
     "remote_enabled": "Ativar controlo remoto",
     "remote_control_issi": "ISSI de controlo",
     "remote_issis_title": "ISSI autorizados",
@@ -11349,8 +11408,8 @@ const LANGS={
     "remote_status_code": "Código de estado",
     "remote_action": "Ação",
     "remote_cmd_del": "Remover",
-    "remote_empty_issi": "Adiciona pelo menos um ISSI autorizado quando esta função estiver ativa.",
-    "remote_invalid_code": "Introduz um código de estado (0–65535).",
+    "remote_empty_issi": "Adicione pelo menos um ISSI autorizado se esta função estiver ativa.",
+    "remote_invalid_code": "Introduza um código de estado (0–65535).",
     "wx_title": "Serviço WX (METAR / APRS)",
     "wx_help": "Serviço meteorológico integrado. Os rádios enviam uma SDS para o ISSI do serviço: «METAR <ICAO>» para um relatório de aeroporto descodificado ou «APRSWX <INDICATIVO>» para o último relatório de uma estação meteorológica APRS. Exemplo: «METAR EDDK». Ambas as fontes também podem enviar os seus dados periodicamente para um ISSI ou grupo.",
     "wx_enabled": "Ativar resposta a pedidos meteorológicos (METAR, APRS)",
@@ -11362,7 +11421,7 @@ const LANGS={
     "wx_periodic_isgroup_hint": "(GSSI em vez de ISSI individual)",
     "wx_periodic_interval": "Intervalo (segundos)",
     "wx_interval_hint": "Mínimo de 300 s (5 min) para não sobrecarregar a API meteorológica.",
-    "wx_periodic_incomplete": "Define o código ICAO da estação e o destino para o modo periódico.",
+    "wx_periodic_incomplete": "Defina o código ICAO da estação e o destino para o modo periódico.",
     "aprswx_apikey": "Chave API do aprs.fi",
     "aprswx_apikey_ph_set": "guardada – vazio = manter",
     "aprswx_apikey_ph_unset": "p. ex. 123456.abcdefgh",
@@ -11380,11 +11439,11 @@ const LANGS={
     "wx_sec_general": "Geral",
     "wx_sec_general_note": "aplica-se a METAR e APRS",
     "wx_sec_metar": "METAR",
-    "wx_sec_metar_note": "tempo de aeroportos de aviationweather.gov",
+    "wx_sec_metar_note": "informação meteorológica dos aeroportos fornecida por aviationweather.gov",
     "wx_sec_aprs": "APRS",
     "wx_sec_aprs_note": "estações APRS/CWOP de",
     "wx_saved": "✓ Guardado – ativo de imediato.",
-    "wx_save_partial": "Geral e METAR guardados, APRS não: ",
+    "wx_save_partial": "As definições gerais e de METAR foram guardadas. Falha ao guardar as definições de APRS — ",
     "aprswx_apikey_ph_set_short": "guardada",
     "sds_title": "⬡ Enviar mensagem SDS",
     "sds_dest": "ISSI de destino",
@@ -11395,7 +11454,7 @@ const LANGS={
     "sds_callout_text": "Texto do alarme",
     "sds_callout_raw": "Payload hexadecimal em bruto (opcional)",
     "sds_callout_help": "Os incidentes 1-15 usam a fórmula de byte confirmada (N << 4) | 0x01: 1=11, 2=21, 3=31, 4=41. Os incidentes 16-256 usam o seletor alargado de um byte. O hexadecimal em bruto substitui a geração automática do payload.",
-    "live_sds_desc": "Difunde uma mensagem de texto para todos os rádios da célula, repetida ao intervalo Home Mode Display. Repete até ser eliminada ou atingir o número de repetições.",
+    "live_sds_desc": "Envie uma mensagem de texto a todos os rádios da célula. A difusão repete-se com o intervalo definido em Home Mode Display até a mensagem ser eliminada ou o número de repetições ser atingido.",
     "live_sds_text": "Texto da mensagem (máx. 251 caracteres)",
     "live_sds_repeat": "Repetições (0=∞)",
     "live_sds_send": "Difundir",
@@ -11406,7 +11465,7 @@ const LANGS={
     "live_sds_forever": "∞",
     "live_sds_delete": "✕",
     "fallback_title": "⚠ CONFIGURAÇÃO DE RECURSO ATIVA — Falha ao carregar a configuração principal",
-    "fallback_help": "Corrige o config.toml principal em Configuração (formulários, TOML em bruto ou Restaurar .bak) e reinicia. O ficheiro .fallback não é atualizado automaticamente.",
+    "fallback_help": "Corrija o ficheiro config.toml principal na página Configuração através dos formulários, do editor de TOML em bruto ou da opção «Restaurar .bak». Em seguida, reinicie a estação. O ficheiro .fallback não é atualizado automaticamente.",
     "sds_msg_label": "Mensagem",
     "cancel": "Cancelar",
     "confirm": "Confirmar",
@@ -11419,9 +11478,9 @@ const LANGS={
     "th_groups": "Grupos",
     "th_ee": "Poupança de energia",
     "th_signal": "Sinal",
-    "tg_selected": "Talkgroup selecionado (última PTT)",
+    "tg_selected": "Grupo de conversação selecionado (última utilização do PTT)",
     "tg_affiliated_short": "afiliados",
-    "tg_affiliated_hint": "Outros talkgroups em que este rádio está afiliado (mantidos na estação base mesmo com o scan desligado no equipamento)",
+    "tg_affiliated_hint": "Outros grupos de conversação a que este rádio está associado. A estação base mantém estas associações mesmo com o varrimento desativado no rádio.",
     "th_status": "Estado",
     "th_last_seen": "Última atividade",
     "th_actions": "Ações",
@@ -11437,19 +11496,19 @@ const LANGS={
     "sec_auth_opt": "AUTH OPC.",
     "sec_auth_off": "SEM AUTH",
     "sec_cell_hint_clear": "Classe de segurança 1: sem cifragem da interface rádio nesta célula",
-    "sec_cell_hint_enc": "Classe de segurança 2: toda a sinalização e voz nesta célula são cifradas com a SCK {sckn} (versão {vn}) usando {ksg}",
+    "sec_cell_hint_enc": "Na classe de segurança 2, a SCK {sckn} (versão {vn}) e o algoritmo {ksg} protegem toda a sinalização e a voz nesta célula.",
     "sec_cell_hint_err": "Configuração AIE rejeitada: {err}",
     "sec_subs": "{n} chave(s) de assinante carregada(s)",
     "secp_section": "Segurança da interface rádio",
     "secp_status_title": "Estado",
     "secp_running": "Em execução",
     "secp_saved": "Guardado na configuração",
-    "secp_restart_needed": "As definições guardadas diferem das que estão em execução. Reinicia a estação para as aplicar.",
-    "secp_restart": "Reiniciar estação",
+    "secp_restart_needed": "As definições guardadas diferem das que estão em uso. Selecione «Aplicar». Sempre que possível, a estação aplica as alterações sem reiniciar e anuncia primeiro aos rádios qualquer mudança de classe ou de chave. Nos restantes casos, a estação reinicia.",
+    "secp_restart": "Aplicar",
     "secp_restarting": "A reiniciar… a página restabelecerá a ligação em alguns segundos.",
-    "secp_parse_error": "Erro de sintaxe no config.toml — corrige-o primeiro na página Configuração: ",
+    "secp_parse_error": "Erro de sintaxe no ficheiro config.toml. Corrija-o primeiro na página Configuração — ",
     "secp_auth_title": "Autenticação (TAA1)",
-    "secp_auth_help": "Verifica os rádios com a respetiva chave de autenticação K de 128 bits no registo (EN 300 392-7, secção 4). Só são aceites rádios cuja chave K conste da lista abaixo. A autenticação é um mecanismo de controlo de acesso, utilizável nas faixas de radioamador.",
+    "secp_auth_help": "Durante o registo, a estação verifica a chave de autenticação K de 128 bits de cada rádio (EN 300 392-7, secção 4). Só os rádios cuja chave K conste da lista abaixo podem passar na verificação. A autenticação é um mecanismo de controlo de acesso que pode ser usado nas faixas de radioamador.",
     "secp_auth_mode": "Modo",
     "secp_auth_off": "Desativada — qualquer rádio pode registar-se",
     "secp_auth_optional": "Opcional — verificar os rádios com chave guardada e aceitar os restantes",
@@ -11466,27 +11525,27 @@ const LANGS={
     "secp_k_placeholder": "32 dígitos hexadecimais",
     "secp_issi_placeholder": "ISSI",
     "secp_aie_title": "Cifragem da interface rádio (classe 2)",
-    "secp_aie_help": "Cifra toda a sinalização e voz nesta célula com uma chave de cifra estática (SCK) partilhada por todos os rádios. Os rádios sem a chave não conseguem registar-se nem ouvir o tráfego. A cifragem da interface rádio não é permitida ao abrigo de licenças de radioamador — ativa-a apenas numa rede privada devidamente licenciada.",
-    "secp_groups": "Talkgroups em claro (GSSI separados por vírgulas) para rádios sem cifragem",
+    "secp_aie_help": "Esta opção cifra toda a sinalização e a voz nesta célula com uma chave de cifra estática (SCK) partilhada por todos os rádios. Os rádios sem a chave não conseguem registar-se nem ouvir o tráfego. As licenças de radioamador não permitem a cifragem da interface rádio. Ative-a apenas numa rede privada devidamente licenciada.",
+    "secp_groups": "Grupos de conversação em claro (GSSI separados por vírgulas) para rádios sem cifragem",
     "secp_aie_enable": "Cifrar a célula (classe 2)",
-    "secp_aie_staging": "Mantém esta opção desativada durante a distribuição da chave: assim, a SCK abaixo é usada apenas para entrega via rádio e a célula permanece em claro. Ativa-a quando todos os rádios confirmarem a aceitação da chave.",
+    "secp_aie_staging": "Mantenha esta opção desativada enquanto distribui a chave. Assim, a SCK abaixo é usada apenas para distribuição via rádio e a célula permanece em claro. Ative a opção quando todos os rádios confirmarem a aceitação da chave.",
     "secp_staged": "(preparada para OTAR)",
     "secp_otar_label": "OTAR",
     "secp_otar_send": "Enviar SCK",
     "secp_otar_send_all": "Enviar SCK a todos os rádios ligados",
-    "secp_otar_hint": "Entrega a SCK via rádio, protegida pela chave K deste rádio (requer que o rádio esteja registado e que a sua chave K esteja guardada)",
+    "secp_otar_hint": "Envie a SCK via rádio, protegida pela chave K deste rádio. Para isso, o rádio tem de estar registado e a respetiva chave K tem de estar guardada.",
     "secp_otar_none": "Nenhum rádio ligado com chave guardada",
     "secp_otar_confirm_all": "Enviar a SCK a {n} rádio(s)?",
-    "secp_save_first": "Guarda primeiro as alterações",
+    "secp_save_first": "Guarde primeiro as alterações",
     "secp_offline": "desligado",
     "secp_ksg": "Algoritmo (KSG)",
     "secp_sck": "Chave de cifra estática (SCK)",
     "secp_sck_placeholder": "20 dígitos hexadecimais",
     "secp_sckn": "Número da SCK (0-31)",
     "secp_sckvn": "Versão da SCK",
-    "secp_tea1_warn": "TEA1 está comprometido: conserva apenas 32 dos 80 bits da chave, que pode ser recuperada a partir de poucos segundos de tráfego. Usa-o apenas para investigação ou para comunicar com rádios que só suportam TEA1, nunca como proteção.",
+    "secp_tea1_warn": "O TEA1 está comprometido. Conserva apenas 32 dos 80 bits da chave, que pode ser recuperada a partir de poucos segundos de tráfego. Use-o apenas para investigação ou para comunicar com rádios que só suportam TEA1. Nunca o use para proteção.",
     "secp_keep": "sem alterações",
-    "secp_saved_ok": "Guardado. Reinicia a estação para aplicar.",
+    "secp_saved_ok": "Alterações guardadas. Reinicie a estação para as aplicar.",
     "secp_invalid_keys": "Chaves guardadas que não foi possível interpretar (ISSI): ",
     "secp_algo_title": "Algoritmos nesta compilação",
     "secp_th_algo": "Algoritmo",
@@ -11495,7 +11554,7 @@ const LANGS={
     "secp_available": "Disponível",
     "secp_unavailable": "Indisponível",
     "secp_weak": "Fraco — apenas para investigação",
-    "secp_classes": "Classes de segurança: classe 1 = interface rádio em claro (autenticação opcional); classe 2 = chave de cifra estática partilhada por todos os rádios (esta página); classe 3 = DCK por rádio e CCK da célula (experimental, configuração TOML).",
+    "secp_classes": "Na classe 1, a interface rádio funciona em claro e a autenticação é opcional. Na classe 2, todos os rádios partilham a chave de cifra estática configurada nesta página. Na classe 3, cada rádio usa uma DCK e a célula usa uma CCK (modo experimental, configuração em TOML).",
     "secp_unsaved": "Alterações por guardar",
     "th_id": "ID",
     "th_type": "Tipo",
@@ -11538,7 +11597,7 @@ const LANGS={
     "dgna_deassign": "Retirar atribuição",
     "dgna_name": "Nome do TG",
     "dgna_center": "DGNA",
-    "dgna_center_sub": "Atribui, atualiza e retira grupos em vários rádios.",
+    "dgna_center_sub": "Atribua, atualize e retire grupos em vários rádios de uma só vez.",
     "dgna_groups_count": "Grupos",
     "dgna_radios_count": "Destinatários",
     "dgna_group_library": "Biblioteca de grupos",
@@ -11562,7 +11621,7 @@ const LANGS={
     "confirm_clear_sds_log": "Limpar o registo SDS?",
     "confirm_clear_dapnet_log": "Limpar o registo DAPNET?",
     "confirm_dgna_detach_static": "Desassociar o GSSI estático {gssi} do ISSI {issi}?\nIsto força o rádio a remover um grupo não atribuído por DGNA.",
-    "confirm_dgna_detach_bulk": "Desassociar o GSSI estático {gssi} de {n} rádio(s)?\nIsto força a remoção de um grupo não atribuído por DGNA do equipamento.",
+    "confirm_dgna_detach_bulk": "Desassociar o GSSI estático {gssi} de {n} rádio(s)?\nEsta ação força os rádios a remover um grupo que não foi atribuído por DGNA.",
     "confirm_dgna_delete": "Eliminar o GSSI {gssi}?\nSerá retirado de todos os rádios e removido da biblioteca local.",
     "confirm_live_sds_clear": "Limpar todas as difusões SDS ativas?",
     "wifi_confirm_forget_body": "Esquecer a rede «{name}»?",
@@ -11580,18 +11639,18 @@ const LANGS={
     "svc_powering_off_title": "A desligar…",
     "svc_powering_off_body": "O sistema está a encerrar. A ligação ao painel será interrompida.",
     "svc_standby_title": "Serviço em espera",
-    "svc_standby_body": "A stack rádio está parada. O painel continua disponível — prime Iniciar para colocar a estação em funcionamento.",
+    "svc_standby_body": "O serviço de rádio está parado. O painel continua disponível. Prima «Iniciar» para voltar a pôr a estação em funcionamento.",
     "svc_standby_short": "EM ESPERA",
     "svc_start": "Iniciar",
-    "svc_need_running": "«{action}» requer o serviço completo em execução. Prime primeiro Iniciar em Sistema → Controlo.",
+    "svc_need_running": "Para executar «{action}», o serviço tem de estar em pleno funcionamento. Em Sistema → Controlo, prima primeiro «Iniciar».",
     "svc_standby_will_start": "O serviço está em espera. «{action}» vai iniciá-lo novamente. Continuar?",
-    "saved": "✓ Guardado — reinicia para aplicar.",
+    "saved": "✓ Alterações guardadas. Reinicie a estação para as aplicar.",
     "save_fail": "✗ Falha ao guardar",
     "conn_error": "Erro de ligação.",
     "cfg_sec_profiles": "Perfis",
     "cfg_profiles_title": "Perfis TMO",
-    "cfg_profiles_help": "Guarda as configurações TMO e dos servidores Brew em perfis para alternar rapidamente entre elas.",
-    "cfg_profiles_pack_help": "Exporta ou importa apenas perfis de célula/Brew (.ptbs). Não altera a configuração em execução nem reinicia — usa Aplicar e reiniciar após a importação para os colocar em serviço.",
+    "cfg_profiles_help": "Guarde as configurações TMO e dos servidores Brew em perfis para alternar rapidamente entre elas.",
+    "cfg_profiles_pack_help": "Exporte ou importe apenas perfis de célula e perfis Brew (.ptbs). A importação mantém a configuração ativa e a estação em funcionamento. Para usar os perfis importados, selecione «Aplicar e reiniciar».",
     "cfg_profiles_export": "Exportar .ptbs",
     "cfg_profiles_import": "Importar .ptbs",
     "cfg_profiles_export_ok": "Perfis exportados",
@@ -11623,7 +11682,7 @@ const LANGS={
     "cfg_brew_lst_nodel": "O perfil LST Dispatch não pode ser eliminado.",
     "lst_dispatch": "LST Dispatch",
     "lst_need_title": "Consola indisponível",
-    "lst_need_profile": "Aplica o perfil Brew «LST Dispatch» em Configuração e reinicia para ativar esta consola.",
+    "lst_need_profile": "Na página Configuração, aplique o perfil Brew «LST Dispatch» e reinicie a estação para ativar esta consola.",
     "lst_go_config": "Ir para Configuração",
     "lst_busy": "Despacho em utilização por",
     "lst_console": "Consola de despacho",
@@ -11639,7 +11698,7 @@ const LANGS={
     "lst_geo_center": "Centrar",
     "lst_operator_issi": "ISSI do operador de despacho",
     "lst_apply_issi": "Aplicar",
-    "lst_gssi": "GSSI do talkgroup",
+    "lst_gssi": "GSSI do grupo de conversação",
     "lst_join": "Aderir",
     "lst_leave": "Sair",
     "lst_ptt": "PTT",
@@ -11648,10 +11707,10 @@ const LANGS={
     "lst_roster": "Rádios ligados",
     "lst_col_groups": "Grupos",
     "lst_col_pos": "Posição",
-    "lst_no_codec": "Codec de voz indisponível nesta compilação — apenas sinalização. Usa «Instalar codec de voz (OTA)» abaixo (sem SSH).",
+    "lst_no_codec": "Esta compilação só permite sinalização porque o codec de voz está indisponível. Selecione «Instalar codec de voz (OTA)» abaixo. A instalação dispensa o acesso por SSH.",
     "lst_install_voice": "Instalar codec de voz (OTA)",
-    "lst_audio_insecure": "O microfone requer uma página segura (https://…). Abre https://this-host/ e aceita o certificado uma vez.",
-    "lst_audio_need_claim": "Prime primeiro «Assumir despacho» — essa ação abre o pedido de acesso ao microfone/altifalantes.",
+    "lst_audio_insecure": "O acesso ao microfone requer uma página segura (https://…). Abra https://this-host/ e aceite o certificado uma vez.",
+    "lst_audio_need_claim": "Prima primeiro «Assumir despacho» para abrir o pedido de acesso ao microfone e aos altifalantes.",
     "lst_audio_mic_fail": "Não foi possível abrir o microfone: ",
     "lst_audio_ok": "Microfone/altifalantes prontos.",
     "lst_call_simplex": "Privada simplex",
@@ -11666,7 +11725,7 @@ const LANGS={
     "lst_tab_duplex": "Duplex",
     "lst_call_dial": "Chamar",
     "lst_call_answer": "Atender",
-    "lst_duplex_hint": "Duplex: o microfone permanece aberto enquanto o canal de áudio estiver pronto (sem PTT).",
+    "lst_duplex_hint": "No modo duplex, o microfone permanece aberto enquanto o canal de áudio estiver pronto (sem PTT).",
     "lst_phase_idle": "Em espera",
     "lst_phase_dialing": "A chamar…",
     "lst_phase_ringing": "A tocar…",
@@ -11680,7 +11739,7 @@ const LANGS={
     "lst_cause_rejected": "Rejeitada",
     "lst_cause_error": "Erro de ligação",
     "lst_cause_finished": "Terminada",
-    "lst_scan_list": "Lista de scan (TG)",
+    "lst_scan_list": "Lista de varrimento (TG)",
     "lst_scan_add": "Adicionar",
     "lst_scan_tx": "TX",
     "lst_scan_remove": "Remover",
@@ -11688,20 +11747,20 @@ const LANGS={
     "lst_scan_name_ph": "Nome (opcional)",
     "lst_scan_import": "Importar ficheiro",
     "lst_scan_export": "Exportar",
-    "lst_scan_file_hint": "Um TG por linha: World Wide (91), World Wide,91 ou 91,World Wide. CSV, TXT ou JSON.",
+    "lst_scan_file_hint": "Introduza um TG por linha nos formatos World Wide (91), World Wide,91 ou 91,World Wide. São aceites ficheiros CSV, TXT e JSON.",
     "lst_scan_imported": "{n} TG importados ({added} novos)",
-    "lst_scan_import_err": "Não foram encontrados talkgroups nesse ficheiro",
+    "lst_scan_import_err": "Não foram encontrados grupos de conversação nesse ficheiro",
     "sds_sent": "Enviada — ainda sem relatório de entrega",
     "sds_delivered": "Entregue ao rádio",
     "sds_failed": "Rejeitada pelo rádio (memória cheia ou função não suportada)",
     "lst_sds_filter_sent": "Enviadas",
     "radio_name_btn": "Nome",
     "radio_name_title": "Nome do rádio",
-    "radio_name_prompt": "Nome do ISSI {issi}, apresentado onde este rádio aparecer. Deixa vazio para remover.",
+    "radio_name_prompt": "Nome a apresentar para o ISSI {issi} sempre que este rádio aparecer. Deixe o campo em branco para remover o nome.",
     "radio_name_ph": "ex.: Dave MM7FDM",
-    "lst_scan_hint": "Marca um TG como TX (principal). Os restantes TG são escutados com prioridade inferior.",
+    "lst_scan_hint": "Marque um TG como TX (principal). A escuta dos restantes TG tem prioridade inferior.",
     "lst_ptt_space": "Barra de espaços",
-    "lst_ptt_busy": "Prime novamente para interromper (3 s)",
+    "lst_ptt_busy": "Prima novamente para interromper (3 s)",
     "lst_ptt_wait": "A aguardar TX…",
     "lst_phase_ptt_wait": "A aguardar TX…",
     "lst_activity": "Atividade",
@@ -11712,17 +11771,17 @@ const LANGS={
     "lst_live": "Em tempo real",
     "lst_groups_expand": "Mostrar grupos afiliados",
     "lst_groups_collapse": "Ocultar grupos afiliados",
-    "lst_groups_pop_title": "Talkgroups afiliados",
+    "lst_groups_pop_title": "Grupos de conversação afiliados",
     "lst_incoming_todo": "As chamadas privadas recebidas no ISSI do operador de despacho serão implementadas posteriormente (encaminhamento CMCE→LST).",
-    "cfg_need_select_brew": "Seleciona primeiro um perfil Brew (não o perfil sem ligação).",
-    "cfg_sheet_busy": "Fecha primeiro o formulário de perfil aberto.",
-    "cfg_editing": "A editar célula «{cell}» · Brew «{brew}». Altera os formulários abaixo e usa Atualizar ou Guardar como.",
+    "cfg_need_select_brew": "Selecione primeiro um perfil Brew com ligação.",
+    "cfg_sheet_busy": "Feche primeiro o formulário de perfil que está aberto.",
+    "cfg_editing": "A editar a célula «{cell}» e o perfil Brew «{brew}». Altere os formulários abaixo e selecione «Atualizar» ou «Guardar como».",
     "cfg_sec_live": "Definições em execução",
     "cfg_live_title": "Definições em execução",
     "cfg_save_live": "Guardar configuração ativa",
     "cfg_live_toggle": "Expandir para editar a configuração em execução",
-    "cfg_live_help": "As alterações aplicam-se apenas ao config.toml ativo — não são guardadas num perfil TMO/Brew. Usa Aplicar e reiniciar para as colocar em serviço.",
-    "cfg_live_apply_confirm": "Gravar as definições ativas no config.toml e reiniciar?",
+    "cfg_live_help": "As alterações aplicam-se apenas ao ficheiro config.toml ativo. Os perfis TMO e Brew mantêm-se inalterados. Para aplicar as alterações, selecione «Aplicar e reiniciar».",
+    "cfg_live_apply_confirm": "Guardar as definições ativas no ficheiro config.toml e reiniciar?",
     "cfg_raw_apply_confirm": "Guardar o config.toml em bruto e reiniciar?",
     "cfg_sec_rf": "RF",
     "cfg_rf_title": "Frequências",
@@ -11732,60 +11791,60 @@ const LANGS={
     "cfg_colour": "Código de cor",
     "cfg_rf_adv": "RF avançada",
     "cfg_hw_rf": "Hardware RF",
-    "cfg_hw_rf_help": "O dispositivo SDR é definido na Configuração inicial. Os ganhos/antenas dependem do driver. Usa vírgula ou ponto; deixa vazio para usar os valores predefinidos do dispositivo (chave omitida da configuração).",
+    "cfg_hw_rf_help": "O dispositivo SDR é definido na página Configuração inicial. Os ganhos e as antenas dependem do controlador. Use uma vírgula ou um ponto como separador decimal. Deixe o campo em branco para usar o valor predefinido do dispositivo. Nesse caso, a chave é omitida da configuração.",
     "cfg_hw_device": "Dispositivo",
     "cfg_hw_ppm_ph": "ex.: 0 ou -1.2",
-    "cfg_hw_ppm_hint": "Correção de frequência em PPM (vírgula ou ponto).",
+    "cfg_hw_ppm_hint": "Correção de frequência em ppm (vírgula ou ponto).",
     "cfg_hw_gain_ph": "ex.: {ex} — vazio = predefinido",
-    "cfg_hw_gain_hint": "Estágio de ganho Soapy em dB (vírgula ou ponto). Vazio omite a chave e usa a predefinição do dispositivo. Valor apenas ilustrativo; o intervalo depende do hardware.",
-    "cfg_hw_num_invalid": "Introduz um número (ex.: 9 ou 9,5) ou deixa vazio para usar a predefinição do dispositivo.",
+    "cfg_hw_gain_hint": "Ganho do estágio Soapy em dB (vírgula ou ponto). Se deixar o campo em branco, a chave é omitida e aplica-se o valor predefinido do dispositivo. O valor apresentado serve de exemplo. O intervalo depende do equipamento.",
+    "cfg_hw_num_invalid": "Introduza um número (por exemplo, 9 ou 9,5) ou deixe o campo em branco para usar o valor predefinido do dispositivo.",
     "cfg_hw_ant_default": "(predefinida)",
-    "cfg_freq_invalid": "Introduz uma frequência válida em MHz (ex.: 438.025 ou 438,025).",
+    "cfg_freq_invalid": "Introduza uma frequência válida em MHz (por exemplo, 438.025 ou 438,025).",
     "cfg_custom_duplex": "Separação duplex personalizada (MHz)",
-    "cfg_duplex_invalid": "Introduz uma separação duplex válida em MHz (ex.: 7.6 ou 7,6) ou deixa vazio.",
+    "cfg_duplex_invalid": "Introduza uma separação duplex válida em MHz (por exemplo, 7.6 ou 7,6) ou deixe o campo em branco.",
     "cfg_sec_network": "Rede",
     "cfg_net_title": "Identidade TETRA",
     "cfg_la": "Área de localização",
     "cfg_net_adv": "Rede / temporizadores avançados",
-    "cfg_timers_hint": "Temporizadores: vazio/repor = predefinição do motor. Prime «?» em cada campo para detalhes. Timeout de chamada 0 = ilimitado; T351 0 = desativado.",
-    "cfg_help_tx": "Frequência de downlink (TX) da estação base em MHz. Tem de corresponder à RX dos rádios. Sempre que possível, usa RX e portadora automáticos após definir TX.",
+    "cfg_timers_hint": "Para usar o valor predefinido, deixe o campo em branco ou reponha o valor inicial. Prima «?» junto a cada campo para obter mais informações. Se definir a duração máxima da chamada como 0, as chamadas ficam sem limite de duração. Se definir T351 como 0, desativa o registo periódico.",
+    "cfg_help_tx": "Frequência de emissão (TX) da estação base em MHz. Tem de corresponder à frequência RX dos rádios. Ao sair do campo, a estação calcula a banda, o desvio, a portadora principal e a frequência RX a partir da frequência TX e da separação duplex indicada abaixo. A opção «RX e portadora automáticos» faz o mesmo cálculo.",
     "cfg_help_rx": "Frequência de uplink (RX) da estação base em MHz. Geralmente TX menos a separação duplex. A opção RX e portadora automáticos calcula-a a partir de TX.",
     "cfg_help_colour": "Código de cor TETRA 0–63. Todos os rádios desta célula têm de usar o mesmo valor.",
-    "cfg_help_main_carrier": "Número da portadora TETRA do canal de controlo principal. Prefere RX e portadora automáticos, salvo se conheceres o valor.",
-    "cfg_help_freq_band": "Identificador da banda de frequências (ETSI). O valor predefinido 4 é habitual nas células de radioamador de 400 MHz — altera apenas se conheceres o plano de frequências.",
-    "cfg_help_duplex_id": "Identificador da tabela de separação duplex. Mantém a predefinição, salvo se usares uma separação não normalizada; nesse caso, prefere Separação duplex personalizada (MHz).",
-    "cfg_help_custom_duplex": "Separação duplex opcional em MHz (ex.: 7.6). Vazio = usar o identificador de separação duplex. Quando definida, substitui o identificador da tabela.",
+    "cfg_help_main_carrier": "Número da portadora TETRA do canal de controlo principal. Se desconhecer o valor, use a opção «RX e portadora automáticos».",
+    "cfg_help_freq_band": "Identificador da banda de frequências (ETSI). O valor predefinido 4 é habitual nas células de radioamador de 400 MHz. Altere-o apenas se conhecer o plano de frequências.",
+    "cfg_help_duplex_id": "Identificador da separação duplex (0–7) enviado aos rádios. Na banda 4 (400 MHz), os identificadores 0, 1, 3, 4 e 5 correspondem, respetivamente, a 10 MHz, 7 MHz, 8 MHz, 5 MHz e 9,5 MHz. Se a separação não constar da tabela, use o identificador programado nos rádios para essa separação (por exemplo, 7) e preencha «Separação duplex personalizada (MHz)».",
+    "cfg_help_custom_duplex": "Separação duplex opcional em MHz (por exemplo, 7,6 é guardado como 7600000 Hz). Deixe o campo em branco para usar o valor da tabela associado ao identificador de separação duplex. Se preencher o campo, a estação usa o valor indicado e continua a enviar o identificador aos rádios.",
     "cfg_help_freq_offset": "Ajuste fino da portadora em Hz (±6250 / ±12500). Geralmente 0.",
-    "cfg_help_reverse": "Inverte o sentido UL/DL do duplex. Pouco habitual; mantém desativado, salvo se o plano exigir funcionamento invertido.",
-    "cfg_help_hw_device": "Cadeia de configuração SoapySDR definida na Configuração inicial. Altera o dispositivo nessa página, não aqui.",
-    "cfg_help_ppm": "Correção de frequência em PPM (vírgula ou ponto). Vazio/repor não se aplica — geralmente 0.",
+    "cfg_help_reverse": "Inverte o sentido UL/DL da ligação duplex. Mantenha esta opção desativada, salvo se o plano de frequências exigir o funcionamento inverso.",
+    "cfg_help_hw_device": "Cadeia de configuração do dispositivo SoapySDR. Para mudar de dispositivo, abra a página Configuração inicial.",
+    "cfg_help_ppm": "Correção de frequência em ppm (vírgula ou ponto). O valor habitual é 0, mas alguns clones de SDR podem ter um desvio de 1–2 kHz. Nesses casos, os rádios Sepura ainda se registam, mas os Hytera não encontram a célula. Meça o desvio com um RTL-SDR e o utilitário tools/carrier-offset.py (consulte Docs/carrier-accuracy.md). Se a estação emitir abaixo da frequência prevista, introduza um valor positivo.",
     "cfg_help_rx_ant": "Porta de antena RX deste driver SDR. Vazio = predefinição do dispositivo.",
     "cfg_help_tx_ant": "Porta de antena TX deste driver SDR. Vazio = predefinição do dispositivo.",
-    "cfg_help_gain": "Estágio de ganho Soapy em dB. Vazio omite a chave (predefinição do dispositivo). O intervalo depende do hardware.",
+    "cfg_help_gain": "Ganho do estágio Soapy em dB. Se deixar o campo em branco, a chave é omitida e aplica-se o valor predefinido do dispositivo. O intervalo depende do equipamento.",
     "cfg_help_mcc": "Mobile Country Code (identidade da rede TETRA). Tem de corresponder à programação dos rádios.",
     "cfg_help_mnc": "Mobile Network Code. Tem de corresponder à programação dos rádios.",
     "cfg_help_la": "Location Area (LA), área de localização. Os rádios usam-na para selecionar a célula e efetuar o registo.",
     "cfg_help_tz": "Fuso horário IANA para o relógio da estação (ex.: Europe/Madrid). Não altera a temporização RF.",
-    "cfg_help_hangtime": "Segundos durante os quais a chamada de grupo permanece aberta sem emissor («grupo em utilização»). Uma nova PTT durante o hangtime mantém a mesma chamada. Predefinição: 5.",
-    "cfg_help_call_timeout": "Duração máxima de uma chamada de grupo (semelhante ao T310 ETSI), não de cada PTT. O hangtime mantém a chamada entre intervenções rápidas (LST/Brew), pelo que um QSO longo pode atingir este limite (cerca de 120 s por predefinição) e os rádios podem indicar PTT negada. Vazio/repor = 120. 0 = ilimitado. Aumenta ou define 0 para QSO longos via despacho.",
-    "cfg_help_ul_inact": "Se o emissor atual não enviar voz UL durante este número de segundos, a estação base força o fim da TX e entra em hangtime. Predefinição: 3 (tolera desvanecimentos breves/DTX).",
-    "cfg_help_t351": "Intervalo de registo periódico (semelhante ao T351). 0 = nunca expirar. Predefinição: 3600. Determina a frequência com que os rádios têm de se registar novamente.",
-    "cfg_help_syswide": "Anuncia serviços de âmbito do sistema em SYSINFO. Mantém ativo, salvo se precisares do comportamento em modo fallback.",
-    "cfg_help_recovery": "Após um reinício da BTS, a lista de registos fica vazia, mas os rádios podem considerar-se ainda registados. A recuperação proativa (esta opção, DESATIVADA por predefinição) guarda os ISSI conhecidos e envia D-LOCATION-UPDATE-COMMAND no arranque para forçar novo registo sem intervenção no rádio. A recuperação reativa permanece sempre ATIVA: quando um rádio desconhecido transmite (PTT/TG), recebe o comando uma vez. Ativa a recuperação proativa em picocélulas para repor de imediato a lista após Aplicar e reiniciar.",
+    "cfg_help_hangtime": "Tempo em segundos durante o qual a chamada de grupo se mantém aberta sem ninguém a transmitir (hangtime). Se premir novamente o PTT durante esse intervalo, a chamada mantém-se. O valor predefinido é 5 s.",
+    "cfg_help_call_timeout": "Duração máxima de uma chamada de grupo, incluindo todas as intervenções (semelhante ao T310 da ETSI). O hangtime mantém a chamada entre intervenções rápidas (LST/Brew). Por isso, um QSO longo pode atingir o limite e os rádios podem indicar que o PTT foi recusado. Deixe o campo em branco ou reponha o valor inicial para usar os 120 s predefinidos. Para QSO longos via despacho, aumente o limite ou defina 0 para permitir chamadas sem limite de duração.",
+    "cfg_help_ul_inact": "Se o emissor deixar de enviar voz no sentido ascendente (UL) durante este intervalo, a estação base termina a transmissão e entra em hangtime. O valor predefinido é 3 s para tolerar desvanecimentos breves ou intervalos de transmissão descontínua (DTX).",
+    "cfg_help_t351": "Intervalo de registo periódico em segundos (semelhante ao T351). Determina a frequência com que os rádios têm de renovar o registo. O valor predefinido é 3600. Com o valor 0, o registo nunca expira.",
+    "cfg_help_syswide": "Anuncia os serviços de âmbito do sistema em SYSINFO. Mantenha esta opção ativa, salvo se precisar do funcionamento em modo de recurso (fallback).",
+    "cfg_help_recovery": "Após um reinício da BTS, a lista de registos fica vazia, mas os rádios podem considerar-se ainda registados. A recuperação proativa, desativada por predefinição, guarda os ISSI conhecidos e envia D-LOCATION-UPDATE-COMMAND no arranque para que os rádios voltem a registar-se sem intervenção do operador. A recuperação reativa está sempre ativa. Quando um rádio desconhecido transmite (PTT/TG), recebe o comando uma vez. Nas picocélulas, ative a recuperação proativa para repor a lista de imediato após selecionar «Aplicar e reiniciar».",
     "cfg_recovery": "Recuperação após reinício (proativa)",
     "cfg_late_entry": "Late Entry",
     "cfg_help_late_entry": "Anuncia Late Entry em D-MLE-SYNC para os rádios esperarem D-SETUP de chamadas de grupo em curso (recomenda-se ativar).",
-    "cfg_help_voice": "Anuncia o serviço de voz. Mantém ativo em células de voz normais.",
-    "cfg_help_local_ssi": "Intervalos SSI tratados como locais (ex.: 0-90, 100-120). Avançado — mantém a predefinição, salvo se o plano de numeração exigir alterações.",
-    "cfg_help_brew_enable": "Ativa a ligação de transporte Brew. Desativado = célula sem ligação (ou usa o perfil LST Dispatch).",
-    "cfg_help_brew_host": "Nome de servidor ou IP do servidor Brew.",
+    "cfg_help_voice": "Anuncia o serviço de voz. Mantenha esta opção ativa nas células de voz normais.",
+    "cfg_help_local_ssi": "Intervalos de SSI tratados como locais (por exemplo, 0-90 e 100-120). Mantenha o valor predefinido, salvo se o plano de numeração exigir alterações.",
+    "cfg_help_brew_enable": "Ative a ligação de transporte Brew. Com esta opção desativada, a célula funciona sem ligação ao Core. Também pode usar o perfil LST Dispatch.",
+    "cfg_help_brew_host": "Nome ou endereço IP do servidor Brew.",
     "cfg_help_brew_port": "Porta WebSocket/TCP Brew (frequentemente 3003).",
-    "cfg_help_brew_tls": "Usa TLS para Brew. Tem de corresponder ao esperado pelo servidor Brew.",
+    "cfg_help_brew_tls": "A opção TLS da ligação Brew tem de corresponder à configuração do servidor Brew.",
     "cfg_help_brew_user": "Utilizador / SSID Brew (identificador numérico semelhante a ISSI para esta BTS no Core).",
-    "cfg_help_brew_pass": "Palavra-passe Brew. Mantém o valor oculto (••••) para preservar a palavra-passe atual ao guardar.",
+    "cfg_help_brew_pass": "Se alterar o servidor Brew, a porta, a opção TLS ou o nome de utilizador, volte a introduzir a palavra-passe. Caso contrário, mantenha o valor oculto (••••) para a conservar.",
     "cfg_help_brew_reconnect": "Segundos de espera antes de restabelecer a ligação após uma queda do Brew. Predefinição: 15.",
     "cfg_help_brew_sds": "Encaminha SDS entre a interface rádio e Brew quando ativo.",
-    "cfg_help_brew_rssi": "Exporta telemetria RSSI para Brew (tráfego adicional). Desativado, salvo se necessário.",
+    "cfg_help_brew_rssi": "Envia telemetria RSSI para o servidor Brew, o que gera tráfego adicional. Mantenha esta opção desativada, salvo se precisar destes dados.",
     "cfg_help_brew_lip": "Reencaminha todos os relatórios LIP UL para Brew no ISSI abaixo, independentemente do destino usado pelo rádio.",
     "cfg_help_brew_lip_issi": "ISSI de destino Brew para as posições LIP observadas (1–16777215).",
     "cfg_sec_brew": "Brew",
@@ -11802,8 +11861,8 @@ const LANGS={
     "cfg_advanced_warn": "Apenas para utilizadores avançados",
     "cfg_sec_advanced": "Avançado",
     "cfg_apply_confirm": "Aplicar os perfis de célula × Brew selecionados e reiniciar? Será criada uma cópia de segurança do config.toml atual.",
-    "cfg_need_name": "Introduz um nome de perfil.",
-    "cfg_need_select": "Seleciona primeiro um perfil.",
+    "cfg_need_name": "Introduza um nome de perfil.",
+    "cfg_need_select": "Selecione primeiro um perfil.",
     "cfg_deleted": "✓ Eliminado",
     "cfg_applied": "✓ Aplicado — a reiniciar…",
     "cfg_updated": "✓ Perfil guardado",
@@ -11816,21 +11875,21 @@ const LANGS={
     "srvn_roll": "Atualização do servidor Brew revertida",
     "update_available": "Atualização disponível",
     "update_title": "Atualização OTA",
-    "update_confirm": "Obter a versão mais recente do canal {channel} (branch {branch}) e recompilar?\nO serviço reiniciará automaticamente se for necessária uma nova compilação.",
+    "update_confirm": "Obter a versão mais recente do canal {channel} (ramo {branch}) e recompilar?\nSe for necessária uma nova compilação, o serviço reinicia automaticamente.",
     "ota_channel_title": "Canal OTA",
     "ota_channel_stable": "Estável (main)",
     "ota_channel_beta": "Beta",
-    "ota_channel_help": "O canal estável acompanha a branch main (anteriormente bost). Beta = versões de teste. Em breve: mudança de nome para PTBS (Personal Tetra Base Station) — executa uma atualização OTA nesta versão de transição.",
+    "ota_channel_help": "Por predefinição, as atualizações usam o repositório e o ramo de onde a estação foi instalada, mesmo que seja um fork. Os canais Estável e Beta usam os ramos main e beta do repositório original, respetivamente. A opção «URL Git personalizado» permite escolher qualquer repositório e ramo.",
     "ota_channel_saved": "✓ Canal guardado — as verificações usam {channel} ({branch}).",
     "ota_channel_save_fail": "✗ Não foi possível guardar o canal OTA",
     "ota_check": "Procurar atualizações",
     "ota_checking": "A procurar atualizações…",
     "ota_whats_new": "Novidades",
-    "ota_changelog_unavailable": "Não foi possível carregar a lista de alterações. Podes atualizar na mesma.",
+    "ota_changelog_unavailable": "Não foi possível carregar a lista de alterações. Pode prosseguir com a atualização.",
     "ota_review_to": "Atualizar para {target}",
     "ota_review_from": "A partir de {current}",
     "ota_up_to_date": "✓ Já atualizado no canal {channel} ({latest}).",
-    "ota_check_failed": "Não foi possível contactar o GitHub para procurar atualizações (rede/TLS). Tenta novamente dentro de um minuto.",
+    "ota_check_failed": "Não foi possível contactar o GitHub para procurar atualizações (rede/TLS). Tente novamente dentro de um minuto.",
     "ota_step_channel": "1 · Canal",
     "ota_step_notes": "2 · Novidades",
     "ota_step_progress": "3 · Progresso",
@@ -11838,10 +11897,10 @@ const LANGS={
     "ota_notes_from_changelog": "Do CHANGELOG",
     "ota_notes_from_release": "Da versão publicada no GitHub",
     "ota_notes_from_commits": "Dos commits recentes",
-    "update_running": "A atualizar… não feches esta janela.",
+    "update_running": "A atualizar… Não feche esta janela.",
     "update_done_ok": "✓ Atualização concluída. A reiniciar…",
     "update_done_current": "✓ Já atualizado — não é necessário recompilar.",
-    "update_done_err": "✗ A atualização falhou. Abre os detalhes para consultar o registo.",
+    "update_done_err": "✗ A atualização falhou. Abra os detalhes para consultar o registo.",
     "update_close": "Fechar",
     "update_show_log": "Mostrar detalhes",
     "update_hide_log": "Ocultar detalhes",
@@ -11855,18 +11914,18 @@ const LANGS={
     "update_phase_error": "A atualização falhou",
     "update_waiting": "A aguardar o primeiro estado…",
     "update_elapsed": "Decorridos {m} min {s} s",
-    "update_elapsed_hint": "A compilação num Pi pode demorar 10–20 minutos; não desligues a alimentação.",
+    "update_elapsed_hint": "A compilação num Pi pode demorar 10–20 minutos. Não desligue a alimentação.",
     "update_lost_link": "Ligação à estação interrompida (normal durante o reinício após OTA). A aguardar que fique disponível…",
     "update_build_hint": "Etapa demorada: a compilar o código do painel. O progresso pode permanecer inalterado durante vários minutos.",
     "update_tip_sync": "A obter e sincronizar o código com o canal selecionado…",
     "update_tip_install": "A copiar o novo executável…",
-    "update_tip_restart": "O serviço vai reiniciar em breve — mantém esta janela aberta.",
+    "update_tip_restart": "O serviço vai reiniciar em breve. Mantenha esta janela aberta.",
     "restart_wait_title": "A reiniciar…",
     "restart_wait_body": "A aguardar que a estação volte a ficar ligada. A página será recarregada automaticamente. Se a autenticação estiver ativa, será necessário iniciar sessão novamente.",
     "restart_wait_ota_title": "A aplicar a atualização…",
-    "restart_wait_ota_body": "O serviço está a reiniciar com a nova compilação. Num Pi, isto pode demorar alguns minutos após uma compilação exigente. A página será recarregada automaticamente — evita desligar a alimentação, salvo se a estação ficar indisponível por mais de 15 minutos.",
+    "restart_wait_ota_body": "O serviço está a reiniciar com a nova versão. Num Pi, o reinício pode demorar alguns minutos após uma compilação exigente. A página será recarregada automaticamente. Evite desligar a alimentação, salvo se a estação ficar indisponível durante mais de 15 minutos.",
     "restart_wait_retry": "Repetir / Recarregar",
-    "restart_wait_timeout": "A estação não voltou no tempo previsto. Verifica a alimentação e executa: systemctl status bluestation-bs — depois prime Repetir. Desliga e volta a ligar a alimentação apenas como último recurso.",
+    "restart_wait_timeout": "A estação não voltou a ficar disponível no tempo previsto. Verifique a alimentação, execute «systemctl status bluestation-bs» e prima «Repetir / Recarregar». Só em último recurso deve desligar e voltar a ligar a alimentação.",
     "system": "Sistema",
     "sys_info": "Informação do sistema",
     "sys_hostname": "Nome do sistema",
@@ -11881,15 +11940,15 @@ const LANGS={
     "network": "Rede",
     "network_links": "Ligações",
     "network_ethernet": "Ethernet",
-    "network_wifi_sec": "WiFi",
-    "network_primary_hint": "O endereço da rota predefinida é usado pelo U-STATUS e pelo tráfego de saída. Podes abrir o painel em qualquer IP apresentado.",
+    "network_wifi_sec": "Wi-Fi",
+    "network_primary_hint": "O U-STATUS e o tráfego de saída usam o endereço da rota predefinida. Pode abrir o painel em qualquer um dos endereços IP apresentados.",
     "network_default_route": "ROTA PREDEFINIDA",
     "network_iface": "Interface",
     "network_kind": "Tipo",
     "network_state": "Estado",
     "network_no_links": "Nenhuma interface de rede encontrada.",
     "network_kind_ethernet": "Ethernet",
-    "network_kind_wifi": "WiFi",
+    "network_kind_wifi": "Wi-Fi",
     "network_kind_other": "Outra",
     "network_conn_wired": "Ligação por cabo",
     "network_nm_connected": "Ligado",
@@ -11899,7 +11958,7 @@ const LANGS={
     "network_nm_disconnecting": "A desligar",
     "network_nm_unmanaged": "Não gerida",
     "network_nm_deactivating": "A desativar",
-    "eth_warn_lose_access": "Se estiveres ligado por Ethernet, desligar o perfil da ligação por cabo pode interromper esta sessão. Mantém WiFi ou outra via de acesso disponível.",
+    "eth_warn_lose_access": "Se estiver ligado por Ethernet, desativar o perfil da ligação por cabo pode interromper esta sessão. Mantenha o Wi-Fi ou outra via de acesso disponível.",
     "eth_no_saved": "Sem perfis Ethernet guardados.",
     "eth_connected": "LIGADO",
     "wifi_status": "Ligação atual",
@@ -11907,8 +11966,8 @@ const LANGS={
     "wifi_visible": "Redes disponíveis",
     "wifi_loading": "A carregar…",
     "wifi_scanning": "A procurar…",
-    "wifi_no_device": "Nenhum dispositivo WiFi detetado neste sistema.",
-    "wifi_radio_disabled": "O rádio WiFi está desativado.",
+    "wifi_no_device": "Nenhum dispositivo Wi-Fi detetado neste sistema.",
+    "wifi_radio_disabled": "O rádio Wi-Fi está desativado.",
     "wifi_not_connected": "Sem ligação a uma rede.",
     "wifi_no_saved": "Sem redes guardadas.",
     "wifi_no_networks": "Sem redes ao alcance.",
@@ -11931,10 +11990,10 @@ const LANGS={
     "wifi_add_hidden": "Rede oculta",
     "wifi_scan": "Procurar",
     "wifi_refresh": "Atualizar",
-    "wifi_radio_off": "Desativar WiFi",
-    "wifi_radio_on": "Ativar WiFi",
-    "wifi_warn_lose_access": "Se acederes ao painel por WiFi, mudar de rede pode interromper temporariamente a ligação. Garante uma via de acesso alternativa (Ethernet ou uma rede funcional conhecida).",
-    "wifi_reconnect_hint": "Desligar termina apenas o perfil ativo — o NetworkManager pode restabelecer a ligação automaticamente. Usa Desativar WiFi para manter o rádio desligado.",
+    "wifi_radio_off": "Desativar Wi-Fi",
+    "wifi_radio_on": "Ativar Wi-Fi",
+    "wifi_warn_lose_access": "Se aceder ao painel por Wi-Fi, mudar de rede pode interromper temporariamente a ligação. Garanta uma via de acesso alternativa por Ethernet ou por uma rede que saiba estar operacional.",
+    "wifi_reconnect_hint": "A opção «Desligar» desliga apenas o perfil ativo. O NetworkManager pode restabelecer a ligação automaticamente. Para manter o rádio desligado, selecione «Desativar Wi-Fi».",
     "wifi_err_no_ssid": "O SSID é obrigatório",
     "sys_sensors": "Sensores de hardware do sistema",
     "sys_sensors_empty": "Nenhum sensor detetado neste sistema.",
@@ -11952,7 +12011,7 @@ const LANGS={
     "sys_title": "Sistema",
     "sys_sec_control": "Controlo",
     "sys_control_title": "Controlo do serviço",
-    "sys_control_help": "Reinicia a estação, suspende a stack rádio (o painel mantém-se disponível), desliga completamente o Pi ou obtém o código do GitHub e recompila (OTA).",
+    "sys_control_help": "Reinicie a estação, suspenda o serviço de rádio mantendo o painel disponível, desligue o Pi por completo ou obtenha o código do GitHub e recompile-o (OTA).",
     "sys_sec_status": "Estado",
     "sys_sec_host": "Sistema anfitrião",
     "sys_sec_radio": "Hardware rádio",
@@ -11961,13 +12020,13 @@ const LANGS={
     "sys_sec_sds": "Difusão SDS",
     "sys_refresh": "Atualizar",
     "sys_probe": "Detetar",
-    "sys_soapy_idle": "Prime Detetar para procurar dispositivos SoapySDR.",
+    "sys_soapy_idle": "Prima «Detetar» para procurar dispositivos SoapySDR.",
     "sys_temp_hot": "MUITO QUENTE",
     "sys_temp_warm": "Quente",
     "sys_temp_ok": "OK",
     "sys_sec_account": "Conta",
     "sys_account_title": "Acesso ao painel",
-    "sys_account_help": "Altera aqui as credenciais do painel. Uma conta por estação — não faz parte dos perfis de célula/Brew.",
+    "sys_account_help": "Altere aqui as credenciais de acesso ao painel. Cada estação tem uma única conta, independente dos perfis de célula e dos perfis Brew.",
     "sys_account_user": "Utilizador",
     "sys_account_change": "Alterar credenciais",
     "sys_account_current_pass": "Palavra-passe atual",
@@ -11977,14 +12036,14 @@ const LANGS={
     "sys_account_confirm": "Confirmar nova palavra-passe",
     "sys_account_save": "Guardar",
     "sys_account_enable_title": "Ativar autenticação",
-    "sys_account_enable_help": "O acesso ao painel está aberto. Define um utilizador e uma palavra-passe para exigir o início de sessão.",
+    "sys_account_enable_help": "O acesso ao painel está aberto. Defina um nome de utilizador e uma palavra-passe para exigir o início de sessão.",
     "sys_account_enable_btn": "Ativar autenticação",
     "sys_account_open": "ABERTO",
     "sys_account_protected": "PROTEGIDO",
-    "sys_account_ok": "Guardado — inicia sessão novamente",
+    "sys_account_ok": "Alterações guardadas. Inicie sessão novamente.",
     "sys_account_err": "Não foi possível guardar",
     "sys_account_need_cur": "A palavra-passe atual é obrigatória",
-    "sys_account_need_change": "Define um novo utilizador e/ou palavra-passe",
+    "sys_account_need_change": "Defina um novo nome de utilizador, uma nova palavra-passe ou ambos.",
     "sys_account_mismatch": "As palavras-passe não coincidem",
     "sys_ports_title": "Portas do painel",
     "sys_ports_help": "HTTPS é necessário para aceder ao microfone no LST. O modo padrão usa a porta 443 (HTTP 80 redireciona). O modo de porta alta usa apenas HTTPS 8443 quando as portas 80/443 estão ocupadas por outros serviços. Alterar as portas reinicia a estação.",
@@ -11992,13 +12051,13 @@ const LANGS={
     "sys_ports_standard": "Padrão (80 → 443)",
     "sys_ports_high": "Porta alta (apenas HTTPS 8443)",
     "sys_ports_apply": "Aplicar e reiniciar",
-    "sys_ports_confirm": "Após o reinício, abre {url}. Continuar?",
+    "sys_ports_confirm": "Após o reinício, abra {url}. Continuar?",
     "sys_ports_ok": "Guardado — a reiniciar…",
     "sys_ports_err": "Não foi possível alterar as portas",
-    "sys_ports_custom": "Portas personalizadas na configuração — escolhe uma predefinição para mudar.",
+    "sys_ports_custom": "A configuração usa portas personalizadas. Para as alterar, escolha uma predefinição.",
     "sys_sec_backup": "Cópia de segurança",
     "sys_backup_title": "Cópia de segurança da estação",
-    "sys_backup_help": "Descarrega um ficheiro completo da estação (.bptbs): configuração ativa, perfis de célula/Brew, ficheiros de configuração inicial/fallback e palavras-passe WiFi guardadas. A importação substitui esta estação (mantém o canal OTA) e reinicia-a.",
+    "sys_backup_help": "Descarregue um ficheiro de cópia de segurança completa da estação (.bptbs). Inclui a configuração ativa, os perfis de célula e Brew, os ficheiros de configuração inicial e de recurso e as palavras-passe de Wi-Fi guardadas. A importação substitui a configuração e os perfis da estação, mantém o canal OTA e reinicia a estação.",
     "sys_backup_export": "Exportar .bptbs",
     "sys_backup_import": "Importar .bptbs",
     "sys_backup_export_ok": "Cópia de segurança descarregada",
@@ -12013,29 +12072,29 @@ const LANGS={
     "geo_lon": "Longitude do Bost FlowStation",
     "telegram": "Telegram",
     "tg_title": "Alertas Telegram",
-    "tg_help": "Recebe mensagens Telegram imediatas quando ocorre um evento na estação — registo ou desligação de um rádio, ligação ou queda do transporte, receção de uma posição ou aviso/erro da stack.",
+    "tg_help": "Receba alertas imediatos no Telegram quando um rádio se regista ou perde a ligação, a ligação de transporte é estabelecida ou interrompida, chega uma atualização de posição ou o sistema regista um aviso ou erro.",
     "tg_enabled": "Ativar alertas Telegram",
     "tg_test": "Enviar teste",
     "tg_testing": "A enviar teste…",
     "tg_test_ok": "✓ Teste enviado para {n} conversa(s)",
     "tg_howto_title": "Configuração — 4 passos",
-    "tg_step1": "No Telegram, abre @BotFather, envia /newbot e segue as instruções. Copia o token fornecido para o bot.",
-    "tg_step2": "Cola o token abaixo e prime Verificar — deverá aparecer o @username do bot.",
-    "tg_step3": "Abre uma conversa com o novo bot (ou adiciona-o a um grupo) e envia uma mensagem, por exemplo /start.",
-    "tg_step4": "Prime «Detetar Chat ID», adiciona a conversa aos destinatários e guarda. Usa «Enviar teste» para confirmar.",
+    "tg_step1": "No Telegram, abra uma conversa com @BotFather, envie /newbot e siga as instruções. Copie o token fornecido para o bot.",
+    "tg_step2": "Cole o token abaixo e prima «Verificar». Deverá aparecer o @username do bot.",
+    "tg_step3": "Abra uma conversa com o novo bot ou adicione-o a um grupo. Envie-lhe uma mensagem, por exemplo /start.",
+    "tg_step4": "Prima «Detetar Chat ID», adicione a conversa aos destinatários e prima «Guardar». Para confirmar, selecione «Enviar teste».",
     "tg_bot_title": "Token do bot",
     "tg_bot_help": "O token do @BotFather tem o formato 123456789:AAExampleTokenString. É guardado de forma oculta e não volta a ser apresentado na íntegra.",
     "tg_verify": "Verificar",
     "tg_verifying": "A verificar…",
     "tg_recipients_title": "Destinatários (Chat ID)",
-    "tg_recipients_help": "Cada alerta é enviado a todos os destinatários. Um ID positivo corresponde a uma conversa privada; um ID negativo corresponde a um grupo ou canal.",
+    "tg_recipients_help": "Cada alerta é enviado a todos os destinatários. Um ID positivo corresponde a uma conversa privada e um ID negativo corresponde a um grupo ou canal.",
     "tg_detect": "Detetar Chat ID",
     "tg_detecting": "A ler mensagens recentes…",
-    "tg_detect_none": "Nenhuma mensagem recente encontrada. Envia primeiro uma mensagem ao bot e tenta novamente.",
-    "tg_detect_found": "Conversas que enviaram mensagens ao bot — prime Adicionar:",
+    "tg_detect_none": "Não foram encontradas mensagens recentes. Envie primeiro uma mensagem ao bot e tente novamente.",
+    "tg_detect_found": "Estas conversas enviaram mensagens ao bot. Prima «Adicionar» para as incluir nos destinatários.",
     "tg_add": "Adicionar",
     "tg_no_recipients": "Ainda sem destinatários.",
-    "tg_invalid_chat": "Introduz um Chat ID válido.",
+    "tg_invalid_chat": "Introduza um Chat ID válido.",
     "tg_categories_title": "Categorias de alerta",
     "tg_cat_connect": "Rádio ligado",
     "tg_cat_disconnect": "Rádio desligado",
@@ -12070,7 +12129,7 @@ const LANGS={
     "ui_ric_to_issi": "RIC para ISSI",
     "ui_ric_to_gssi": "RIC para GSSI",
     "ui_message_text_is_empty": "O texto da mensagem está vazio",
-    "ui_set_callsign_or_transmitter_group": "Define o indicativo ou o grupo de emissores",
+    "ui_set_callsign_or_transmitter_group": "Defina o indicativo ou o grupo de emissores",
     "ui_send_failed": "Falha no envio",
     "ui_active_dialogs": " diálogos ativos",
     "ui_invalid_local_ssi_range": "Intervalo SSI local inválido: ",
@@ -12086,7 +12145,7 @@ const LANGS={
     "ui_selected_gssi": "GSSI selecionado: ",
     "ui_edit_gssi": "Editar GSSI ",
     "ui_new_dgna_group": "Novo grupo DGNA",
-    "ui_set_a_valid_gssi_first": "Define primeiro um GSSI válido",
+    "ui_set_a_valid_gssi_first": "Defina primeiro um GSSI válido",
     "ui_updated_gssi": "GSSI atualizado: ",
     "ui_in_the_local_library_and_queued_dgna_update_to": " na biblioteca local e atualização DGNA em fila para ",
     "ui_in_the_local_library_but_backend_update_could_not_be_sent": " na biblioteca local, mas não foi possível enviar a atualização ao backend",
@@ -12096,8 +12155,8 @@ const LANGS={
     "ui_saved_gssi": "GSSI guardado: ",
     "ui_parse_failed": "falha de interpretação",
     "ui_unnamed_group": "Grupo sem nome",
-    "ui_select_a_group_from_the_library_first": "Seleciona primeiro um grupo da biblioteca",
-    "ui_select_at_least_one_target_radio": "Seleciona pelo menos um rádio de destino",
+    "ui_select_a_group_from_the_library_first": "Selecione primeiro um grupo da biblioteca",
+    "ui_select_at_least_one_target_radio": "Selecione pelo menos um rádio de destino",
     "ui_all_radios": "todos os rádios",
     "ui_selected_radio_s": " rádio(s) selecionado(s)",
     "ui_is_static_and_cannot_be_deleted": " é estático e não pode ser eliminado",
@@ -12139,7 +12198,7 @@ const LANGS={
     "ui_blue": "Azul",
     "ui_cell_status": "Estado da célula",
     "ui_read_only_public_overview": "Visão geral pública, apenas para consulta",
-    "ui_log_in_for_full_access_and_controls": "Inicia sessão para aceder a todas as funções e controlos.",
+    "ui_log_in_for_full_access_and_controls": "Inicie sessão para aceder a todas as funções e controlos.",
     "ui_apagado": "Desligado",
     "ui_dgna_actions": "Ações DGNA",
     "ui_0_selected": "0 selecionados",
@@ -12163,7 +12222,7 @@ const LANGS={
     "ui_notify_telegram": "Notificar Telegram",
     "ui_title_prefix": "Prefixo do título",
     "ui_max_text_chars": "Máximo de caracteres de texto",
-    "ui_timeout_s": "Timeout (s)",
+    "ui_timeout_s": "Tempo limite (s)",
     "ui_callsign": "Indicativo",
     "ui_recipient": "Destinatário",
     "ui_paths": "Percursos",
@@ -12188,7 +12247,7 @@ const LANGS={
     "ui_forward_to_telegram": "Encaminhar para Telegram",
     "ui_telegram_prefix": "Prefixo Telegram",
     "ui_telegram_ric_filter": "Filtro RIC para Telegram",
-    "ui_uses_the_existing_telegram_alert_configuration_and_recipients": "Usa a configuração e os destinatários existentes dos alertas Telegram.",
+    "ui_uses_the_existing_telegram_alert_configuration_and_recipients": "O encaminhamento utiliza a configuração e os destinatários dos alertas do Telegram.",
     "ui_callsign_recipients": "Indicativos dos destinatários",
     "ui_transmitter_groups": "Grupos de emissores",
     "ui_emergency": "Emergência",
@@ -12222,7 +12281,7 @@ const LANGS={
     "ui_main_carrier": "Portadora principal",
     "ui_freq_band": "Banda de frequências",
     "ui_duplex_spacing_id": "ID de separação duplex",
-    "ui_freq_offset_hz": "Offset de frequência (Hz)",
+    "ui_freq_offset_hz": "Desvio de frequência (Hz)",
     "ui_reverse_operation": "Funcionamento invertido",
     "ui_rx_antenna": "Antena RX",
     "ui_tx_antenna": "Antena TX",
@@ -12236,14 +12295,14 @@ const LANGS={
     "ui_tx_gain_pga": "Ganho TX PGA",
     "ui_timezone_iana": "Fuso horário (IANA)",
     "ui_hangtime_s": "Hangtime (s)",
-    "ui_call_timeout_s": "Timeout de chamada (s)",
+    "ui_call_timeout_s": "Duração máxima da chamada (s)",
     "ui_ul_inactivity_s": "Inatividade UL (s)",
     "ui_t351_periodic_reg_s": "T351 / registo periódico (s)",
     "ui_system_wide_services": "Serviços de âmbito do sistema",
     "ui_voice_service": "Serviço de voz",
     "ui_local_ssi_ranges": "Intervalos SSI locais",
     "ui_port": "Porta",
-    "ui_reconnect_delay_s": "Espera de religação (s)",
+    "ui_reconnect_delay_s": "Espera antes de restabelecer a ligação (s)",
     "ui_station_health": "Diagnóstico da estação",
     "ui_waiting_for_the_first_health_snapshot": "A aguardar a primeira amostra de diagnóstico…",
     "ui_system_domains": "Áreas do sistema",
@@ -12313,7 +12372,7 @@ const LANGS={
     "ui_all_domains_nominal_2": "Todas as áreas em estado nominal",
     "ui_action": "Ação: ",
     "ui_uptime": "Tempo de funcionamento: ",
-    "ui_sip_bridge_is_configured_but_not_active": "A Bridge SIP está configurada, mas não está ativa.",
+    "ui_sip_bridge_is_configured_but_not_active": "A ponte SIP está configurada, mas não está ativa.",
     "ui_dapnet_worker_is_not_active": "O processo DAPNET não está ativo.",
     "ui_geoalarm_is_not_active": "O GeoAlarm não está ativo.",
     "ui_rwth_callsign_missing": "Falta o indicativo RWTH",
@@ -12322,41 +12381,630 @@ const LANGS={
     "ui_no_forwarding_path_enabled": "nenhum percurso de encaminhamento ativo",
     "ui_no_forwarding": "sem encaminhamento",
     "ui_no_input_source_enabled": "nenhuma fonte de entrada ativa",
-    "ui_open_the_asterisk_sip_page_or_wait_for_the_next_refresh": "Abre a página Asterisk SIP ou aguarda a próxima atualização.",
-    "ui_open_the_dapnet_page_or_wait_for_the_next_refresh": "Abre a página DAPNET ou aguarda a próxima atualização.",
-    "ui_open_the_geoalarm_page_or_wait_for_the_next_refresh": "Abre a página GeoAlarm ou aguarda a próxima atualização.",
+    "ui_open_the_asterisk_sip_page_or_wait_for_the_next_refresh": "Abra a página Asterisk SIP ou aguarde a próxima atualização.",
+    "ui_open_the_dapnet_page_or_wait_for_the_next_refresh": "Abra a página DAPNET ou aguarde a próxima atualização.",
+    "ui_open_the_geoalarm_page_or_wait_for_the_next_refresh": "Abra a página GeoAlarm ou aguarde a próxima atualização.",
     "ui_the_tetra_core_loop_is_processing_tdma_frames_in_real_time": "O ciclo principal TETRA está a processar tramas TDMA em tempo real.",
     "ui_time_between_tdma_ticks_is_higher_than_expected_the_sdr_usb_link_or_the_cpu": "O intervalo entre ciclos TDMA é superior ao esperado — a ligação SDR/USB ou a CPU está atrasada em relação ao tempo real. As chamadas ainda funcionam, mas a margem de temporização é reduzida.",
-    "ui_check_cpu_load_temperature_on_the_system_tab_or_top": "Verifica a carga e a temperatura da CPU na aba Sistema (ou com `top`).",
-    "ui_look_for_too_late_to_produce_tx_block_sdr_underrun_lines_in_the_log": "Procura mensagens «Too late to produce TX block» / underrun SDR no registo.",
-    "ui_make_sure_no_other_heavy_process_is_starving_the_bts_it_runs_at_fifo_priori": "Garante que nenhum processo exigente está a retirar recursos à BTS (que usa prioridade FIFO).",
-    "ui_the_stack_stopped_processing_tdma_frames_calls_and_sds_will_fail_and_radios": "A stack deixou de processar tramas TDMA. As chamadas e SDS vão falhar e os rádios podem perder o registo. Este é o estado mais grave.",
-    "ui_check_the_log_for_a_panic_or_repeated_sdr_errors": "Consulta o registo para identificar um panic ou erros SDR repetidos.",
-    "ui_restart_the_service_systemctl_restart_unit": "Reinicia o serviço: `systemctl restart <unit>`.",
-    "ui_enable_the_software_watchdog_so_this_auto_recovers_health_restart_on_core_s": "Ativa o watchdog de software para recuperação automática: `[health] restart_on_core_stall = true`.",
+    "ui_check_cpu_load_temperature_on_the_system_tab_or_top": "Verifique a carga e a temperatura da CPU no separador Sistema ou com o comando `top`.",
+    "ui_look_for_too_late_to_produce_tx_block_sdr_underrun_lines_in_the_log": "Procure no registo mensagens «Too late to produce TX block» ou avisos de falta de dados no SDR (underrun).",
+    "ui_make_sure_no_other_heavy_process_is_starving_the_bts_it_runs_at_fifo_priori": "Verifique se algum processo exigente está a privar a BTS dos recursos necessários. A BTS funciona com prioridade FIFO.",
+    "ui_the_stack_stopped_processing_tdma_frames_calls_and_sds_will_fail_and_radios": "O serviço de rádio deixou de processar tramas TDMA. As chamadas e as mensagens SDS vão falhar e os rádios podem perder o registo. Este é o estado mais grave.",
+    "ui_check_the_log_for_a_panic_or_repeated_sdr_errors": "Consulte o registo para identificar um erro do tipo «panic» ou erros repetidos do SDR.",
+    "ui_restart_the_service_systemctl_restart_unit": "Reinicie o serviço com o comando `systemctl restart <unit>`.",
+    "ui_enable_the_software_watchdog_so_this_auto_recovers_health_restart_on_core_s": "Para permitir a recuperação automática, ative o watchdog de software com `[health] restart_on_core_stall = true`.",
     "ui_the_brew_tetrapack_interconnect_is_up_calls_sds_route_to_other_cells_brandm": "A interligação Brew/TetraPack está ativa — as chamadas/SDS são encaminhadas para outras células e para o BrandMeister.",
     "ui_the_brew_tetrapack_backhaul_is_down_the_cell_still_works_locally_but_calls_": "A ligação de transporte Brew/TetraPack está DESLIGADA. A célula continua a funcionar localmente, mas as chamadas e SDS de/para outras células ou BrandMeister não serão encaminhadas.",
-    "ui_check_network_internet_connectivity_from_the_pi_to_the_brew_server": "Verifica a ligação de rede/Internet entre o Pi e o servidor Brew.",
-    "ui_verify_the_brew_host_port_credentials_on_the_config_tab": "Verifica o servidor, a porta e as credenciais de [brew] na aba Configuração.",
-    "ui_confirm_the_brew_server_is_reachable_the_station_auto_reconnects_when_it_co": "Confirma que o servidor Brew está acessível. A estação restabelece a ligação automaticamente quando voltar a estar disponível.",
-    "ui_attached_radios_are_being_heard_on_the_air": "Os rádios associados estão a ser recebidos pela interface rádio.",
-    "ui_registered_radios_have_not_transmitted_for_a_while_they_may_have_left_cover": "Os rádios registados não transmitem há algum tempo. Podem ter saído da cobertura sem se desregistarem ou a RX pode ter degradado.",
-    "ui_check_the_antenna_feedline_and_the_rx_gain": "Verifica a antena, o cabo de alimentação RF e o ganho RX.",
-    "ui_confirm_the_radios_are_actually_in_range_and_powered_on": "Confirma que os rádios estão efetivamente ligados e dentro da cobertura.",
+    "ui_check_network_internet_connectivity_from_the_pi_to_the_brew_server": "Verifique a ligação de rede entre o Pi e o servidor Brew, incluindo o acesso à Internet se necessário.",
+    "ui_verify_the_brew_host_port_credentials_on_the_config_tab": "No separador Configuração, verifique o servidor, a porta e as credenciais na secção [brew].",
+    "ui_confirm_the_brew_server_is_reachable_the_station_auto_reconnects_when_it_co": "Confirme que o servidor Brew está acessível. Quando o servidor voltar a estar disponível, a estação restabelece a ligação automaticamente.",
+    "ui_attached_radios_are_being_heard_on_the_air": "A estação está a receber transmissões dos rádios associados pela interface rádio.",
+    "ui_registered_radios_have_not_transmitted_for_a_while_they_may_have_left_cover": "Os rádios registados não transmitem há algum tempo. Podem ter saído da zona de cobertura sem se desregistarem ou a qualidade da receção pode ter piorado.",
+    "ui_check_the_antenna_feedline_and_the_rx_gain": "Verifique a antena, a linha de transmissão e o ganho RX.",
+    "ui_confirm_the_radios_are_actually_in_range_and_powered_on": "Confirme que os rádios estão ligados e dentro da zona de cobertura.",
     "ui_truly_gone_radios_are_pruned_automatically_at_the_t351_interval": "Os rádios que deixaram a cobertura são removidos automaticamente no intervalo T351.",
     "ui_downlink_mcch_and_sds_queues_are_draining_normally": "As filas de downlink (MCCH) e SDS estão a ser processadas normalmente.",
     "ui_the_downlink_or_sds_queue_is_filling_faster_than_it_drains_too_much_signall": "A fila de downlink ou SDS está a encher mais depressa do que é processada — excesso de sinalização/SDS, um rádio com ligações intermitentes ou perda de blocos TX no SDR.",
-    "ui_check_the_sds_log_for_a_radio_spamming_retransmits_or_a_flood_of_broadcasts": "Consulta o registo SDS para identificar retransmissões excessivas de um rádio ou um volume elevado de difusões.",
-    "ui_reduce_home_mode_display_broadcast_sds_rate_if_it_is_heavy": "Reduz a frequência de Home-Mode-Display / difusão SDS se for excessiva.",
-    "ui_check_sdr_tx_health_on_the_rf_tab_for_dropped_blocks": "Verifica o estado de TX do SDR na aba RF para identificar blocos perdidos.",
+    "ui_check_the_sds_log_for_a_radio_spamming_retransmits_or_a_flood_of_broadcasts": "Consulte o registo SDS para identificar um rádio com retransmissões excessivas ou um volume elevado de difusões.",
+    "ui_reduce_home_mode_display_broadcast_sds_rate_if_it_is_heavy": "Se a frequência de envio de mensagens Home-Mode-Display ou de difusões SDS for excessiva, reduza-a.",
+    "ui_check_sdr_tx_health_on_the_rf_tab_for_dropped_blocks": "No separador RF, verifique o estado de TX do SDR para identificar blocos perdidos.",
     "ui_the_downlink_sds_backlog_is_severe_grants_signalling_and_messages_will_be_d": "A acumulação de downlink/SDS é grave — as autorizações de transmissão, a sinalização e as mensagens sofrerão atrasos ou serão perdidas.",
-    "ui_act_urgently_identify_and_kick_a_misbehaving_radio_from_the_radios_tab": "Intervém de imediato: identifica e desregista o rádio com comportamento anómalo na lista de rádios.",
-    "ui_check_the_log_for_too_late_to_produce_tx_block_the_sdr_can_t_keep_up": "Procura «Too late to produce TX block» no registo (o SDR não consegue acompanhar).",
-    "ui_reduce_broadcast_sds_load_until_the_queues_drain": "Reduz a carga de difusão/SDS até as filas esvaziarem.",
+    "ui_act_urgently_identify_and_kick_a_misbehaving_radio_from_the_radios_tab": "Intervenha de imediato. No separador Rádios, identifique e desregiste o rádio com comportamento anómalo.",
+    "ui_check_the_log_for_too_late_to_produce_tx_block_the_sdr_can_t_keep_up": "Procure «Too late to produce TX block» no registo. Esta mensagem indica que o SDR não acompanha o ritmo de transmissão.",
+    "ui_reduce_broadcast_sds_load_until_the_queues_drain": "Reduza o volume de difusões e mensagens SDS até as filas ficarem vazias.",
     "monitor": "Monitorização",
     "refresh": "Atualizar",
     "issi": "ISSI",
-    "confirm_clear_log": "Limpar o registo?"
+    "confirm_clear_log": "Limpar o registo?",
+    "cfg_not_loaded": "Não foi possível carregar a configuração da estação. Nada foi guardado. Volte a abrir a página Configuração.",
+    "cfg_changed_elsewhere": "A configuração da estação mudou desde que abriu esta página. Nada foi guardado.",
+    "cfg_changed_redo": "O formulário já mostra a configuração atual. Volte a fazer a alteração.",
+    "cfg_changed_title": "Configuração alterada noutro local",
+    "cfg_changed_reload_raw": "O ficheiro de configuração da estação mudou desde que foi carregado neste editor. A alteração pode ter sido feita no formulário, noutra página, noutro separador ou através da Gestão de frota. O seu texto não foi guardado.\nCarregar o ficheiro atual? Perderá as alterações feitas neste editor. Se precisar delas, copie-as primeiro.",
+    "cfg_changed_reload": "Carregar ficheiro atual",
+    "cfg_reloaded": "Configuração atual carregada",
+    "log_page": "Página",
+    "secp_keys_n": "chave(s)",
+    "rxl_title": "Calibração de RX (dBm)",
+    "rxl_help": "Ligue o emissor a uma carga artificial e deixe o equipamento aquecer durante cerca de 25 minutos. Aplique à entrada RX do SDR um sinal de teste TETRA contínuo de nível conhecido. Introduza o nível e prima «Registar ponto». Repita em passos de 1 dB. A partir de dois pontos, os níveis são apresentados em dBm. Repita as medições da tabela sempre que alterar o ganho RX ou substituir o SDR. A estação não deteta mudanças de equipamento.",
+    "rxl_cell": "Célula",
+    "rxl_table": "Tabela",
+    "rxl_offset": "Correção antes da entrada do SDR (dB)",
+    "rxl_set": "Definir",
+    "rxl_new": "Nova tabela",
+    "rxl_rename": "Mudar o nome",
+    "rxl_export": "Exportar",
+    "rxl_import": "Importar",
+    "rxl_clear": "Limpar tabela",
+    "rxl_del_table": "Eliminar tabela",
+    "rxl_live": "Medição atual",
+    "rxl_level_in": "Nível na entrada RX (dBm)",
+    "rxl_take": "Registar ponto",
+    "rxl_step": "Redução do valor após cada registo (dB)",
+    "rxl_step_help": "Sempre que premir «Registar ponto», o valor no campo do nível diminui pelo número de dB indicado. Assim, basta ajustar o gerador e premir a mesma tecla em cada passo. Por exemplo, com um passo de 1 e um nível inicial de -40, seguem-se -41, -42 e assim sucessivamente. Com 0, o valor mantém-se. Com um passo negativo, aumenta. Esta ajuda ao preenchimento não afeta a medição.",
+    "rxl_live_hint": "média de 1 s · variação de ±{s} dB",
+    "rxl_no_live": "nível indisponível porque o recetor desta célula está inativo",
+    "rxl_settings": "Aplica-se a {s}",
+    "rxl_no_rx": "As definições de receção desta célula ainda não estão disponíveis.",
+    "rxl_st_valid": "A tabela «{n}» é válida",
+    "rxl_st_type": "Tabela do modelo em uso · {n}",
+    "rxl_st_invalid": "A tabela é inválida porque as medições foram feitas com outras definições de receção",
+    "rxl_st_not_rising": "Os pontos são incoerentes. Um nível de entrada mais alto deu uma leitura mais baixa. Elimine o ponto incorreto.",
+    "rxl_st_none": "Sem tabela, os níveis mantêm-se em dBFS",
+    "rxl_coarse": "passos largos",
+    "rxl_coarse_long": "Com passos superiores a 1 dB, os valores entre pontos são menos fiáveis.",
+    "rxl_kind_imported": "importada",
+    "rxl_kind_type": "tabela do modelo",
+    "rxl_other_settings": "outras definições de receção",
+    "rxl_no_table": "ainda sem tabela",
+    "rxl_start": "Comece por selecionar «Nova tabela».",
+    "rxl_few": "São necessários pelo menos dois pontos.",
+    "rxl_range": "Intervalo medido de {lo} a {hi} dBm ({n} pontos). Fora deste intervalo, a curva é extrapolada e o valor é assinalado com ≈.",
+    "rxl_type_long": "Esta tabela é genérica para o modelo. Até efetuar medições neste equipamento, os valores são assinalados com ≈.",
+    "rxl_measured_at": "Medição efetuada com {s}.",
+    "rxl_th_dbm": "Nível à entrada (dBm)",
+    "rxl_th_s": "Valor S",
+    "rxl_th_dbfs": "Nível medido (dBFS)",
+    "rxl_offset_help": "A tabela baseia-se nas medições à entrada RX do SDR. A correção inclui as perdas e os ganhos de todos os elementos entre o ponto de referência escolhido (por exemplo, o conector de antena ou a entrada do duplexador) e o SDR, incluindo cabo, duplexador, filtro e pré-amplificador. Introduza um valor positivo para perdas (3 para uma perda de 3 dB no cabo e no duplexador) e negativo para ganhos (-15 para um pré-amplificador de 15 dB). A estação soma esta correção ao nível medido no SDR. Meça a correção em vez de a estimar. Com 0, o nível apresentado é o da entrada RX do SDR. O valor S é sempre apresentado.",
+    "rxl_th_diff": "Diferença (dB)",
+    "rxl_th_spread": "Variação",
+    "rxl_th_at": "Data e hora da medição",
+    "rxl_del": "Eliminar",
+    "rxl_name_prompt": "Nome da tabela (por exemplo, modelo do SDR e ganho RX)",
+    "rxl_need_level": "Introduza um nível em dB (por exemplo, -90 ou -90,5).",
+    "rxl_clear_confirm": "Remover todos os pontos desta tabela?",
+    "rxl_del_table_confirm": "Eliminar esta tabela e todos os seus pontos?",
+    "rxl_import_confirm": "A tabela importada ficará associada às definições de receção atuais desta célula. Só uma tabela medida neste equipamento permite calibrá-lo. Uma tabela de outro equipamento serve, no máximo, de referência para o modelo. Importar?",
+    "rxl_err": "Não foi possível concluir a operação ({e})",
+    "rxl_ref_sdr": "na entrada RX do SDR",
+    "rxl_ref_ant": "no ponto de referência (com correção)",
+    "rxl_continued": "fora do intervalo medido",
+    "rxl_type_note": "tabela do modelo, sem medições neste equipamento",
+    "txs_title": "Sinal TX (medição ETSI e ajuste da portadora)",
+    "txs_help": "Ambas as opções estão desativadas por predefinição. Aplicam-se de imediato ao SDR da célula principal, sem reiniciar a estação. A medição analisa o sinal gerado pela estação antes de chegar ao SDR. Para observar os erros do SDR e do amplificador de potência (PA), é necessário um analisador de espetro na saída de antena.",
+    "txs_etsi": "Medição ETSI de TX (erro vetorial e portadora residual segundo a secção 6.6.1.2 da TS 100 392-2)",
+    "txs_etsi_help": "Com a opção ativa, a EVM corresponde ao valor eficaz (RMS) do erro vetorial numa rajada de 255 símbolos após um filtro de receção ideal. O valor da portadora corresponde à portadora residual C0. O valor RMS deve ser inferior a 10 %, o pico inferior a 30 % e a portadora residual inferior a -26 dB. Com a opção desativada, mantém-se a estimativa rápida.",
+    "txs_dc_i": "Desvio DC de I em TX (escala completa)",
+    "txs_dc_q": "Desvio DC de Q em TX (escala completa)",
+    "txs_apply": "Aplicar",
+    "txs_off": "Desativado (0)",
+    "txs_dc_help": "Para compensar a fuga do oscilador local (LO) do SDR, este ajuste soma uma pequena constante às componentes I e Q do sinal TX. Observe a portadora num analisador de espetro à saída de antena e ajuste I e Q em pequenos passos até obter o nível mínimo. Os botões ± alteram o valor em 0,0001. Com 0, o sinal TX mantém-se inalterado. O intervalo permitido é de ±0,05.",
+    "txs_st_etsi": "medição ETSI ativa",
+    "txs_st_quick": "estimativa rápida",
+    "txs_st_trim": "ajuste DC ativo",
+    "txs_st_notrim": "sem ajuste DC",
+    "txs_na": "esta estação não dispõe de SoapySDR",
+    "txs_err": "Não foi possível concluir a operação ({e})",
+    "txs_live": "Alteração aplicada de imediato.",
+    "txs_saved": "Alteração guardada. Terá efeito no próximo reinício.",
+    "txs_range": "I e Q têm de ser números entre -{m} e {m}.",
+    "txs_peak": "pico",
+    "txs_evm_etsi": "Erro vetorial (ETSI)",
+    "txs_c0": "Portadora residual (ETSI)",
+    "txs_hint_etsi": "ETSI, secção 6.6.1.2 · uma rajada após o filtro de receção · sinal gerado antes do SDR",
+    "cp_title": "Dispositivos SDR e respetivas células",
+    "cp_help": "Esta página mostra todas as células da estação, o SDR de cada uma, as portadoras, a rede, a área de localização e a cifragem. Selecione uma célula para a editar. Configure as redes na secção Multirrede da página Infraestrutura. Ao guardar, a estação verifica toda a configuração e reinicia.",
+    "cp_fs": "Taxa de amostragem",
+    "cp_hw_edit": "Definições do SDR",
+    "cp_hw_hide": "Ocultar definições do SDR",
+    "cp_new": "nova",
+    "cp_primary": "principal",
+    "cp_sec": "Cifragem",
+    "cp_sec_c1": "Em claro (classe 1)",
+    "cp_sec_c2": "Classe 2 · TEA{ksg} · SCK {n}",
+    "cp_sec_c3": "Classe 3 · TEA{ksg}",
+    "cp_sec_station": "secção [security] da estação",
+    "cp_sec_own": "definições próprias",
+    "cp_sec_inherit": "como na célula 0",
+    "cp_unsaved": "Alterações por guardar.",
+    "cp_ck_title": "Verificações",
+    "cp_ck_mixed": "As células da rede {net} ({cells}) usam classes de segurança diferentes. Atribua a mesma classe a todas as células da rede ou coloque-as em redes diferentes.",
+    "cp_ck_sc3": "A rede {net} tem várias células ({cells}). A classe 3 exige uma única célula por rede. Coloque essa célula numa rede própria ou selecione a classe 1 ou 2.",
+    "cp_ck_net": "Na rede {net}, todas as células ({cells}) usam a classe {c}. As chaves podem variar de célula para célula.",
+    "cp_ck_alone": "Rede {net} · {cells} · classe {c}.",
+    "cp_ck_la": "As células da rede {net} ({cells}) têm áreas de localização diferentes. Os rádios voltam a registar-se sempre que mudam entre estas células (TS 100 392-2, secção 18.3.4.7.1a).",
+    "cp_ck_unused": "Nenhuma célula usa a rede {net}. A rede mantém-se na configuração, mas fica inativa e sem ligação Brew.",
+    "cp_ck_fits": "Toda a configuração é válida e as portadoras estão dentro da banda passante dos respetivos SDR.",
+    "cp_station_title": "Definições comuns a toda a estação",
+    "cp_st_sec": "Chaves dos assinantes, E2EE e limites de registo",
+    "cp_st_infra": "Redes, ligações Brew, Multirrede e valores de resseleção",
+    "cp_st_cfg": "Plano de frequências, potência TX, funcionalidades Brew e temporizadores",
+    "cp_t_radio": "Rádio",
+    "cp_t_net": "Rede e área",
+    "cp_t_sec": "Cifragem e acesso",
+    "cp_t_nb": "Vizinhas",
+    "cp_f_sdr": "SDR",
+    "cp_f_second": "Segunda portadora (opcional)",
+    "cp_f_la": "Área de localização (em branco, usa a da célula 0)",
+    "cp_net_as_primary": "como na célula 0 ({net})",
+    "cp_unused": "sem utilização",
+    "cp_net_hint": "MCC/MNC da rede. Cada célula usa uma única rede (TS 100 392-2, tabela 18.17). As redes que nenhuma célula utiliza mantêm-se na configuração, mas ficam inativas e sem ligação Brew até serem selecionadas para uma célula.",
+    "cp_net_single": "Esta estação usa uma única rede. Para adicionar outras redes, abra a secção Multirrede da página Infraestrutura.",
+    "cp_la_hint": "Se todas as células tiverem a mesma área de localização, os rádios mudam de célula sem voltar a registar-se. Se cada célula tiver a sua própria área, os rádios voltam a registar-se a cada mudança e tanto a estação como o servidor sabem sempre em que célula se encontra cada rádio (TS 100 392-2, secção 18.3.4.7.1a).",
+    "cp_sec_primary": "A célula 0 usa as definições da secção [security] da estação. As chaves dos assinantes e a E2EE continuam na página Segurança.",
+    "cp_nb_hint": "A lista de células vizinhas é a mesma da página Infraestrutura. Para a guardar em separado, selecione «Guardar vizinhas». Os valores de resseleção mantêm-se na página Infraestrutura.",
+    "cp_nb_new": "Guarde primeiro a nova célula. Depois poderá editar aqui a lista de células vizinhas.",
+    "cp_nb_save": "Guardar vizinhas",
+    "cp_apply": "Aplicar",
+    "cp_need_carrier": "É necessário indicar uma portadora principal.",
+    "cp_carrier_busy": "Outra célula já usa a portadora {c}.",
+    "cp_freqs_hint": "As frequências são calculadas a partir do plano de frequências e aparecem no cartão da célula após a verificação.",
+    "cp_open": "Abrir a página Células",
+    "cp_infra_cells_help": "Na página Células, pode adicionar, mover e editar células, incluindo as portadoras, a rede, a área de localização, a cifragem e as células vizinhas.",
+    "cp_cfg_moved": "Defina o código de cor, a área de localização e a segunda portadora de cada célula na página Células. O plano de frequências e as frequências TX/RX da célula 0 mantêm-se aqui.",
+    "cp_sec_moved": "Defina a cifragem e o acesso de cada célula, incluindo a célula 0, na página Células. Aqui pode editar a secção [security] da estação, que se aplica à célula 0 e a todas as células sem definições próprias.",
+    "home_mc_dc": "Várias células / Duas portadoras",
+    "home_mc_cells": "{n} células",
+    "rf_sdrs_cells": "{s} SDR · {c} células",
+    "rf_sdrs_title": "Dispositivos SDR",
+    "rf_sdr_tab": "SDR n.º {n} (célula {cells})",
+    "cp_on": "Ligado",
+    "cp_off": "Desligado",
+    "cp_off_title": "Desligado",
+    "cp_off_sdr": "SDR (desligado)",
+    "cp_onoff_h": "Ligue ou desligue este SDR e as respetivas células. A alteração é imediata e dispensa o reinício. A estação e as restantes células continuam em funcionamento.",
+    "cp_onoff_dirty": "Há alterações por guardar. Guarde-as ou volte a carregar a página antes de continuar.",
+    "cp_off_confirm": "Desligar as células selecionadas ({cells})? As chamadas em curso nessas células terminam e os rádios associados ({n}) mudam de célula ou voltam a registar-se. Só este SDR será desligado. A restante estação continua a funcionar e as definições são mantidas.",
+    "cp_on_confirm": "Voltar a ligar as células selecionadas ({cells})? Só este SDR será ligado. A restante estação continua a funcionar.",
+    "cp_onoff_restart": "Para aplicar esta alteração, é necessário reiniciar a estação ({why}). Reiniciar agora?",
+    "sdrs": "Células",
+    "sdr_title": "Dispositivos SDR e respetivas células",
+    "sdr_help": "Selecione o modo de funcionamento de cada SDR. Pode usar uma célula, uma célula com duas portadoras (multiportadora, com uma única identidade de célula) ou várias células (multicélula, cada uma com o seu código de cor, área de localização e rede). Pode combinar SDR em modos diferentes. As frequências centrais são calculadas a partir das portadoras. Ao guardar, a estação verifica toda a configuração e reinicia.",
+    "sdr_save": "Guardar e aplicar",
+    "sdr_add_sdr": "Adicionar SDR",
+    "sdr_remove_sdr": "Remover SDR",
+    "sdr_scan_found": "Dispositivos SDR encontrados ({n})",
+    "sdr_mode_single": "Uma célula",
+    "sdr_mode_single_h": "uma portadora",
+    "sdr_mode_mc": "Multiportadora",
+    "sdr_mode_mc_h": "uma célula com duas portadoras",
+    "sdr_mode_cells": "Multicélula",
+    "sdr_mode_cells_h": "várias células, cada uma com identidade própria",
+    "sdr_device": "Dispositivo",
+    "sdr_rate": "Taxa de amostragem (MHz)",
+    "sdr_ppm": "Correção de frequência (ppm)",
+    "sdr_rx_ant": "Antena RX",
+    "sdr_tx_ant": "Antena TX",
+    "sdr_rx_gains": "Ganhos RX (nome=dB, …)",
+    "sdr_tx_gains": "Ganhos TX (nome=dB, …)",
+    "sdr_th_cell": "Célula",
+    "sdr_th_main": "Portadora principal",
+    "sdr_th_second": "Segunda portadora",
+    "sdr_th_move": "Mover para",
+    "sdr_second_none": "nenhuma",
+    "sdr_la_inherit": "como na célula 0",
+    "sdr_cell_primary": "Célula 0 (principal)",
+    "sdr_cell_new": "Nova célula",
+    "sdr_n": "SDR {n}",
+    "sdr_has_primary": "célula principal",
+    "sdr_confirm_drop": "Manter apenas uma célula neste SDR? Células a remover ao guardar · {n}",
+    "sdr_max_cells": "Máximo de {n} células por estação.",
+    "sdr_problem": "Alterações por guardar ({e})",
+    "sdr_centres": "{n} portadoras · centro TX {tx} MHz · centro RX {rx} MHz",
+    "sdr_centre_single": "uma portadora, com o SDR sintonizado na respetiva frequência",
+    "sdr_fits": "dentro da banda passante",
+    "sdr_not_ok": "consulte a mensagem acima",
+    "sdr_confirm_save": "Guardar os SDR e as células? As alterações compatíveis com a estação em funcionamento aplicam-se de imediato. Se mudar o código de cor, a rede ou a portadora de uma célula, a estação recria essa célula e os respetivos rádios voltam a registar-se. As restantes alterações obrigam ao reinício da estação.",
+    "sys_lang": "Idioma predefinido",
+    "sys_lang_browser": "Idioma do navegador (sem predefinição)",
+    "sys_lang_confirm": "Definir {lang} como idioma predefinido da estação? O serviço FlowStation vai reiniciar e a estação ficará cerca de 20 s fora do ar.",
+    "fleet_off_title": "Desativar a Gestão de frota?",
+    "fleet_off_body1": "O servidor Brew deixará de poder gerir a frota nesta estação. O canal de controlo continua disponível para outros comandos remotos, incluindo o reinício. Para bloquear todos os comandos, desligue também o canal em Comando e controlo remotos.",
+    "fleet_off_body2": "Tem a certeza? O administrador do sistema e os gestores de frota serão notificados. A desativação ficará no registo de alterações do servidor Brew.",
+    "fleet_off_understood": "Compreendi",
+    "fleet_off_yes": "Sim, desativar",
+    "cmd_off_title": "Desativar o comando e o controlo remotos?",
+    "cmd_off_body1": "Ao guardar, o canal de controlo com o servidor será desativado. Os comandos remotos (expulsão de rádios, DGNA, SDS e reinício) e a Gestão de frota, que permite gerir esta estação base à distância, deixarão de funcionar até voltar a ativar o canal aqui.",
+    "cmd_off_body2": "Tem a certeza? O administrador do sistema e os gestores de frota serão notificados. A Gestão de frota será desativada primeiro e essa ação ficará no registo de alterações do servidor Brew.",
+    "roam_n_mm_hint": "Deixe em branco para usar a rede desta célula ({mm})",
+    "secp_class_locked": "Este serviço exige SC3. Para selecionar SC1 ou SC2, retire --require-sc3 do comando de arranque e reinicie primeiro o serviço.",
+    "secp_aie_title_v109": "Cifragem da interface rádio",
+    "secp_class_label": "Classe de segurança",
+    "secp_class1": "SC1 — em claro / preparação da SCK",
+    "secp_class2": "SC2 — SCK estática",
+    "secp_class3": "SC3 — DCK / CCK (experimental)",
+    "secp_sc1_help": "Interface rádio em claro. Se desejar, pode preparar uma SCK para distribuição antes de mudar para SC2.",
+    "secp_sc2_help": "Uma única SCK estática cifra o tráfego desta célula. As alterações entram em vigor depois de guardar e reiniciar a estação.",
+    "secp_sc3_help": "Cada rádio deriva a sua DCK ao autenticar-se com a chave K. As transmissões da estação para os grupos usam a CCK. A autenticação é obrigatória. Guarde as alterações, reinicie a estação e volte a registar os rádios.",
+    "secp_cck": "Chave de cifra comum (CCK, 80 bits)",
+    "secp_cckid": "ID da CCK (0–65535)",
+    "secp_dck_help": "As DCK são derivadas automaticamente e nunca são introduzidas nem apresentadas aqui. A CCK é entregue de forma protegida durante o registo. Para alterar a CCK, atribua-lhe um novo ID e reinicie a estação. Utiliza TEA2, sem GCK nem E2EE. A interoperabilidade com rádios Motorola ainda requer testes via rádio.",
+    "secp_classes_v109": "Em SC1, a interface rádio funciona em claro. A SC2 usa uma SCK estática partilhada. A SC3 usa uma DCK por rádio e uma CCK comum. O funcionamento em SC3 é experimental e limita-se a uma célula, sem rotação da CCK em serviço nem suporte para GCK.",
+    "secp_runtime_title": "SC3 · Estado das chaves dos rádios",
+    "secp_phase": "Autenticação / registo",
+    "secp_runtime_help": "Estado da estação em tempo real, atualizado a cada 3 segundos. Uma DCK ativa confirma que a estação a ativou na pilha de protocolos. Verifique nos rádios se a voz está cifrada nos dois sentidos.",
+    "secp_runtime_empty": "A configuração em execução não inclui rádios SC3. Guarde as definições de SC3 e reinicie a estação para ativar este modo.",
+    "secp_runtime_stale": "Falha ao atualizar o estado. A informação apresentada pode estar desatualizada.",
+    "secp_dck_active": "Ativa na estação",
+    "secp_dck_ready": "Derivada, a aguardar registo",
+    "secp_dck_wait": "Inativa",
+    "secp_phase_not_authenticated": "A aguardar autenticação",
+    "secp_phase_challenge": "Desafio enviado",
+    "secp_phase_awaiting_r2": "A aguardar o resultado do rádio (R2)",
+    "secp_phase_awaiting_result_ack": "A aguardar confirmação do resultado (ACK)",
+    "secp_phase_awaiting_registration_ack": "A aguardar confirmação do registo (ACK)",
+    "secp_phase_active": "Autenticação concluída",
+    "secp_phase_failed": "Autenticação rejeitada",
+    "secp_phase_timeout": "Tempo de espera esgotado na autenticação ou na confirmação (ACK)",
+    "secp_cck_otar": "OTAR da CCK",
+    "secp_cck_send": "Enviar CCK",
+    "secp_cck_send_all": "Enviar CCK aos rádios preparados",
+    "secp_cck_action_help": "Reenvia a CCK atual protegida pela DCK ativa, sem alterar as chaves. A DCK é derivada durante a autenticação. Se o tempo de espera da autenticação se esgotar, volte a registar o rádio antes de prosseguir. Esta versão não suporta GCK.",
+    "secp_cck_queued": "Envio da CCK solicitado. Aguarde a resposta do rádio. O pedido em fila ainda não confirma a aceitação da chave.",
+    "secp_cck_none": "Nenhum rádio está preparado para receber a CCK. Verifique o registo. Se houver alterações pendentes, guarde-as e reinicie a estação antes de prosseguir.",
+    "secp_cck_registration_sent": "Incluída no registo, ainda sem resposta do rádio",
+    "secp_cck_registration_unconfirmed": "Incluída no registo, aceitação por confirmar",
+    "secp_dck_retained": "DCK anterior mantida, sincronização com o rádio por confirmar",
+    "secp_revision": "Correção em execução",
+    "secp_cck_not_sent": "Por entregar",
+    "secp_cck_sent": "CCK enviada de forma protegida",
+    "secp_cck_accepted": "Aceite pelo rádio",
+    "secp_cck_rejected": "Rejeitada pelo rádio",
+    "secp_cck_unconfirmed": "Sem resposta",
+    "secp_need_k": "Adicione pelo menos um assinante com a chave K já programada no respetivo rádio.",
+    "secp_invalid_fields": "Verifique o número e a versão da SCK e os identificadores dos grupos.",
+    "secp_save_restart_first": "Guarde as alterações e reinicie a estação antes de enviar a SCK. O envio da SCK está indisponível em SC3.",
+    "wg_title": "WireGuard",
+    "wg_warn_lose_access": "Se aceder a este painel através do túnel, a sessão será interrompida ao alterar ou parar o túnel.",
+    "wg_not_installed": "As ferramentas do WireGuard não estão instaladas neste equipamento (apt install wireguard-tools).",
+    "wg_up": "ATIVO",
+    "wg_down": "INATIVO",
+    "wg_start": "Iniciar túnel",
+    "wg_stop": "Parar túnel",
+    "wg_live": "Estado em tempo real",
+    "wg_handshake": "Última negociação (handshake)",
+    "wg_never": "nunca",
+    "wg_interface": "Interface",
+    "wg_address": "Endereços",
+    "wg_listen_port": "Porta de escuta",
+    "wg_mtu": "MTU",
+    "wg_dns": "DNS",
+    "wg_private_key": "Chave privada",
+    "wg_key_stored": "guardada — deixe em branco para a manter",
+    "wg_generate": "Gerar uma nova chave privada",
+    "wg_public_key": "Chave pública desta estação (forneça-a ao par remoto)",
+    "wg_copy": "Copiar",
+    "wg_peers": "Pares remotos",
+    "wg_add_peer": "Adicionar par remoto",
+    "wg_remove_peer": "Remover par remoto",
+    "wg_peer_key": "Chave pública do par remoto",
+    "wg_endpoint": "Destino (servidor:porta)",
+    "wg_allowed_ips": "Endereços IP e redes permitidos",
+    "wg_keepalive": "Keepalive persistente (s)",
+    "wg_psk": "Chave pré-partilhada",
+    "wg_remove_psk": "Remover chave pré-partilhada",
+    "wg_save": "Guardar",
+    "wg_saved": "Guardado.",
+    "wg_apply": "Reiniciar o túnel após guardar (se estiver ativo)",
+    "wg_boot": "Iniciar no arranque",
+    "wg_unmanaged": "Ao guardar, perderá as seguintes diretivas da configuração que este editor não gere.",
+    "wg_overwrite": "Substituir mesmo assim",
+    "sys_history_hint": "Últimos {min} min · mín. {lo} · média {avg} · máx. {hi}",
+    "wiz_lang_help": "Selecione o idioma desta estação. Será o idioma predefinido do painel e da página de início de sessão. Em cada navegador, pode escolher outro idioma no menu.",
+    "wiz_freq_title": "Frequência",
+    "wiz_freq_help": "Introduza a frequência de emissão (TX) desta estação. A banda, o desvio, a portadora principal e a frequência de receção (RX) são calculados a partir desse valor.",
+    "wiz_dup": "Espaçamento duplex",
+    "wiz_dup_custom": "personalizado (tabela do rádio)",
+    "wiz_custom_dup_hint": "O valor 7.6 é completado para 7.600000 (7600000 Hz). Deixe em branco para usar o valor da tabela.",
+    "wiz_reverse": "Funcionamento inverso (RX acima de TX)",
+    "wiz_la": "Área de localização",
+    "wiz_freq_more": "Depois de concluir o assistente, encontrará todas as definições de RF em Configuração → RF.",
+    "wiz_freq_line": "Banda {band} · Desvio {offset} Hz · Portadora principal {carrier}",
+    "rf_cal_title": "Calibração do ganho de RX",
+    "rf_cal_help": "Destina-se ao LimeSDR e a placas SX1255/SX1257 sem amplificador de potência (PA), como o SXceiver e a µCell. Varre os ganhos do LNA e do PGA, mede o ruído de fundo e a fuga de LO/DC e recomenda valores de ganho. Perturba brevemente a receção e repõe os ganhos atuais no fim.",
+    "rf_cal_mode": "Modo",
+    "rf_cal_mode_noise": "Ruído de fundo (sem sinal)",
+    "rf_cal_mode_uplink": "Ligação ascendente em tempo real (rádio a emitir)",
+    "rf_cal_lna": "LNA mín./máx./passo (dB)",
+    "rf_cal_pga": "PGA mín./máx./passo (dB)",
+    "rf_cal_dwell": "Tempo de permanência (blocos/ponto)",
+    "rf_cal_start": "Calibrar ganhos",
+    "rf_cal_confirm": "A calibração vai varrer os ganhos de RX do SDR em funcionamento. A receção será perturbada durante alguns segundos e uma chamada em curso poderá cair. Os ganhos atuais serão repostos no fim. Continuar?",
+    "rf_cal_rec": "Recomendado",
+    "rf_cal_use": "Usar estes ganhos",
+    "rf_cal_running": "A varrer {done}/{total}",
+    "rf_cal_no_sdr": "nenhum SDR detetado",
+    "rf_cal_apply_title": "Aplicar ganhos em tempo real (sem reiniciar)",
+    "rf_cal_apply": "Aplicar",
+    "rf_cal_apply_help": "Aplica os ganhos de imediato ao SDR em funcionamento para poder ouvir o efeito. Para os manter após reiniciar, guarde-os em Configuração inicial (ganho de RX do LNA/PGA).",
+    "rf_cal_need_gain": "Introduza primeiro um valor para o LNA ou o PGA.",
+    "rf_cal_applied": "Ganhos aplicados ao SDR em funcionamento.",
+    "rf_cal_reg_title": "Avançado — registos em bruto do SX1255",
+    "rf_cal_reg_help": "Acesso direto aos registos. Valores incorretos podem impedir a receção ou desafinar o circuito de entrada de RF. Consulte sempre a ficha técnica do componente antes de usar esta função.",
+    "rf_cal_reg_iface": "Interface",
+    "rf_cal_reg_addr": "Endereço (hex)",
+    "rf_cal_reg_value": "Valor (hex)",
+    "rf_cal_reg_read": "Ler",
+    "rf_cal_reg_write": "Escrever",
+    "rf_cal_reg_confirm": "Escrever agora este valor no registo do SDR? Um valor incorreto pode impedir a receção ou desafinar o circuito de entrada de RF.",
+    "rf_cal_reg_default": "(predefinido)",
+    "rf_cal_bad_addr": "Introduza um endereço hexadecimal (por exemplo, 0c).",
+    "rf_cal_bad_val": "Introduza um valor hexadecimal (por exemplo, 3f).",
+    "roaming": "Infraestrutura",
+    "roam_title": "Células, redes, células vizinhas e roaming",
+    "roam_reload": "Recarregar",
+    "roam_help": "Defina quando e como os rádios mudam de célula. Configure as áreas de localização, as células vizinhas, os parâmetros de resseleção e a verificação de presença. Ao guardar, a estação valida a configuração e só reinicia se necessário.",
+    "roam_cells_title": "Áreas de localização",
+    "roam_cells_help": "Quando todas as células partilham a mesma área de localização, os rádios mudam de célula sem se voltarem a registar. As chamadas de grupo e o estabelecimento das chamadas individuais abrangem todas as células da área. Se cada célula tiver uma área própria, os rádios registam-se a cada mudança e a estação e o servidor sabem sempre em que célula está cada rádio (TS 100 392-2, secção 18.3.4.7.1a). Deixe em branco para usar a área de localização da célula principal. Adicione novas células no painel Células acima.",
+    "roam_th_cell": "Célula",
+    "roam_th_network": "Rede",
+    "roam_nets_title": "Redes (Multirrede)",
+    "roam_mn_on": "Ativado",
+    "roam_net_server": "Servidor Brew",
+    "roam_net_chk_ok": "com rota",
+    "roam_net_chk_down": "ligação inativa",
+    "roam_net_chk_unknown": "O servidor Brew não tem acesso à rede com este MCC/MNC, pelo que não é possível encaminhar o tráfego.",
+    "roam_net_chk_own": "A rede do próprio servidor Brew é {mni}",
+    "roam_srvnets_title": "Redes do servidor Brew",
+    "roam_srvnets_help": "O servidor Brew pertence à rede {mni} e tem acesso a estas redes através da extensão mni. A opção «Adicionar rede» usa os valores de MCC/MNC indicados pelo servidor para que todas as estações usem os mesmos valores.",
+    "roam_srvnets_none": "Ainda não foi recebida a lista do servidor Brew. Ative o modo Multirrede e use um servidor Brew que disponibilize a extensão mni.",
+    "roam_srvnets_empty": "O servidor Brew não tem acesso a outras redes.",
+    "roam_srvnets_up": "ativa",
+    "roam_srvnets_down": "inativa",
+    "roam_srvnets_have": "configurada como {net}",
+    "roam_mn_off": "Desativado",
+    "roam_mn_need_on": "Ative o modo Multirrede para adicionar redes.",
+    "roam_mn_off_confirm": "Desativar o modo Multirrede? As redes serão removidas da configuração. A rede principal volta a usar [net_info] e [brew]. As restantes redes e as associações às células serão eliminadas. Será guardada uma cópia de segurança.",
+    "roam_mn_switch_help": "Ativa ou desativa o modo Multirrede (opção enabled em [multi_network]). Quando ativo, permite que os rádios de outras redes se registem aqui por migração (TS 100 392-2, secção 16.4.1.1 b). Todas as células anunciam a migração. Esta alteração guarda a configuração e reinicia a estação.",
+    "roam_nets_help": "Cada célula anuncia uma única rede (MCC / MNC, TS 100 392-2, tabela 18.17). Selecione a rede de cada célula na coluna Rede acima. Quando seleciona uma rede no rádio, este usa as células dessa rede. Na coluna Acesso, «servidor próprio» usa a ligação [brew] da própria rede com as credenciais desta estação. A opção «via» usa o servidor Brew de outra rede, que tem de disponibilizar a extensão mni e ter acesso à rede pretendida. Neste caso, não são necessárias credenciais em Infraestrutura. A opção «local» faz a comutação na própria estação. Ao adicionar a primeira rede, as secções [net_info] e [brew] passam a constituir a rede «home». Ao desativar o modo Multirrede, essas secções são repostas.",
+    "roam_net_name": "Nome",
+    "roam_net_reached": "Acesso",
+    "roam_rereg": "Renovação do registo",
+    "roam_rereg_min": "min",
+    "roam_rereg_help": "Reenvia todos os registos ao servidor Brew da própria rede a cada N minutos (10 a 600), apenas quando não há chamadas em curso. Com a opção desativada, só envia o registo quando um rádio se regista. Esta alteração guarda a configuração e reinicia a estação.",
+    "roam_rereg_range": "O intervalo de renovação do registo na rede {net} deve ser de 10 a 600 minutos.",
+    "roam_net_add": "Adicionar rede",
+    "roam_net_core": "servidor próprio",
+    "roam_net_host": "Servidor Brew (endereço)",
+    "roam_net_port": "Porta",
+    "roam_net_user": "Utilizador",
+    "roam_net_pass": "Palavra-passe",
+    "roam_net_need_brew": "Para usar um servidor próprio, indique o endereço, a porta (1-65535), o identificador numérico do utilizador e a palavra-passe.",
+    "roam_net_via": "via {net}",
+    "roam_net_local": "local (sem servidor)",
+    "roam_net_pending": "(por guardar)",
+    "roam_net_unused": "(sem utilização)",
+    "roam_net_unused_help": "Nenhuma célula anuncia esta rede. A rede mantém-se na configuração, mas fica inativa, sem ligação Brew nem encaminhamento de tráfego, até ser selecionada numa célula.",
+    "roam_net_confirm_core": "Remover a rede {net}? Os dados de acesso ao servidor Brew desta rede também serão removidos da configuração.",
+    "roam_net_need": "Indique o nome da rede (letras, algarismos, _ ou -), o MCC e o MNC.",
+    "roam_th_global": "ID global da célula",
+    "roam_resel_title": "Resseleção de célula (avançado, todas as células)",
+    "roam_resel_toggle": "Mostrar / ocultar",
+    "roam_fast_th": "Limiar de resseleção rápida (dB)",
+    "roam_slow_th": "Limiar de resseleção lenta acima do limiar rápido (dB)",
+    "roam_fast_hy": "Histerese de resseleção rápida (dB)",
+    "roam_slow_hy": "Histerese de resseleção lenta (dB)",
+    "roam_presence": "Verificação de presença após silêncio (s)",
+    "roam_nb_title": "Células vizinhas",
+    "roam_nb_add": "Adicionar célula vizinha",
+    "roam_nb_help": "A célula selecionada anuncia estas células vizinhas em D-NWRK-BROADCAST (máximo de 7, secção 18.5.17). As restantes células da estação são adicionadas automaticamente. Uma célula adicional sem lista própria anuncia apenas as células da estação.",
+    "roam_own_list": "Lista própria de células vizinhas",
+    "roam_th_types": "Resseleção",
+    "roam_th_services": "Serviços",
+    "roam_n_id": "Identificador da célula (0-31)",
+    "roam_n_carrier": "Portadora principal (0-4095)",
+    "roam_n_ext": "Extensão da portadora (opcional)",
+    "roam_n_types": "Tipos de resseleção",
+    "roam_n_sync": "Sincronizada com esta célula",
+    "roam_n_load": "Carga da célula",
+    "roam_n_la": "Área de localização (opcional)",
+    "roam_n_rxlev": "Nível mínimo de RX para acesso (opcional)",
+    "roam_n_txpwr": "Potência máxima de TX do rádio (MS, opcional)",
+    "roam_n_services_help": "Serviços da estação base (BS) da célula vizinha (tabela 18.26). Os serviços não assinalados são anunciados como «não suportados». Por isso, cada nova entrada começa com os serviços desta célula.",
+    "roam_apply": "Aplicar",
+    "roam_edit": "Editar",
+    "roam_edit_title": "Célula vizinha {n}",
+    "roam_new_title": "Nova célula vizinha",
+    "roam_same_as_cell": "Igual a esta célula",
+    "roam_types_0": "sem registo antecipado",
+    "roam_types_1": "sem registo antecipado, recomenda-se a resseleção acelerada",
+    "roam_types_2": "registo antecipado",
+    "roam_types_3": "registo antecipado, recomenda-se a resseleção acelerada",
+    "roam_svc_registration": "registo",
+    "roam_svc_deregistration": "cancelamento do registo",
+    "roam_svc_system_wide_services": "serviços em toda a rede",
+    "roam_svc_voice_service": "voz",
+    "roam_svc_circuit_mode_data_service": "dados em modo circuito",
+    "roam_svc_sndcp_service": "dados em modo pacote",
+    "roam_svc_aie_service": "cifragem da interface rádio",
+    "roam_svc_advanced_link": "ligação avançada",
+    "roam_svc_priority_cell": "célula prioritária",
+    "roam_svc_no_minimum_mode": "sem modo mínimo",
+    "roam_svc_migration": "migração",
+    "roam_services_none": "nenhum (os rádios poderão não conseguir usar esta célula)",
+    "roam_th_server": "No servidor",
+    "roam_pick": "Preencher a partir da lista de células do servidor",
+    "roam_dir_title": "Células no servidor Brew",
+    "roam_dir_help": "Esta lista mostra as células das outras estações no servidor Brew e o que anunciam através da extensão cell-directory do brew-server. Cada célula vizinha é identificada pela rede, pela frequência de ligação descendente e pela área de localização. O rádio usa a lista da célula que o serve para escolher as células a pesquisar (cláusula 18.3.4.1). Por isso, cada célula deve incluir a outra na sua lista de vizinhas.",
+    "roam_th_state": "Estado",
+    "roam_th_levels": "Acesso / potência da MS",
+    "roam_th_listed_here": "Vizinha de",
+    "roam_th_lists_us": "Inclui esta estação",
+    "roam_dir_add": "Adicionar como vizinha",
+    "roam_dir_none": "nenhuma",
+    "roam_dir_empty": "Não há outras células no servidor.",
+    "roam_dir_count": "O servidor tem {n} células de outras estações.",
+    "roam_dir_off": "O servidor Brew não envia a lista de células. É necessário um brew-server com a extensão cell-directory.",
+    "roam_dir_wait": "O servidor disponibiliza a lista de células, mas a estação ainda não a recebeu. A lista é enviada logo após o estabelecimento da ligação.",
+    "roam_dir_unknown": "desconhecida do servidor",
+    "roam_online": "ligada",
+    "roam_offline": "desligada",
+    "roam_not_mutual": "A lista de vizinhas de {id} não inclui esta célula. Os rádios aí registados não recebem indicação para a procurar.",
+    "roam_diff_rxlev": "Nível mínimo de acesso de {list} dBm na lista e de {cell} dBm no anúncio da célula",
+    "roam_diff_txpwr": "Potência máxima da MS de {list} dBm na lista e de {cell} dBm no anúncio da célula",
+    "roam_diff_services": "Serviços com diferenças entre a lista e a célula — {list}",
+    "roam_auto_sibling": "Célula desta estação (adicionada automaticamente)",
+    "roam_nb_none": "Sem células vizinhas.",
+    "roam_nb_count": "{n} de 7 entradas na lista de vizinhas",
+    "roam_need_id_carrier": "O identificador da célula e a portadora são obrigatórios.",
+    "roam_need_la": "A célula principal precisa de uma área de localização.",
+    "roam_unsaved": "Há alterações por guardar.",
+    "roam_confirm_save": "Guardar as definições de infraestrutura? As alterações são aplicadas de imediato. A estação só reinicia se alguma delas não puder ser aplicada em funcionamento.",
+    "roam_brew_off": "O Brew não está configurado. O roaming entre estações está desativado, mas as células desta estação continuam a funcionar.",
+    "roam_link_up": "ligado",
+    "roam_link_down": "sem ligação",
+    "roam_ext": "Funcionalidades do servidor",
+    "roam_feat_roam": "Roaming",
+    "roam_feat_calls": "Chamadas",
+    "roam_feat_cells": "Células",
+    "roam_feat_groups": "Grupos",
+    "roam_feat_net": "Multirrede",
+    "roam_feat_other": "Outras",
+    "roam_feat_fleet": "Gestão de frota",
+    "maint_title": "Esta estação base está em manutenção",
+    "maint_sub": "Manutenção ativada por {by} a partir do servidor Brew · termina dentro de {min} min",
+    "maint_sub_noby": "Manutenção ativada a partir do servidor Brew · termina dentro de {min} min",
+    "maint_live_title": "Atualização do sistema com a RF ativa",
+    "maint_live_sub": "A estação está a compilar uma nova versão e continua no ar. O serviço reinicia quando a compilação terminar. Não altere as definições durante a atualização.",
+    "fleet_desc": "Gestão da estação pela SwMI (servidor Brew)",
+    "fleet_key": "Gestão de frota",
+    "fleet_on": "ativada",
+    "fleet_off": "desativada",
+    "fleet_not_connected": "canal de controlo sem ligação",
+    "fleet_cmd_title": "Canal de controlo da gestão de frota",
+    "fleet_cmd_help": "Indique os dados do servidor de controlo. Deixe a palavra-passe em branco para manter a que está guardada para este destino. Se ainda não houver nenhuma, só pode usar a do Brew com o mesmo servidor, porta e utilizador, com TLS.",
+    "fleet_cmd_server": "Servidor (endereço IP ou nome DNS)",
+    "fleet_cmd_pass_ph": "Palavra-passe manual",
+    "fleet_cmd_save": "Guardar e reiniciar",
+    "fleet_need_host": "Introduza o endereço do servidor.",
+    "fleet_restarting": "As definições do canal de controlo foram guardadas. A estação vai reiniciar e estabelecer a ligação com a gestão de frota ativada.",
+    "roam_dbm_hint": "No rádio, com o termo de potência da MS a 0, não há acesso abaixo de {fail} dBm. Abaixo de {fast} dBm, o rádio pode abandonar a célula. Abaixo de {slow} dBm, pode procurar uma célula melhor (cláusula 18.3.4.5 e Docs/cell-reselection.md).",
+    "roam_help_fast_th": "O parâmetro FAST_RESELECT_THRESHOLD (cláusula 18.5.4) define o limiar rápido para C1, em dB acima do nível de acesso. Abaixo deste limiar, o rádio pode abandonar a célula atual e mudar para uma vizinha, mesmo durante uma chamada, se a vantagem da vizinha atingir a histerese rápida. Selecione um valor de 0 a 30 dB em passos de 2 dB. O valor predefinido é 10 dB.",
+    "roam_help_slow_th": "O parâmetro SLOW_RESELECT_THRESHOLD_ABOVE_FAST (cláusula 18.5.4) soma-se ao limiar rápido. Abaixo da soma, um rádio em repouso pode melhorar a ligação mudando para uma célula vizinha se a vantagem desta atingir a histerese lenta. O valor predefinido é 20 dB, o que dá um limiar de 30 dB com o limiar rápido a 10 dB. Valores elevados levam o rádio a procurar outras células quase continuamente.",
+    "roam_help_fast_hy": "O parâmetro FAST_RESELECT_HYSTERESIS (cláusula 18.5.4) define a vantagem mínima da célula vizinha quando o rádio pode abandonar a célula atual. O valor predefinido é 6 dB. Uma histerese baixa com limiares elevados pode levar os rádios a alternar repetidamente entre células.",
+    "roam_help_slow_hy": "O parâmetro SLOW_RESELECT_HYSTERESIS (cláusula 18.5.4) define a vantagem mínima da célula vizinha quando o rádio pode melhorar a ligação. O valor predefinido é 10 dB.",
+    "roam_help_presence": "A verificação está desativada por predefinição (0 ou campo em branco). Se definir um intervalo de 5 a 3600 segundos, a estação envia um D-LOCATION UPDATE COMMAND (TS 100 392-2, cláusula 16.4.3) a cada rádio que permaneça em silêncio durante esse intervalo, para confirmar a sua presença. Se o rádio não responder, é indicado como indisponível e o seu registo é cancelado no servidor Brew. Se houver várias células na mesma área de localização, todas enviam o comando. A cada verificação, alguns rádios podem indicar uma breve perda de sinal ou voltar a registar-se. Há relatos deste comportamento nos modelos Hytera Z1p e Motorola MTP3350. Se isso acontecer, mantenha a verificação desativada. Nesse caso, um rádio que desapareça sem ser desligado permanece na lista até expirar o prazo do registo periódico.",
+    "cfg_presence": "Verificação de presença (s)",
+    "cfg_presence_ph": "0 = desativada",
+    "roam_tel_title": "Telemetria",
+    "roam_cmd_title": "Comando e controlo remotos",
+    "roam_telemetry_help": "Selecione Automática para usar as credenciais Brew da estação ou Manual para configurar um servidor WebSocket. A opção Desativada interrompe o envio e mantém as definições guardadas.",
+    "roam_command_help": "Este canal permite ao servidor enviar comandos remotos, incluindo SDS, DGNA e reinícios. A gestão de frota exige autorização adicional. Ao desligar o canal, desativa também a gestão de frota e mantém as definições da ligação.",
+    "roam_link_on": "Ligar",
+    "roam_link_host": "Servidor (host)",
+    "roam_link_tls": "TLS (wss://)",
+    "roam_link_user": "Nome de utilizador",
+    "roam_link_pass_saved": "Deixe vazio para manter",
+    "roam_link_ca_field": "Certificado da CA (opcional)",
+    "roam_link_ca_tls": "O certificado da CA em «{what}» requer TLS. Ative o TLS ou limpe o campo do certificado da CA.",
+    "roam_link_need_host": "Para ativar «{what}», indique o servidor (host).",
+    "roam_tel_site": "Nome do local (opcional)",
+    "roam_tel_lat": "Latitude (graus decimais)",
+    "roam_tel_lon": "Longitude (graus decimais)",
+    "roam_tel_need_pos": "Para a telemetria, introduza a latitude e a longitude em graus decimais ou deixe ambos os campos em branco.",
+    "roam_help_link_host": "Introduza o nome ou o endereço IP do servidor, sem wss:// nem caminho. Quando existe um servidor Web intermediário, é habitual usar a porta 443 com TLS.",
+    "roam_help_link_user": "Nome de utilizador para autenticação HTTP Basic. Deixe em branco para dispensar a autenticação e remover também a palavra-passe. A autenticação Basic apenas codifica as credenciais em Base64. Use TLS em todas as ligações pela Internet.",
+    "roam_help_link_tls": "Estabelece uma ligação cifrada por wss://. Está ativada por predefinição. O certificado da CA requer TLS.",
+    "roam_help_link_ca": "Preencha apenas se o servidor usar um certificado emitido pela sua própria autoridade de certificação (CA). Em ca_cert, indique o caminho absoluto para o certificado dessa CA nesta estação, em formato DER ou PEM, por exemplo, /etc/ssl/certs/ca.der. A ligação passará a confiar apenas nessa CA. Deixe em branco para validar o certificado do servidor com as autoridades de certificação do sistema, como a Let's Encrypt. É necessário TLS. O ficheiro é verificado ao guardar.",
+    "roam_help_link_pass": "Depois de guardada, a palavra-passe deixa de ser apresentada. Deixe o campo em branco para manter a palavra-passe guardada.",
+    "roam_help_tel_pos": "Posição da estação em graus decimais (WGS 84). Uma precisão de 4 casas decimais corresponde a cerca de 11 m. A latitude varia entre −90 e 90 (norte positivo) e a longitude entre −180 e 180 (este positivo). Se deixar os campos em branco ou indicar 0/0, a posição não é enviada.",
+    "roam_help_tel_site": "Nome apresentado junto à posição da estação no mapa do servidor. É opcional.",
+    "roam_help_n_id": "O identificador de célula CA (5 bits, tabela 18.64) tem de ser único na lista desta célula. As outras células da estação recebem os primeiros identificadores livres.",
+    "roam_help_n_carrier": "Número da portadora principal da célula vizinha (12 bits). Se a vizinha usar outro plano de frequências, defina também a extensão da portadora.",
+    "roam_help_n_ext": "A extensão do número da portadora principal (tabela 18.64) indica a banda de frequências, o desvio, a separação duplex e o funcionamento em modo inverso da célula vizinha. Só é necessária se algum destes parâmetros diferir do valor usado nesta célula.",
+    "roam_help_n_types": "Tipos de resseleção de célula suportados (tabela 18.22). Com o registo antecipado, o rádio pode registar-se na célula vizinha através de U-PREPARE na célula atual. É útil entre células da mesma estação e em transferências de chamada via Brew. Se for recomendada a resseleção acelerada, o rádio muda de célula mais depressa, mas não anuncia a resseleção de tipo 1 ou 2 (cláusula 18.3.4.7.5).",
+    "roam_help_n_sync": "Assinale a célula vizinha como sincronizada (tabela 18.64) apenas se ambas as células partilharem a mesma referência temporal, por exemplo, com sincronização por GPS. Dois SDR independentes não estão sincronizados.",
+    "roam_help_n_load": "A carga da célula CA (tabela 18.64) varia de 0 (baixa) a 3 (elevada). Os rádios podem dar preferência a uma célula com menos carga.",
+    "roam_help_n_la": "Área de localização da célula vizinha. Deixe em branco se for igual à desta célula. Se for diferente, os rádios registam-se ao mudar para a vizinha (cláusula 18.3.4.7.1a).",
+    "roam_help_n_rxlev": "Nível mínimo de receção para acesso à célula vizinha (cláusula 18.5.12). Se deixar em branco, os rádios assumem o mesmo nível desta célula (tabela 18.64, nota 2).",
+    "roam_help_n_txpwr": "Potência máxima de transmissão da MS na célula vizinha (tabela 18.57), usada pelo rádio para calcular C2. Deixe em branco para usar o valor desta célula.",
+    "cells_la_help": "Área de localização da nova célula. Deixe em branco para usar a da célula principal. Se a nova célula tiver uma área de localização própria, o rádio regista-se sempre que muda de célula (TS 100 392-2, cláusula 18.3.4.7.1a).",
+    "ms_visitor": "Visitante · {net}",
+    "ms_vassi": "(V)ASSI nesta célula",
+    "ms_visitor_title": "Rádio da rede {net} em migração, conforme a cláusula 16.4.1.1 b) da TS 100 392-2. Tem um (V)ASSI nesta célula e recebe aqui as chamadas e os SDS destinados ao seu ISSI.",
+    "cells_sdr_shared": "partilhado com a célula {cells}",
+    "cells_edit": "Editar",
+    "cells_edit_title": "Definições da célula {n}",
+    "cells_f_network": "Rede (em branco para usar a rede da célula principal)",
+    "cells_sec_title": "Classe de segurança e algoritmo de cifragem desta célula",
+    "cells_sec_own": "Definições de segurança próprias (se desativado, usa a secção [security] da estação)",
+    "cells_sec_class": "Classe de segurança",
+    "cells_sec_c1": "1 — em claro",
+    "cells_sec_c2": "2 — chave estática (SCK)",
+    "cells_sec_c3": "3 — chaves por rádio (SC3)",
+    "cells_sec_ksg": "Algoritmo",
+    "cells_sec_sckn": "Número da SCK (0–31)",
+    "cells_sec_sckvn": "Versão da SCK",
+    "cells_sec_sck": "SCK (20 dígitos hexadecimais)",
+    "cells_sec_key_kept": "definida — deixe em branco para manter",
+    "cells_sec_clear": "Grupos em claro (GSSI separados por vírgulas)",
+    "cells_sec_cck": "CCK (20 dígitos hexadecimais)",
+    "cells_sec_cckid": "Identificador da CCK",
+    "cells_sec_wl": "Lista de ISSI autorizados (separados por vírgulas)",
+    "cells_sec_wlmode": "Modo da lista de autorizações",
+    "cells_sec_auth": "Autenticação",
+    "cells_sec_mutual": "Autenticação mútua",
+    "cells_save": "Guardar e aplicar",
+    "cells_cancel": "Cancelar",
+    "cells_confirm_edit": "Guardar as definições da célula {n}? As alterações são aplicadas de imediato sempre que possível. Caso contrário, a estação reinicia.",
+    "cells_sec_note": "As células da mesma rede têm de partilhar a classe de segurança. Uma célula em claro junto de outra com cifragem precisa de uma rede própria. As chaves dos assinantes e a E2EE continuam a aplicar-se a toda a estação. Uma célula de classe 3 tem de ser a única na sua rede.",
+    "cells_net_local": "local",
+    "cells_net_up": "ligação ao Core ativa",
+    "cells_net_down": "sem ligação ao Core",
+    "cells_sec_open": "em claro",
+    "rssi_reference_label": "estimativa com um ponto de referência",
+    "secp_lead": "Antecedência do anúncio de mudança de classe ou de chave (segundos, 5–300)",
+    "secp_lead_help": "A estação comunica a nova classe de segurança ou chave de cifra a todos os rádios registados através de D-CK CHANGE DEMAND (EN 300 392-7, cláusulas 4.5.5.6 e 4.5.6). A alteração entra em vigor no início da primeira multitrama após este intervalo, sem reiniciar a estação. Os rádios registados em claro voltam a registar-se quando a célula passa a usar cifragem. Os que ainda não têm a nova chave voltam a registar-se para a obter. Alterar o algoritmo TEA de uma célula com cifragem continua a exigir o reinício da estação.",
+    "secp_air_pending": "A mudança para a classe de segurança {class} foi guardada. Será anunciada aos rádios com {s} s de antecedência e aplicada sem reiniciar a estação.",
+    "secp_air_announced": "A mudança para a classe de segurança {class} foi anunciada aos rádios. Entrará em vigor cerca de {s} s após a gravação, sem reiniciar a estação.",
+    "cfg_check": "Verificar",
+    "cfg_checking": "A verificar…",
+    "cfg_valid": "Configuração válida",
+    "cfg_invalid": "Configuração inválida",
+    "cfg_brew_networks": "Multirrede ativa",
+    "cfg_brew_networks_help": "As ligações ao Core são configuradas por rede na secção Redes da página Infraestrutura. O botão Aplicar só aplica o perfil da célula TMO.",
+    "cfg_hw_fs": "Taxa de amostragem (MHz)",
+    "cfg_hw_fs_ph": "Em branco = {fs} (predefinição do dispositivo)",
+    "cfg_hw_fs_invalid": "Introduza uma taxa de amostragem entre 0,2 e 61,44 MHz ou deixe em branco para usar a predefinição do dispositivo.",
+    "cfg_duplex_hint_9": "Usa uma separação duplex fora do padrão, por exemplo, 9 MHz? Abra a secção RF avançada abaixo, introduza a separação em «Separação duplex personalizada (MHz)» (por exemplo, 9) e selecione «RX e portadora automáticos» para preencher a frequência RX.",
+    "cfg_auto_result_full": "Resultado do cálculo — banda {band}, desvio de {offset} Hz, main_carrier {carrier} e RX a {frequency} MHz",
+    "cfg_auto_no_table_duplex": "A tabela não indica a separação duplex para o identificador {id} na banda {band}. Preencha o campo «Separação duplex personalizada (MHz)».",
+    "cfg_auto_band_range": "A frequência TX está fora das bandas TETRA (100–1000 MHz).",
+    "cfg_rxlev_min": "Nível mínimo de acesso (dBm)",
+    "cfg_rxlev_default": "Predefinição (−110)",
+    "cfg_help_rxlev_min": "O parâmetro RXLEV_ACCESS_MIN em SYSINFO (tabela ETSI 21.65) define o nível mínimo de acesso à célula. Os rádios com sinal abaixo desse nível não podem usar a célula. Um valor mais elevado leva-os a selecionar mais cedo uma vizinha com melhor sinal. Selecione um valor de −125 a −50 dBm em passos de 5 dB. O valor predefinido é −110 dBm. Use o mesmo valor nas estações vizinhas ou defina-o para cada vizinha. Consulte Docs/cell-reselection.md.",
+    "cfg_migration": "Suporte para migração",
+    "cfg_help_migration": "Nos serviços da estação base (BS) anunciados em SYSINFO, esta célula indica que suporta a migração de rádios de outra rede (MCC/MNC diferente), conforme a cláusula 18.5.2.1 da ETSI. A célula só aceita esses rádios se [multi_network] estiver ativo e incluir a rede de origem. Nesse caso, recebem um (V)ASSI (ETSI 16.4.1.1 b e 16.4.7). Caso contrário, os pedidos de registo por migração são rejeitados com a causa 12, «Migração não suportada». Esta opção está desativada por predefinição e é ativada automaticamente com [multi_network].",
+    "cfg_migration_auto": "Ativação automática porque [multi_network] está ativo.",
+    "cfg_help_sample_rate": "Taxa de amostragem do SDR em MHz. Deixe em branco para usar a predefinição do controlador (1 MHz para Pluto+, 0,6 MHz para SXceiver/MuCell e 0,512 MHz para LimeSDR/USRP). No modo de duas portadoras, ambas têm de caber na banda passante (25 kHz por passo de portadora). As células que partilham um SDR têm de usar a mesma taxa. Defina-a na página Células.",
+    "cfg_brew_rereg": "Renovação do registo",
+    "cfg_brew_rereg_min": "Intervalo de renovação do registo (min, 10–600)",
+    "cfg_help_brew_rereg": "A estação reenvia o registo e os grupos de cada rádio ao servidor Brew a cada N minutos (10 a 600), apenas quando não há chamadas em curso. Ajuda se o servidor deixar de encaminhar as chamadas de um grupo após um longo período de silêncio. Com esta opção desativada, o envio só ocorre quando um rádio se regista. É a mesma definição da página Infraestrutura.",
+    "cfg_brew_livewait": "Tempo de espera pelo fim das chamadas antes de aplicar alterações (s, 0–600)",
+    "cfg_brew_liveimm": "Aplicar alterações de imediato, mesmo durante chamadas",
+    "cfg_help_brew_live": "As alterações guardadas na ligação Brew (servidor, credenciais e temporizadores) são aplicadas sem reiniciar a estação. Se houver chamadas em curso nessa ligação, a estação aguarda que terminem até ao limite indicado (60 segundos por predefinição). Depois, restabelece a ligação mesmo que as chamadas continuem. Se selecionar «Aplicar alterações de imediato», a ligação é restabelecida de imediato e as chamadas de rede em curso são interrompidas.",
+    "cfg_applied_live": "✓ Alterações aplicadas sem reiniciar a estação",
+    "cfg_needs_restart": "É necessário reiniciar —",
+    "ota_channel_installed": "Repositório da instalação",
+    "ota_channel_custom": "URL Git personalizado",
+    "ota_custom_repo": "URL Git",
+    "ota_custom_branch": "Ramo",
+    "ota_source_line": "As atualizações são obtidas de {repo} · {branch}.",
+    "ota_source_no_check": "O repositório está fora do GitHub. A verificação de atualizações não está disponível, mas continua a ser possível atualizar.",
+    "ota_custom_missing": "Introduza primeiro o URL Git e o ramo.",
+    "sys_source": "Origem da instalação",
+    "tg_cat_system_ip": "Endereços IP do sistema",
+    "tg_cat_system_ip_hint": "Após o arranque e sempre que um endereço mudar, envia o nome do equipamento e os endereços IP da LAN, da WAN e do Wi-Fi."
 },
   fr:{
     sys_clock:'Fréquence CPU',sys_clock_val:'{n} MHz (max. {m} MHz)',sys_power:'Alimentation',sys_th_ok:'OK : ni sous-tension ni bridage depuis le démarrage',sys_th_now:'maintenant : {l}',sys_th_past:'depuis le démarrage : {l}',sys_th_uv:'sous-tension',sys_th_cap:'fréquence plafonnée',sys_th_thr:'bridé',sys_th_hot:'limite de température',
@@ -13074,7 +13722,7 @@ const LANGS={
     "cfg_help_brew_port": "Port WebSocket/TCP Brew (souvent 3003).",
     "cfg_help_brew_tls": "Utilise TLS pour Brew. Doit correspondre à ce qu’attend le serveur Brew.",
     "cfg_help_brew_user": "Utilisateur / SSID Brew (identifiant numérique de type ISSI de cette BTS sur le Core).",
-    "cfg_help_brew_pass": "Mot de passe Brew. Laissez la valeur masquée (••••) pour conserver le secret actuel lors de l’enregistrement.",
+    "cfg_help_brew_pass": "Si vous modifiez le serveur Brew, le port, le réglage TLS ou le nom d’utilisateur, saisissez à nouveau le mot de passe. Sinon, laissez-le masqué (••••) pour le conserver.",
     "cfg_help_brew_reconnect": "Secondes d’attente avant une reconnexion après une coupure Brew. Valeur par défaut : 15.",
     "cfg_help_brew_sds": "Transmet les SDS entre l’interface radio et Brew lorsque cette option est activée.",
     "cfg_help_brew_rssi": "Exporte la télémétrie RSSI vers Brew (trafic supplémentaire). Désactivé sauf si nécessaire.",
@@ -13689,6 +14337,11 @@ function applyLang(){
     renderAsteriskStatus,renderDetectedTelegramChats,
     lstRenderRoster,lstRenderScan,lstRenderActivity,lstRenderSdsInbox,
     refreshProfileSelectTranslations,
+    ()=>{
+      if(roamData){roamRenderBrew();roamCmdMode();}
+      if(document.getElementById('fleet-cmd-modal').classList.contains('open'))fleetCmdMode();
+      renderFleetBadge();renderMaintBanner();
+    },
     ()=>{if(btsInfoCache)renderBtsInfo(btsInfoCache);},
     ()=>{if(cellsCache)renderCells(cellsCache.cells,cellsCache.siteLinked);},
     ()=>{if(rfCellsCache)renderRfCells(rfCellsCache.cells,rfCellsCache.siteLinked);},
@@ -22224,9 +22877,9 @@ function roamRenderBrew(){
 /* ── Fleet Control (Docs/fleet-control.md): switch, control channel dialog, sidebar field ── */
 let fleetState=null;
 function fleetRow(){
-  const f=(roamData&&roamData.fleet_control)||fleetState;if(!f||!f.offered)return '';
-  return '<label class="roam-fleet"><span class="rf-text"><b>Fleet Control</b><span class="rf-sub">'+escHtml(t('fleet_desc'))+'</span></span>'+
-    '<span class="sw"><input type="checkbox" id="rm-fleet-on"'+(f.enabled?' checked':'')+' onchange="fleetToggle(this.checked)"><i></i></span></label>';
+  const f=fleetProfile();if(!f.offered&&!f.enabled&&!f.suspended)return '';
+  return '<label class="roam-fleet"><span class="rf-text"><b>'+escHtml(t('fleet_key'))+'</b><span class="rf-sub">'+escHtml(t(f.suspended?'fc_suspended':'fleet_desc'))+'</span></span>'+
+    '<span class="sw"><input type="checkbox" id="rm-fleet-on"'+(f.enabled||f.suspended?' checked':'')+' onchange="fleetToggle(this.checked)"><i></i></span></label>';
 }
 async function fleetPost(body){
   const r=await fetch('/api/fleet-control',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -22250,29 +22903,73 @@ async function fleetToggle(on){
   await refreshFleetControl();
   if(roamData&&fleetState)roamData.fleet_control=fleetState;
 }
-function fleetCmdOpen(){
-  const f=(roamData&&roamData.fleet_control)||fleetState||{};
-  // The server address is never pre-filled (Sebastian); the user is the Brew login.
-  document.getElementById('fc-host').value='';
-  document.getElementById('fc-port').value='443';
-  document.getElementById('fc-tls').checked=true;
-  document.getElementById('fc-user').value=f.brew_login||'';
-  document.getElementById('fc-pass').value='';
-  setText('fc-msg','');
-  document.getElementById('fleet-cmd-modal').classList.add('open');
-  setTimeout(()=>document.getElementById('fc-host').focus(),30);
+function fleetProfile(){
+  return (roamData&&roamData.fleet_control)||fleetState||{};
 }
-function fleetCmdClose(){document.getElementById('fleet-cmd-modal').classList.remove('open');}
+function fleetError(msg){
+  if(msg.startsWith('command.password'))return t('fc_password');
+  if(msg.startsWith('command: automatic mode needs')||msg.startsWith('command: no compatible'))return t('fc_no_core');
+  return msg;
+}
+// Only the station resolves the login. Never copy a Core address or a password into the manual form.
+function showCoreMode(prefix,active){
+  const mode=document.getElementById(prefix+'-mode');
+  const preview=document.getElementById(prefix+'-preview');
+  const auto=mode.value==='auto', f=fleetProfile(), target=f.automatic_target;
+  mode.disabled=!active;
+  mode.querySelector('[value="auto"]').disabled=!target;
+  document.getElementById(prefix+'-manual').hidden=auto;
+  preview.hidden=!auto&&!!target;
+  preview.replaceChildren();
+  if(auto&&target){
+    const host=target.host.includes(':')?'['+target.host+']':target.host;
+    const url=document.createElement('strong');
+    url.textContent='wss://'+host+':'+target.port+'/';
+    preview.append(url,document.createTextNode(t('fc_account',{login:f.brew_login})));
+  }
+  if(!preview.hidden){
+    const messages=!target?['fc_no_core']:target.available?['fc_follows']:['fc_waiting','fc_follows'];
+    for(const key of messages){
+      const help=document.createElement('div');help.className='help-text';
+      help.textContent=t(key);preview.append(help);
+    }
+  }
+}
+function fleetCmdMode(){
+  setText('fc-msg','');
+  showCoreMode('fc',true);
+}
+function fleetCmdOpen(){
+  const f=fleetProfile(), saved=roamData&&roamData.command;
+  document.getElementById('fc-mode').value=f.automatic_target&&(!saved||saved.automatic||!saved.host)?'auto':'manual';
+  document.getElementById('fc-host').value=saved?.host||'';
+  document.getElementById('fc-port').value=saved?.port||443;
+  document.getElementById('fc-tls').checked=saved?.host?!!saved.use_tls:true;
+  document.getElementById('fc-user').value=saved?.username||f.brew_login||'';
+  document.getElementById('fc-pass').value='';
+  document.getElementById('fc-pass').placeholder=t(saved?.password_set?'roam_link_pass_saved':'fleet_cmd_pass_ph');
+  fleetCmdMode();
+  document.getElementById('fleet-cmd-modal').classList.add('open');
+  document.getElementById('fc-mode').focus();
+}
+function fleetCmdClose(){
+  document.getElementById('fc-pass').value='';
+  document.getElementById('fleet-cmd-modal').classList.remove('open');
+  document.getElementById('rm-fleet-on')?.focus();
+}
 async function fleetCmdSave(){
   const v=id=>document.getElementById(id).value.trim();
-  if(!v('fc-host')){setText('fc-msg',t('fleet_need_host'));return;}
-  const port=parseInt(v('fc-port')||'443',10);
-  const body={enabled:true,command:{host:v('fc-host'),port:port,use_tls:document.getElementById('fc-tls').checked,username:v('fc-user'),password:document.getElementById('fc-pass').value}};
+  const automatic=v('fc-mode')==='auto';
+  if(automatic&&!fleetProfile().automatic_target){setText('fc-msg',t('fc_no_core'));return;}
+  if(!automatic&&!v('fc-host')){setText('fc-msg',t('fleet_need_host'));return;}
+  const port=Number(v('fc-port')||'443');
+  if(!automatic&&(!Number.isInteger(port)||port<1||port>65535)){setText('fc-msg',t('fc_bad_port'));return;}
+  const body={enabled:true,command:automatic?{automatic:true}:{host:v('fc-host'),port,use_tls:document.getElementById('fc-tls').checked,username:v('fc-user'),password:document.getElementById('fc-pass').value}};
   const btn=document.getElementById('fc-save');btn.disabled=true;
   try{
     await fleetPost(body);
     fleetCmdClose();setText('roam-msg',t('fleet_restarting'));
-  }catch(e){setText('fc-msg',String(e.message||e));}
+  }catch(e){setText('fc-msg',fleetError(String(e.message||e)));}
   finally{btn.disabled=false;}
 }
 async function refreshFleetControl(){
@@ -22288,6 +22985,15 @@ async function refreshFleetControl(){
   }catch{return;}
   renderFleetBadge();
   renderMaintBanner();
+  if(roamData&&fleetState&&Object.hasOwn(fleetState,'offered')){
+    const old=roamData.fleet_control;
+    roamData.fleet_control=fleetState;
+    if(old?.offered!==fleetState.offered||old?.enabled!==fleetState.enabled||old?.suspended!==fleetState.suspended)roamRenderBrew();
+    if(JSON.stringify(old?.automatic_target)!==JSON.stringify(fleetState.automatic_target)||old?.brew_login!==fleetState.brew_login){
+      roamCmdMode();
+      if(document.getElementById('fleet-cmd-modal').classList.contains('open'))fleetCmdMode();
+    }
+  }
 }
 function renderMaintBanner(){
   const b=document.getElementById('maint-banner');if(!b)return;
@@ -22307,11 +23013,11 @@ function renderMaintBanner(){
 function renderFleetBadge(){
   // Sidebar under Health: only when the server supports Fleet Control; green on, red off.
   const b=document.getElementById('fleet-badge'),l=document.getElementById('fleet-badge-label');if(!b||!l)return;
-  const f=fleetState;if(!f||!f.offered){b.style.display='none';return;}
+  const f=fleetState;if(!f||!f.offered||f.suspended){b.style.display='none';return;}
   l.textContent=t(f.enabled?'fleet_on':'fleet_off');
   l.style.color=f.enabled?'#3fb950':'var(--danger)';
   b.style.display='flex';
-  b.title='Fleet Control: '+t(f.enabled?'fleet_on':'fleet_off')+(f.connected?'':'\n'+t('fleet_not_connected'));
+  b.title=t('fleet_key')+' · '+t(f.enabled?'fleet_on':'fleet_off')+(f.connected?'':'\n'+t('fleet_not_connected'));
 }
 setInterval(refreshFleetControl,5000);
 setTimeout(refreshFleetControl,1500);
@@ -22758,31 +23464,38 @@ function roamRenderLinks(){
     const l=roamData[k];
     vcSet('rm-'+p+'-host',l?l.host:'');
     vcSet('rm-'+p+'-port',l&&l.port!=null?l.port:443);
-    vcSet('rm-'+p+'-tls',l&&(p==='cmd'||l.host!=null)?!!l.use_tls:true);
+    vcSet('rm-'+p+'-tls',l&&l.host!=null?!!l.use_tls:true);
     vcSet('rm-'+p+'-user',l?l.username:'');
     vcSet('rm-'+p+'-pass','');
     const pw=document.getElementById('rm-'+p+'-pass');
     if(pw)pw.placeholder=l&&l.password_set?t('roam_link_pass_saved'):'';
     vcSet('rm-'+p+'-ca',l&&l.ca_cert?l.ca_cert:'');
   });
+  vcSet('rm-cmd-mode',(roamData.command?.automatic||(!roamData.command&&fleetProfile().automatic_target))?'auto':'manual');
+  roamCmdMode();
   vcSet('rm-tel-site',telemetry&&telemetry.site_name);
   vcSet('rm-tel-lat',telemetry&&telemetry.latitude);
   vcSet('rm-tel-lon',telemetry&&telemetry.longitude);
   roamTelemetryState();
-  roamLinkState('cmd');
 }
 // Remote command / control off: same double confirmation as Fleet Control (it runs over this channel).
 async function roamCmdToggle(box){
   const was=!!(roamData&&roamData.command&&roamData.command.enabled);
   if(!box.checked&&was&&!await confirmTwice(t('cmd_off_title'),t('cmd_off_body1'),t('cmd_off_body2')))box.checked=true;
-  roamLinkState('cmd');
+  roamCmdMode();
 }
-function roamLinkState(p){
-  const on=!!(document.getElementById('rm-'+p+'-on')||{}).checked;
-  setText('rm-'+p+'-state',t(on?'roam_mn_on':'roam_mn_off'));
+function roamCmdMode(){
+  const on=document.getElementById('rm-cmd-on').checked;
+  showCoreMode('rm-cmd',on);
+  const auto=document.getElementById('rm-cmd-mode').value==='auto';
+  document.querySelectorAll('#rm-cmd-manual input').forEach(el=>el.disabled=!on||auto);
+  setText('rm-cmd-state',t(on?(auto?'fc_auto':'fc_manual'):'roam_mn_off'));
 }
 function roamLinkBody(p,withPos){
   const val=id=>((document.getElementById(id)||{}).value||'');
+  if(p==='cmd'&&val('rm-cmd-mode')==='auto'){
+    return {enabled:document.getElementById('rm-cmd-on').checked,automatic:true};
+  }
   const port=parseInt(val('rm-'+p+'-port'),10);
   const b={
     enabled:p==='tel'||!!(document.getElementById('rm-'+p+'-on')||{}).checked,
@@ -22800,6 +23513,7 @@ function roamLinkBody(p,withPos){
   return b;
 }
 function roamLinkCheck(b,title){
+  if(b.automatic)return b.enabled&&!fleetProfile().automatic_target&&!(roamData.command?.automatic&&roamData.command.enabled)?t('fc_no_core'):'';
   if(b.enabled&&!b.host)return t('roam_link_need_host',{what:title});
   if(b.ca_cert&&!b.use_tls)return t('roam_link_ca_tls',{what:title});
   if(b.latitude!==undefined&&(Number.isNaN(b.latitude)||Number.isNaN(b.longitude)||(b.latitude==null)!==(b.longitude==null)))return t('roam_tel_need_pos');
@@ -22841,9 +23555,21 @@ async function roamSave(extra){
   // server logs it (admins and fleet managers see it) before the channel goes away.
   {const f=(roamData&&roamData.fleet_control)||fleetState;
    if(roamData.command&&roamData.command.enabled&&!body.command.enabled&&f&&f.enabled){try{await fleetPost({enabled:false});await new Promise(r=>setTimeout(r,1500));}catch(e){}}}
+  // An unrelated save must not overwrite an existing automatic link, including a suspended one.
+  if(body.command?.automatic&&roamData.command?.automatic&&body.command.enabled===roamData.command.enabled)delete body.command;
   try{
     const r=await fetch('/api/roaming',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    setText('roam-msg',await r.text());
+    const message=await r.text();
+    if(r.ok&&body.command){
+      const {password,...saved}=body.command;
+      const previous=roamData.command;
+      roamData.command={...previous,...saved,automatic:!!saved.automatic,
+        password_set:saved.automatic?!!previous?.password_set:!!saved.username&&!!(password||previous?.password_set)};
+      const field=document.getElementById('rm-cmd-pass');
+      field.value='';
+      field.placeholder=roamData.command.password_set?t('roam_link_pass_saved'):'';
+    }
+    setText('roam-msg',r.ok?message:fleetError(message));
     if(r.ok)roamTelemetrySavedMode=telemetryMode;
     return r.ok;
   }catch(e){setText('roam-msg',String(e));return false;}
@@ -25619,6 +26345,7 @@ if (window.innerWidth > 600) {
 // Fleet Control banner: the server's maintenance flag or a live update (RF on) must be visible
 // before login too. /api/fleet-banner is open without a session and carries only this status.
 const MAINT_I18N={
+  pt:{"t":"Esta estação base está em manutenção","by":"Manutenção ativada por {by} a partir do servidor Brew · termina dentro de {min} min","noby":"Manutenção ativada a partir do servidor Brew · termina dentro de {min} min","lt":"Atualização do sistema com a RF ativa","ls":"A estação está a compilar uma nova versão e continua no ar. O serviço reinicia quando a compilação terminar. Não altere as definições durante a atualização."},
   en:{t:'Maintenance: work on this base station in progress',by:'Set by {by} from the Brew server · ends in {min} min',noby:'Set from the Brew server · ends in {min} min',lt:'Live system update: RF on!',ls:'The station is building a new version and stays on the air; the service restarts when it is done.'},
   es:{t:'Mantenimiento: se está trabajando en esta estación base',by:'Activado por {by} desde el servidor Brew · termina en {min} min',noby:'Activado desde el servidor Brew · termina en {min} min',lt:'Actualización en vivo: ¡RF activa!',ls:'La estación compila una nueva versión y sigue en el aire; el servicio se reinicia al terminar.'},
   de:{t:'Wartung: Es wird an der Basisstation gearbeitet',by:'Gesetzt von {by} am Brew-Server · endet in {min} min',noby:'Gesetzt am Brew-Server · endet in {min} min',lt:'Live-Systemupdate: RF an!',ls:'Die Station baut eine neue Version und bleibt auf Sendung; danach startet der Dienst neu.'},
@@ -25694,6 +26421,25 @@ mod tests {
             }
             out.insert(key, text(&mut i));
         }
+    }
+
+    #[test]
+    fn portuguese_dashboard_covers_english_texts_and_placeholders() {
+        let (en, pt) = (lang_table("en"), lang_table("pt"));
+        let placeholders = |s: &str| {
+            let mut vars: Vec<_> = s.split('{').skip(1)
+                .filter_map(|part| part.split_once('}'))
+                .map(|(key, _)| key.to_owned())
+                .filter(|key| !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .collect();
+            vars.sort();
+            vars
+        };
+        for (k, v) in en {
+            assert!(pt.get(&k).is_some_and(|s| !s.trim().is_empty()), "missing Portuguese text for {k}");
+            assert_eq!(placeholders(&v), placeholders(&pt[&k]), "Portuguese placeholders of {k}");
+        }
+        assert!(H.contains("escHtml(t('fleet_key'))"));
     }
 
     /// Sebastian 2026-12-15: the German dashboard was half English (1232 of 2187 texts fell back).

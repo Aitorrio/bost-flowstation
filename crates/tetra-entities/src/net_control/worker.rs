@@ -106,6 +106,8 @@ impl<T: NetworkTransport> ControlWorker<T> {
 
     fn apply_live(&mut self) {
         let Some(change) = self.live.as_mut().and_then(|l| l.poll()) else { return };
+        // A delayed update check from the old Core must never be delivered to the new one.
+        (self.async_tx, self.async_rx) = std::sync::mpsc::channel();
         if self.connected {
             self.transport.disconnect();
             self.connected = false;
@@ -139,7 +141,13 @@ impl<T: NetworkTransport> ControlWorker<T> {
 
         loop {
             self.apply_live();
-            if !self.enabled {
+            if !self.enabled || !self.control_allowed() {
+                if self.connected {
+                    self.transport.disconnect();
+                    self.connected = false;
+                    self.set_fleet_link(false);
+                }
+                self.last_connect_attempt = None;
                 std::thread::sleep(POLL_TIMEOUT);
                 continue;
             }
@@ -182,6 +190,9 @@ impl<T: NetworkTransport> ControlWorker<T> {
         let msgs = self.transport.receive_reliable();
 
         for msg in msgs {
+            if !self.control_allowed() {
+                return;
+            }
             let codec = ControlCodecJson;
             match codec.decode_command(&msg.payload) {
                 Ok(command) => {
@@ -284,7 +295,7 @@ impl<T: NetworkTransport> ControlWorker<T> {
     }
 
     fn send_response(&mut self, response: &ControlResponse) {
-        if !self.connected {
+        if !self.connected || !self.control_allowed() {
             return;
         }
 
@@ -415,13 +426,37 @@ impl<T: NetworkTransport> ControlWorker<T> {
         self.send_response(&fleet::update_progress(&p));
     }
 
+    /// Only send a Brew login after this particular Core offered Fleet Control over TLS.
+    /// During a live network change Brew may still be finishing a call on the previous Core.
+    fn control_allowed(&self) -> bool {
+        if self.live.as_ref().is_some_and(|link| !link.is_current()) {
+            return false;
+        }
+        let Some(shared) = &self.shared else { return true };
+        let cfg = shared.config();
+        let Some(c) = cfg.control.as_ref().filter(|c| c.automatic) else { return true };
+        let state = shared.state_read();
+        state.brew_link_up && c.matches_brew_peer(state.brew_fleet_peer.as_ref())
+    }
+
     fn try_connect(&mut self) {
+        if !self.control_allowed() {
+            return;
+        }
         self.last_connect_attempt = Some(Instant::now());
         match self.transport.connect() {
             Ok(()) => {
                 tracing::info!("Control transport connected");
                 self.connected = true;
                 self.fleet_offered = fleet::offered(self.transport.server_brew_extensions());
+                let automatic = self.shared.as_ref().is_some_and(|s| s.config().control.as_ref().is_some_and(|c| c.automatic));
+                if !self.control_allowed() || (automatic && !self.fleet_offered) {
+                    self.transport.disconnect();
+                    self.connected = false;
+                    self.set_fleet_link(false);
+                    tracing::warn!("Control suspended: the link changed or the selected Core does not offer Fleet Control");
+                    return;
+                }
                 self.dgna_offered = dgna_report::offered(self.transport.server_brew_extensions());
                 self.dgna_snapshot_sent = false;
                 if self.fleet_offered {
@@ -579,6 +614,29 @@ mod tests {
 
     fn sent(worker: &ControlWorker<MockTransport>) -> Vec<ControlResponse> {
         worker.transport.sent_payloads().iter().map(|p| ControlCodecJson.decode_response(p).unwrap()).collect()
+    }
+
+    #[test]
+    fn automatic_control_requires_matching_brew_and_control_offers() {
+        let base = include_str!("../../../../example_config/config.toml");
+        let text = format!("{base}\n[brew]\nhost = \"one.example\"\nport = 8443\ntls = true\nusername = 1000001\npassword = \"test\"\n[command]\nautomatic = true\nfleet_control = true\n");
+        let cfg = tetra_config::bluestation::from_toml_str(&text).unwrap();
+        let shared = SharedConfig::from_parts(cfg, None);
+        let mut worker = ControlWorker::new(HashMap::new(), MockTransport::new().with_brew_extensions(&[fleet::EXT_FLEET_CONTROL])).with_shared(shared.clone());
+        worker.try_connect();
+        assert!(!worker.connected);
+        shared.state_write().brew_link_up = true;
+        shared.state_write().brew_fleet_peer = Some(("previous.example".into(), 8443, "1000001".into()));
+        worker.try_connect();
+        assert!(!worker.connected);
+        shared.state_write().brew_fleet_peer = Some(("one.example".into(), 8443, "1000001".into()));
+        let mut incompatible = ControlWorker::new(HashMap::new(), MockTransport::new()).with_shared(shared.clone());
+        incompatible.try_connect();
+        assert!(!incompatible.connected);
+        worker.try_connect();
+        assert!(worker.connected && worker.fleet_enabled());
+        shared.state_write().brew_fleet_peer = None;
+        assert!(!worker.control_allowed());
     }
 
     #[test]
