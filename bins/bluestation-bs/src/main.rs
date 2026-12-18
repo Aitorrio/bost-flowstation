@@ -176,10 +176,11 @@ fn telemetry_transport(c: &StackConfig) -> Option<(WebSocketTransport, Telemetry
 }
 
 fn control_transport(c: &StackConfig) -> Option<WebSocketTransport> {
-    let t = c.control.as_ref();
+    let t = c.control.as_ref()?;
+    let credentials = t.credentials.as_ref().map(|(user, password)| (user.clone(), password.val.clone()));
     link_transport(
         "control",
-        t.map(|t| (t.host.as_str(), t.port, t.use_tls, t.credentials.clone(), t.ca_cert.as_deref())),
+        Some((t.host.as_str(), t.port, t.use_tls, credentials, t.ca_cert.as_deref())),
         CONTROL_PROTOCOL_VERSION,
         (CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT),
     )
@@ -217,9 +218,8 @@ fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) 
 }
 
 fn start_control_worker(cfg: SharedConfig, command_dispatchers: HashMap<TetraEntity, CommandDispatcher>) -> thread::JoinHandle<()> {
-    let first = control_transport(&cfg.config());
+    let (live, first) = LiveLink::with_initial(cfg.clone(), |c| tetra_config::bluestation::debug_with_secrets(&c.control), Box::new(control_transport));
     let enabled = first.is_some();
-    let live = LiveLink::new(cfg.clone(), |c| tetra_config::bluestation::debug_with_secrets(&c.control), Box::new(control_transport));
     thread::spawn(move || {
         let transport = first.unwrap_or_else(idle_transport);
         let mut worker = ControlWorker::new(command_dispatchers, transport).with_shared(cfg).with_live(live, enabled);
@@ -919,6 +919,10 @@ fn main() {
             primary_error,
         } => (config, Some((fallback_path, primary_error))),
     };
+    // A recovery file may predate the operator disabling automatic remote access.
+    if fallback_info.is_some() && stack_cfg.control.as_ref().is_some_and(|c| c.automatic) {
+        stack_cfg.control = None;
+    }
     // A recovery file may predate the operator's opt-out.
     if fallback_info.is_some() && stack_cfg.telemetry.as_ref().is_some_and(|t| t.automatic_hamtetra) {
         stack_cfg.telemetry = None;

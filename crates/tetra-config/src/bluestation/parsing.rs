@@ -331,9 +331,7 @@ pub fn from_toml_str(toml_str: &str) -> Result<StackConfig, Box<dyn std::error::
     }
 
     if let Some(command) = root.command {
-        let enabled = command.enabled;
-        let c = apply_control_patch(command)?;
-        cfg.control = enabled.then_some(c);
+        cfg.control = apply_control_patch(command, &cfg)?;
     }
 
     if let Some(telegram) = root.telegram_alerts {
@@ -909,6 +907,38 @@ main_carrier_number = 1586
 
         let cfg = from_toml_str(&minimal_toml("dgna_attachment_mode = 99")).expect("parse");
         assert_eq!(cfg.cell.dgna_attachment_mode, 5, "mode is clamped to the valid Table 16.51 range");
+    }
+
+    #[test]
+    fn automatic_control_uses_only_the_primary_cores_tls_login() {
+        let network = |name: &str, mnc: u16, port: u16, user: u32| {
+            format!("\n[networks.{name}]\nmcc = 901\nmnc = {mnc}\n[networks.{name}.brew]\nhost = \"{name}.example\"\nport = {port}\ntls = true\nusername = {user}\npassword = \"{name}-secret\"\n")
+        };
+        let base = format!("network = \"second\"\n{}{}{}", minimal_toml(""), network("first", 1, 443, 1000001), network("second", 2, 8443, 1000002));
+        let manual = "host = \"manual.example\"\nport = 444\nuse_tls = true\nca_cert = \"manual.der\"\nusername = \"manual\"\npassword = \"manual-secret\"";
+        let auto = format!("{base}\n[command]\nautomatic = true\nfleet_control = true\n{manual}");
+        let c = from_toml_str(&auto).unwrap().control.unwrap();
+        assert_eq!((&*c.host, c.port), ("second.example", 8443));
+        assert!(c.fleet_control && c.automatic && c.use_tls && c.ca_cert.is_none());
+        assert!(!format!("{c:?}").contains("second-secret"));
+        assert_eq!(c.credentials.unwrap().1.as_ref(), "second-secret");
+        let switched = auto.replace("network = \"second\"", "network = \"first\"");
+        let c = from_toml_str(&switched).unwrap().control.unwrap();
+        assert_eq!((c.host.as_str(), c.port, c.credentials.unwrap().0), ("first.example", 443, "1000001".to_string()));
+        for bad in [
+            auto.replacen("tls = true", "tls = false", 2),
+            auto.replace("second-secret", ""),
+            auto.replace("second.example", "wss://bad.example"),
+            auto.replace("port = 8443", "port = 0"),
+            auto.replace("1000002", "0"),
+            auto.replace("automatic = true", "automatic = true\nenabled = false"),
+            minimal_toml("") + "\n[command]\nautomatic = true\n",
+        ] {
+            assert!(from_toml_str(&bad).unwrap().control.is_none());
+        }
+        for bad in ["automatic = \"true\"", "automatic = true\npassword = \"orphan\"", "automatic = true\nhost = \"incomplete\""] {
+            assert!(from_toml_str(&format!("{base}\n[command]\n{bad}")).is_err());
+        }
     }
 
     #[test]

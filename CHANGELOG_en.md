@@ -4,6 +4,9 @@ Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), whi
 
 ## Unreleased — Releases from a fork
 
+- **Infrastructure → Fleet Control** can follow the primary Brew Core over TLS or use a manual connection. Remote management stays off until you enable it. When editing a Brew login, re-enter the password if the server, port, TLS setting or username changes.
+- The dashboard now has a complete European Portuguese translation, including the telemetry and Fleet Control settings.
+
 - **Infrastructure → Telemetry** now offers Automatic, Manual and Off. Automatic uses the station’s HamTetra Brew login over TLS after you select it. Switching modes keeps saved manual settings. A station without telemetry configured stays off.
 - The release workflow asks for write permission, so it can create the GitHub release on a fork as well.
 - **A radio that moves to another station while a presence check to it is still on air no longer raises a warning.** The unanswered check is now logged as information, so the Telegram bot stays quiet about it.

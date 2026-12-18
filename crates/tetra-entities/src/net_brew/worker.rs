@@ -883,6 +883,12 @@ impl<T: NetworkTransport> BrewWorker<T> {
                     {
                         let mut state = self.config.state_write();
                         state.brew_server_extensions = self.transport.server_brew_extensions().to_vec();
+                        let b = &self.brew_config;
+                        state.brew_fleet_peer = if b.tls && crate::net_control::fleet::offered(&state.brew_server_extensions) {
+                            b.username.as_ref().map(|u| (b.host.clone(), b.port, u.clone()))
+                        } else {
+                            None
+                        };
                         // A new list comes after the announcement, if the server offers one.
                         state.brew_cell_directory = None;
                         // Likewise the group rules (a server without `group-access`: all open).
@@ -907,7 +913,9 @@ impl<T: NetworkTransport> BrewWorker<T> {
             }
 
             // Run the message loop until error or clean shutdown
-            match self.message_loop() {
+            let result = self.message_loop();
+            self.config.state_write().brew_fleet_peer = None;
+            match result {
                 Ok(()) => {
                     tracing::info!("BrewWorker: connection closed normally");
                     break;

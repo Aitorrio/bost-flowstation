@@ -11,9 +11,10 @@ config.
 
 - Infrastructure page, Brew line (above the Server features list, always
   visible) → **Fleet Control** ("Station
-  management by SwMI (BrewServer)"). Shown only while the server offers
+  management by SwMI (BrewServer)"). Shown when the server offers
   `fleet-control` (in `X-Brew-Extensions` of the Brew connection or of the
-  control channel). Default **off**.
+  control channel). It remains visible when enabled so you can revoke access
+  even while the automatic link is suspended. Default **off**.
 - Stored as `[command] fleet_control = true` (absent = off). It works at once:
   the config file is written and the running station takes the new value, no
   restart.
@@ -41,10 +42,44 @@ password = "…"
 fleet_control = true
 ```
 
-## Control channel missing
+## Choosing the control channel
 
-Turning the switch on without a usable `[command]` (missing, no host, or
-`enabled = false`) opens a dialog:
+Turning Fleet Control on without an active channel opens a setup dialog.
+For an existing channel, change the mode under **Infrastructure → Remote
+command / control**. **Connect** controls the channel. The separate **Fleet
+Control** switch grants management access. Turn off **Connect** and save
+to close the channel and revoke Fleet Control.
+
+### Automatic
+
+Select **Automatic · Brew Core** to follow the primary network, including
+changes to the selection. This mode uses the host, port and login from
+`[brew]` or the primary `[networks.<name>.brew]`. It requires TLS, system
+trust and a valid Brew login. The station waits for that peer to advertise
+`fleet-control` over Brew before opening a second WebSocket to the same
+endpoint. It closes the channel if Brew disconnects or either connection
+lacks that extension. A new compatible primary Core inherits the same Fleet
+Control permission. Revoke it before selecting a Core you do not trust.
+
+```toml
+[command]
+automatic = true
+fleet_control = true
+```
+
+No Brew credentials are copied to this section or returned to the dashboard.
+Saved manual values stay in the file and are ignored while automatic mode is
+selected. An unavailable Core suspends the channel until it becomes available.
+
+Selecting a saved Brew profile uses that profile's own login. When editing a
+profile or a network, re-enter its password if the host, port, TLS setting
+or username changes. This also applies before automatic mode is turned on,
+so a hidden password cannot be silently carried over to a different Core.
+
+### Manual
+
+Existing manual configurations keep their settings. For a new manual channel
+the dialog uses the following defaults.
 
 | Field | Default |
 | --- | --- |
@@ -52,11 +87,12 @@ Turning the switch on without a usable `[command]` (missing, no host, or
 | Port | 443 |
 | TLS (wss://) | on |
 | Username | the Brew login |
-| Password | empty = take the Brew password (done on the station; the password never goes to the browser) |
+| Password | Empty keeps the saved login for the same destination. Without a saved login, the Brew password can only be reused for the same host, port and user with TLS and system trust. |
 
-Saving writes `[command]` (switched on) with `fleet_control = true`, checks the
-whole config like every dashboard save, and restarts the service: the control
-channel is started at boot.
+Saving the Fleet Control setup dialog writes `[command]` with
+`fleet_control = true`, checks the whole configuration and restarts the service.
+Saving just the control channel from Infrastructure leaves Fleet Control off
+unless it was already enabled.
 
 ## What the station sends
 
@@ -242,8 +278,10 @@ server still requires a cell for every network.
   `cells_add`, `cells_remove`, `brew`, `ota`, `net_info`, `raw`. `raw`:
   `[{path, value?, remove?}]`, single values of the file (the server's config
   editor, Home Mode Display and ISSI whitelist cards), applied last; paths
-  through a password or key name and `***` values are refused. An empty password
-  keeps the old one; a new carrier moves the cell's SoapySDR frequencies. On
+  through a password or key name and `***` values are refused. An empty Brew
+  password keeps the old one only for the same destination and user. Use the
+  typed fields with a password to change a stored login's destination. A new
+  carrier moves the cell's SoapySDR frequencies. On
   `ok` the station saves `<config>.fleet-backup`, writes
   `<config>.fleet-pending.json` (old/new hash, window, who, when), writes the
   new config and restarts 3 s later.
