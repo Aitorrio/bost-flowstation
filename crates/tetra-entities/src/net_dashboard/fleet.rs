@@ -47,8 +47,10 @@ pub fn status_json(table: &Table, cfg: &StackConfig, shared: Option<&SharedConfi
         json!({"host": c.host, "port": c.port, "use_tls": true, "available": available})
     });
     let automatic = table.get("command").and_then(|t| t.get("automatic")).and_then(|v| v.as_bool()).unwrap_or(false);
+    // Both connections must offer fleet-control. A successful Brew connection alone
+    // does not imply that the control socket is up or accepted the extension.
     let suspended = automatic && configured && command_state(table) == "on"
-        && target.as_ref().is_none_or(|t| t["available"] != true);
+        && (!fc.connected || !fc.offered || target.as_ref().is_none_or(|t| t["available"] != true));
     json!({
         "offered": fc.offered || brew_offered,
         "suspended": suspended,
@@ -257,6 +259,22 @@ mod tests {
         assert_eq!(s["automatic_target"]["host"], "one.example");
         assert_eq!(s["automatic_target"]["port"], 8443);
         assert!(!s.to_string().contains("secret"));
+        let live = SharedConfig::from_parts(cfg, None);
+        {
+            let mut st = live.state_write();
+            st.brew_link_up = true;
+            st.brew_fleet_peer = Some(("one.example".into(), 8443, "1000001".into()));
+        }
+        for (connected, offered, suspended) in [(false, true, true), (true, false, true), (true, true, false)] {
+            {
+                let mut st = live.state_write();
+                st.fleet_control.connected = connected;
+                st.fleet_control.offered = offered;
+            }
+            let s = status_json(&table, &live.config(), Some(&live));
+            assert_eq!(s["automatic_target"]["available"], true);
+            assert_eq!(s["suspended"], suspended);
+        }
         let suspended = text.replace("tls = true", "tls = false");
         let suspended_cfg = parsing::from_toml_str(&suspended).unwrap();
         let state = SharedConfig::from_parts(suspended_cfg, None);
