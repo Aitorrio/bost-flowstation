@@ -1,0 +1,272 @@
+[
+  {
+    "StationVersion": {
+      "version": "v0.6.8",
+      "build": "v0.6.8-synthetic",
+      "upstream": "synthetic"
+    }
+  },
+  {
+    "CellsSnapshot": {
+      "site_linked": false,
+      "cells": [
+        {
+          "id": 0,
+          "primary": true,
+          "main_carrier": 1527,
+          "secondary_carrier": 1528,
+          "carriers": [
+            {
+              "carrier_num": 1527,
+              "tx_freq_hz": 438175000,
+              "rx_freq_hz": 430575000
+            },
+            {
+              "carrier_num": 1528,
+              "tx_freq_hz": 438200000,
+              "rx_freq_hz": 430600000
+            }
+          ],
+          "mcc": 901,
+          "mnc": 9999,
+          "colour_code": 1,
+          "location_area": 2,
+          "neighbours": 0,
+          "device": "SYNTHETIC-PRIVATE-DEVICE",
+          "registered_radios": 2,
+          "registered_issis": [
+            2680001,
+            2680002
+          ],
+          "rf_state": "online",
+          "rf_detail": "SYNTHETIC-PRIVATE-RF-DETAIL",
+          "network": "default",
+          "link_up": false,
+          "sdr_shared_with": []
+        }
+      ]
+    }
+  },
+  {
+    "MsRegistration": {
+      "issi": 2680001
+    }
+  },
+  {
+    "MsGroupsSnapshot": {
+      "issi": 2680001,
+      "gssis": [
+        910,
+        911
+      ]
+    }
+  },
+  {
+    "RadioStateSnapshot": {
+      "cell": 0,
+      "generation": 7,
+      "radios": [
+        {
+          "issi": 2680001,
+          "energy_saving_mode": 1,
+          "rssi_dbfs": -33.5,
+          "last_uplink_age_ms": 1500,
+          "authenticated": null,
+          "registration_encrypted": false
+        },
+        {
+          "issi": 2680002,
+          "energy_saving_mode": 0,
+          "rssi_dbfs": null,
+          "last_uplink_age_ms": 0,
+          "authenticated": null,
+          "registration_encrypted": null
+        }
+      ]
+    }
+  },
+  {
+    "CellControlSnapshot": {
+      "cell": 0,
+      "generation": 7,
+      "mcch_slots": [
+        {
+          "carrier_num": 1527,
+          "ts": 1
+        }
+      ]
+    }
+  },
+  {
+    "SysHealth": {
+      "total_power_w": 2.75,
+      "sensors": [
+        {
+          "name": "cpu_thermal temp1",
+          "kind": "temperature",
+          "value": 48.25
+        },
+        {
+          "name": "rp1_adc temp1",
+          "kind": "temperature",
+          "value": 52.5
+        },
+        {
+          "name": "SYNTHETIC-PRIVATE-SENSOR",
+          "kind": "voltage",
+          "value": 1.25
+        }
+      ]
+    }
+  },
+  {
+    "SysResourceSnapshot": {
+      "generation": 7,
+      "cpu_logical_cores": 4,
+      "cpu_busy_percent": 25.0,
+      "memory_total_bytes": 8053063680,
+      "memory_available_bytes": 6442450944,
+      "board_model": "Raspberry Pi 5 Model B Rev 1.0",
+      "memory_installed_bytes": 8589934592
+    }
+  },
+  {
+    "TelemetryLinkLatency": {
+      "rtt_ms": 20,
+      "source": "station_websocket_ping_pong"
+    }
+  },
+  {
+    "GroupCallStarted": {
+      "call_id": 42,
+      "gssi": 910,
+      "caller_issi": 2680001,
+      "carrier_num": 1527,
+      "ts": 2,
+      "priority": 0
+    }
+  },
+  {
+    "TsVoiceActivity": {
+      "carrier_num": 1527,
+      "ts": 2,
+      "speaker_issi": 2680001
+    }
+  },
+  {
+    "CallSpeakerChanged": {
+      "call_id": 42,
+      "is_group": true,
+      "dest_addr": 910,
+      "speaker_issi": 2680002,
+      "carrier_num": 1527,
+      "ts": 2
+    }
+  },
+  {
+    "TsVoiceActivity": {
+      "carrier_num": 1527,
+      "ts": 2,
+      "speaker_issi": 2680002
+    }
+  },
+  {
+    "GroupCallEnded": {
+      "call_id": 42,
+      "gssi": 0
+    }
+  },
+  {
+    "IndividualCallStarted": {
+      "call_id": 43,
+      "calling_issi": 2680001,
+      "called_issi": 2680002,
+      "simplex": false,
+      "carrier_num": 1527,
+      "ts": 2,
+      "peer_carrier_num": 1528,
+      "peer_ts": 1,
+      "priority": 3
+    }
+  },
+  {
+    "IndividualCallEnded": {
+      "call_id": 43
+    }
+  },
+  {
+    "IndividualCallStarted": {
+      "call_id": 44,
+      "calling_issi": 2680001,
+      "called_issi": 2680002,
+      "simplex": true,
+      "carrier_num": 1527,
+      "ts": 3,
+      "peer_carrier_num": null,
+      "peer_ts": null,
+      "priority": 1
+    }
+  },
+  {
+    "CallSpeakerChanged": {
+      "call_id": 44,
+      "is_group": false,
+      "dest_addr": 2680001,
+      "speaker_issi": 2680002,
+      "carrier_num": 1527,
+      "ts": 3
+    }
+  },
+  {
+    "TsVoiceActivity": {
+      "carrier_num": 1527,
+      "ts": 3,
+      "speaker_issi": 2680002
+    }
+  },
+  {
+    "IndividualCallEnded": {
+      "call_id": 44
+    }
+  },
+  {
+    "MsEnergySaving": {
+      "issi": 2680001,
+      "mode": 2
+    }
+  },
+  {
+    "MsDeregistration": {
+      "issi": 2680001
+    }
+  },
+  {
+    "MsTimeoutDrop": {
+      "issi": 2680001
+    }
+  },
+  {
+    "RadioStateSnapshot": {
+      "cell": 0,
+      "generation": 7,
+      "radios": []
+    }
+  },
+  {
+    "SysResourceSnapshot": {
+      "generation": 7,
+      "cpu_logical_cores": null,
+      "cpu_busy_percent": null,
+      "memory_total_bytes": null,
+      "memory_available_bytes": null,
+      "board_model": null,
+      "memory_installed_bytes": null
+    }
+  },
+  {
+    "TelemetryLinkLatency": {
+      "rtt_ms": null,
+      "source": "station_websocket_ping_pong"
+    }
+  }
+]

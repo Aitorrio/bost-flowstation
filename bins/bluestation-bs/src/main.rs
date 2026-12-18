@@ -27,7 +27,7 @@ use tetra_entities::net_site::{CellLink, LocalNetwork, SharedDirectory, SitePort
 use tetra_entities::net_site::SiteRelay;
 use tetra_entities::net_snom::{snom_notify_channel, spawn_snom_notify_worker};
 use tetra_entities::net_telegram::{TelegramAlertSink, TelegramAlerter, telegram_alert_channel};
-use tetra_entities::net_telemetry::worker::TelemetryWorker;
+use tetra_entities::net_telemetry::worker::{TelemetryOptions, TelemetryWorker};
 use tetra_entities::net_telemetry::{
     TELEMETRY_HEARTBEAT_INTERVAL, TELEMETRY_HEARTBEAT_TIMEOUT, TELEMETRY_PROTOCOL_VERSION, TelemetrySink, TelemetrySource,
     telemetry_channel,
@@ -152,19 +152,27 @@ fn link_transport(link: &str, section: Option<(&str, u16, bool, Option<(String, 
     }))
 }
 
-fn telemetry_transport(c: &StackConfig) -> Option<WebSocketTransport> {
-    let t = c.telemetry.as_ref();
-    let interval = if t.is_some_and(|telemetry| telemetry.report_link_latency) {
+fn telemetry_transport(c: &StackConfig) -> Option<(WebSocketTransport, TelemetryOptions)> {
+    let t = c.telemetry.as_ref()?;
+    let credentials = t.credentials.as_ref().map(|(user, password)| (user.clone(), password.val.clone()));
+    let interval = if t.report_link_latency {
         Duration::from_secs(2)
     } else {
         TELEMETRY_HEARTBEAT_INTERVAL
     };
-    link_transport(
+    let transport = link_transport(
         "telemetry",
-        t.map(|t| (t.host.as_str(), t.port, t.use_tls, t.credentials.clone(), t.ca_cert.as_deref())),
+        Some((t.host.as_str(), t.port, t.use_tls, credentials, t.ca_cert.as_deref())),
         TELEMETRY_PROTOCOL_VERSION,
         (interval, TELEMETRY_HEARTBEAT_TIMEOUT),
-    )
+    )?;
+    let options = TelemetryOptions {
+        report_link_latency: t.report_link_latency,
+        automatic_hamtetra: t.automatic_hamtetra,
+        radio_state_snapshot: t.radio_state_snapshot,
+        report_system_resources: t.report_system_resources,
+    };
+    Some((transport, options))
 }
 
 fn control_transport(c: &StackConfig) -> Option<WebSocketTransport> {
@@ -196,13 +204,13 @@ fn idle_transport() -> WebSocketTransport {
 }
 
 fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) -> thread::JoinHandle<()> {
-    let first = telemetry_transport(&cfg.config());
+    let (live, first) =
+        LiveLink::with_initial(cfg, |c| tetra_config::bluestation::debug_with_secrets(&c.telemetry), Box::new(telemetry_transport));
     let enabled = first.is_some();
-    let live = LiveLink::new(cfg.clone(), |c| tetra_config::bluestation::debug_with_secrets(&c.telemetry), Box::new(telemetry_transport));
     thread::spawn(move || {
-        let transport = first.unwrap_or_else(idle_transport);
+        let (transport, options) = first.unwrap_or_else(|| (idle_transport(), TelemetryOptions::default()));
         let mut worker = TelemetryWorker::new(telemetry_source, transport)
-            .with_shared(cfg)
+            .with_options(options)
             .with_live(live, enabled);
         worker.run();
     })
@@ -911,6 +919,10 @@ fn main() {
             primary_error,
         } => (config, Some((fallback_path, primary_error))),
     };
+    // A recovery file may predate the operator's opt-out.
+    if fallback_info.is_some() && stack_cfg.telemetry.as_ref().is_some_and(|t| t.automatic_hamtetra) {
+        stack_cfg.telemetry = None;
+    }
     // Multi-cell: every cell advertises its siblings as neighbours for reselection.
     stack_cfg.add_sibling_neighbours();
 

@@ -1,5 +1,41 @@
 # Optional native telemetry reports
 
+## Choosing a mode
+
+Open **Infrastructure → Telemetry**. Changes take effect when you save.
+
+- **Off** stops the telemetry connection and keeps saved manual settings.
+  An absent `[telemetry]` section also leaves the link off.
+- **Automatic** uses the station's active HamTetra Brew profile. The panel
+  shows the destination before you save. The station connects to
+  `wss://core.hamtetra.pt:443/` using the system trust store and its full
+  Brew login. The password stays in the Brew profile. The telemetry form
+  never receives a copy of it.
+- **Manual** uses a separate receiver and its own credentials. Existing
+  configurations with a host and port keep their previous behaviour.
+
+To select Automatic in a configuration file, use
+
+```toml
+[telemetry]
+automatic = true
+```
+
+The station must run in BS mode with Brew TLS enabled, a valid station ID
+and password, the exact HamTetra Core host and all cells on the same
+network. Changing to an incompatible profile suspends the link until the
+profile is eligible again. A recovery boot also suppresses automatic
+telemetry. Saved manual settings, including a custom CA, cannot override
+the automatic destination or affect its TLS verification.
+
+Automatic enables the three reports below and sends station and RF health,
+cell and radio status (including radio IDs), group membership and group
+activity. It excludes voice, SDS, position reports, individual call events,
+driver details and unrecognised sensor labels. Selecting Off sets
+`enabled = false`. Switching back to Manual uses the saved manual fields.
+
+## Manual receiver
+
 The existing `[telemetry]` link sends JSON events in WebSocket binary messages
 using `bluestation-telemetry-v2`. Enable each extension only if the receiver
 supports it. These options work independently and default to `false`.

@@ -6,7 +6,7 @@
 //! validated before it is written, and the station restarts to apply it (as the Cells card does).
 
 use serde_json::{Map, Value as JsonValue, json};
-use tetra_config::bluestation::{SharedConfig, parsing};
+use tetra_config::bluestation::{CfgTelemetry, SharedConfig, parsing};
 use tetra_core::CellId;
 use toml::{Table, Value as TomlValue};
 
@@ -405,6 +405,10 @@ pub fn roaming_json(config_path: &str, shared: Option<&SharedConfig>) -> Result<
         "presence_response_secs": cfg.cell.presence_response_secs,
         "service_details": service_details,
         "telemetry": link_section_json(&table, "telemetry"),
+        // Never serialise the derived credentials or put them in the manual form.
+        "telemetry_automatic": CfgTelemetry::automatic_for_hamtetra(&cfg).map(|t| json!({
+            "host": t.host, "port": t.port, "use_tls": t.use_tls,
+        })),
         "command": link_section_json(&table, "command"),
         "fleet_control": crate::net_dashboard::fleet::status_json(&table, &cfg, shared),
         "brew": {
@@ -433,6 +437,7 @@ fn link_section_json(table: &Table, key: &str) -> JsonValue {
         "password_set": t.get("password").and_then(|v| v.as_str()).is_some_and(|p| !p.is_empty()),
     });
     if key == "telemetry" {
+        out["automatic"] = json!(t.get("automatic").and_then(TomlValue::as_bool).unwrap_or(false));
         out["site_name"] = json!(s("site_name"));
         out["latitude"] = json!(f("latitude"));
         out["longitude"] = json!(f("longitude"));
@@ -445,14 +450,34 @@ fn link_section_json(table: &Table, key: &str) -> JsonValue {
 /// "latitude": x, "longitude": x` (both or neither). `"ca_cert": s` sets the CA certificate file
 /// (an absolute path to a readable DER or PEM certificate, needs TLS); empty removes it, missing
 /// keeps it (older pages and scripts). An empty password keeps the saved one, an empty username
-/// removes the login. Off with nothing filled in removes the section; off with values keeps them
-/// with `enabled = false`.
+/// removes the login. Telemetry mode-only requests leave the saved manual endpoint intact.
+/// Only a full manual request can change it. Legacy forms still send the host directly.
 pub(crate) fn apply_link_section(table: &mut Table, key: &str, v: &JsonValue) -> Result<(), String> {
     let obj = v.as_object().ok_or_else(|| format!("{key} must be an object"))?;
     let enabled = match obj.get("enabled") {
         None | Some(JsonValue::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| format!("{key}.enabled must be true or false"))?,
     };
+    if key == "telemetry" {
+        let automatic = match obj.get("automatic") {
+            None => false,
+            Some(v) => v.as_bool().ok_or("telemetry.automatic must be true or false")?,
+        };
+        if automatic || (!enabled && !obj.contains_key("host")) {
+            if obj.keys().any(|k| !matches!(k.as_str(), "enabled" | "automatic")) {
+                return Err("telemetry: mode changes cannot override manual settings".into());
+            }
+            let section = table_mut(table, key)?;
+            if enabled {
+                section.remove("enabled");
+                section.insert("automatic".into(), TomlValue::Boolean(true));
+            } else {
+                section.remove("automatic");
+                section.insert("enabled".into(), TomlValue::Boolean(false));
+            }
+            return Ok(());
+        }
+    }
     let text = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or_default().to_string();
     let host = text("host");
     if host.contains(char::is_whitespace) {
@@ -485,6 +510,9 @@ pub(crate) fn apply_link_section(table: &mut Table, key: &str, v: &JsonValue) ->
     let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or_default().to_string();
 
     let section = table_mut(table, key)?;
+    if key == "telemetry" {
+        section.remove("automatic");
+    }
     if enabled {
         section.remove("enabled");
     } else {
@@ -790,6 +818,14 @@ pub fn apply_roaming(original: &str, body: &JsonValue) -> Result<String, String>
     collapse_single_network(&mut table);
     let text = super::profiles::render_keeping_comments(original, &table)?;
     let mut cfg = parsing::from_toml_str(&text).map_err(|e| format!("resulting config does not parse: {e}"))?;
+    // Validate a new opt-in against the resulting profile, including any network edits in
+    // this save. Later profile changes can suspend the link without blocking other edits.
+    if let Some(t) = obj.get("telemetry")
+        && t["automatic"] == true && t["enabled"] != false
+        && !cfg.telemetry.as_ref().is_some_and(|t| t.automatic_hamtetra)
+    {
+        return Err("Automatic telemetry requires a HamTetra Brew login over TLS and all cells on the same network".into());
+    }
     cfg.validate().map_err(|e| format!("resulting config is invalid: {e}"))?;
     // What the cells will broadcast: own list plus siblings must still fit and stay unique.
     cfg.add_sibling_neighbours();
@@ -1445,7 +1481,10 @@ main_carrier = 1525
         let cfg = parsing::from_toml_str(&text).unwrap();
         let t = cfg.telemetry.as_ref().expect("telemetry on");
         assert_eq!((t.host.as_str(), t.port, t.use_tls), ("telemetry.example", 443, true));
-        assert_eq!(t.credentials, Some(("1000001".into(), "tele-secret".into())));
+        assert_eq!(
+            t.credentials.as_ref().map(|(user, password)| (user.as_str(), password.as_ref())),
+            Some(("1000001", "tele-secret")),
+        );
         assert_eq!(t.site_name.as_deref(), Some("Vienna"));
         assert_eq!(t.site_location, Some((48.2082, 16.3738)));
         let c = cfg.control.as_ref().expect("command on");
@@ -1496,8 +1535,75 @@ main_carrier = 1525
     }
 
     #[test]
+    fn automatic_telemetry_reuses_brew_only_after_opt_in_and_never_copies_the_login() {
+        let base = BASE.replace("brew.example", "core.hamtetra.pt").replace("tls = false", "tls = true")
+            .replace("password = \"x\"", "password = \"synthetic-brew-secret\"");
+        let state = |text: &str| roaming_json(write(text).str(), None).unwrap();
+        let before = state(&base);
+        assert!(before["telemetry"].is_null());
+        assert_eq!(before["telemetry_automatic"], json!({"host":"core.hamtetra.pt", "port":443, "use_tls":true}));
+        let auto = json!({"telemetry": {"enabled": true, "automatic": true}});
+        let saved = apply_roaming(&base, &auto).unwrap();
+        let t = parsing::from_toml_str(&saved).unwrap().telemetry.unwrap();
+        assert!(t.automatic_hamtetra && t.use_tls);
+        assert_eq!(t.credentials.unwrap().1.as_ref(), "synthetic-brew-secret");
+        let table: Table = toml::from_str(&saved).unwrap();
+        assert_eq!(table["telemetry"].as_table().unwrap().len(), 1);
+        assert_eq!(table["telemetry"]["automatic"].as_bool(), Some(true));
+        let v = state(&saved);
+        assert_eq!(v["telemetry"]["automatic"], true);
+        assert_eq!(v["telemetry"]["enabled"], true);
+        assert!(v["telemetry"]["username"].is_null());
+        assert_eq!(v["telemetry"]["password_set"], false);
+        assert!(!v.to_string().contains("synthetic-brew-secret"));
+        let disabled = apply_roaming(&saved, &json!({"telemetry": {"enabled": false}})).unwrap();
+        assert_eq!(state(&disabled)["telemetry"]["enabled"], false);
+        assert!(parsing::from_toml_str(&disabled).unwrap().telemetry.is_none());
+        let saved = apply_roaming(&disabled, &auto).unwrap();
+        assert!(parsing::from_toml_str(&saved).unwrap().telemetry.unwrap().automatic_hamtetra);
+    }
+
+    #[test]
+    fn automatic_telemetry_keeps_manual_settings_separate_across_mode_and_profile_changes() {
+        let base = BASE.replace("brew.example", "core.hamtetra.pt").replace("tls = false", "tls = true");
+        let mut manual = json!({"telemetry": {"enabled": true, "automatic": false,
+            "host": "manual.example", "port": 9443, "use_tls": true, "site_name": "Test",
+            "username": "manual-user", "password": "manual-secret", "latitude": 10, "longitude": 20}});
+        let auto = json!({"telemetry": {"enabled": true, "automatic": true}});
+        let off = json!({"telemetry": {"enabled": false}});
+        let saved = apply_roaming(&base, &manual).unwrap();
+        let saved = apply_roaming(&saved, &auto).unwrap();
+        let t = parsing::from_toml_str(&saved).unwrap().telemetry.unwrap();
+        assert_eq!(t.host, "core.hamtetra.pt");
+        assert!(t.site_location.is_none() && t.site_name.is_none());
+        assert_eq!(t.credentials.unwrap().0, "1000001");
+        let changed = saved.replace("core.hamtetra.pt", "other.example");
+        let changed = apply_roaming(&changed, &json!({"presence_check_secs": 60})).unwrap();
+        assert!(parsing::from_toml_str(&changed).unwrap().telemetry.is_none());
+        let unavailable = roaming_json(write(&changed).str(), None).unwrap();
+        assert_eq!(unavailable["telemetry"]["automatic"], true);
+        assert!(unavailable["telemetry_automatic"].is_null());
+        assert!(!unavailable.to_string().contains("manual-secret"));
+        assert!(apply_roaming(BASE, &auto).is_err());
+        let disabled = apply_roaming(&saved, &off).unwrap();
+        assert!(parsing::from_toml_str(&disabled).unwrap().telemetry.is_none());
+        manual["telemetry"]["password"] = json!("");
+        for from in [&saved, &disabled] {
+            let restored = apply_roaming(from, &manual).unwrap();
+            let t = parsing::from_toml_str(&restored).unwrap().telemetry.unwrap();
+            assert!(!t.automatic_hamtetra);
+            assert_eq!((t.host.as_str(), t.port), ("manual.example", 9443));
+            assert_eq!(t.site_location, Some((10.0, 20.0)));
+            assert_eq!(t.credentials.unwrap().1.as_ref(), "manual-secret");
+        }
+    }
+
+    #[test]
     fn bad_telemetry_and_command_input_is_refused() {
         let bad = [
+            json!({"telemetry": {"enabled": true, "automatic": "true"}}),
+            json!({"telemetry": {"enabled": true, "automatic": true, "host": "other.example"}}),
+            json!({"telemetry": {"enabled": true, "automatic": true, "ca_cert": "/tmp/override"}}),
             json!({"telemetry": {"enabled": true, "host": ""}}),
             json!({"telemetry": {"enabled": true, "host": "a b", "port": 443}}),
             json!({"telemetry": {"enabled": true, "host": "t", "port": 0}}),
