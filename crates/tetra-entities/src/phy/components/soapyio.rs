@@ -396,6 +396,14 @@ impl SoapyIo {
                     1000000,
                 )
                 .map_err(|_| RxTxDevError::RxReadError)
+            } else if !self.use_get_hardware_time {
+                // The time base is derived from RX timestamps, but a timestamped-stream
+                // gadget (Pluto in direct mode) only emits RX while TX is active, so RX
+                // never yields the first timestamp until we transmit. Prime the TX stream
+                // with untimestamped writes to break that deadlock; once an RX timestamp
+                // sets initial_time, the branch above resumes timestamped TX.
+                tx.write_all(&[buffer], None, false, 1000000)
+                    .map_err(|_| RxTxDevError::RxReadError)
             } else {
                 // initial_time is not available, so TX is not possible yet
                 Err(RxTxDevError::RxReadError)
@@ -439,8 +447,11 @@ impl SoapyIo {
 
     pub fn tx_possible(&self) -> bool {
         // initial_time is obtained from the first RX read (that includes a timestamp),
-        // so prevent TX before it is available.
-        self.tx_enabled() && self.initial_time.is_some()
+        // so prevent TX before it is available — except on SDRs whose time base comes
+        // from RX (use_get_hardware_time=false, e.g. Pluto in direct mode), where the
+        // gadget only streams RX while TX is active, so TX must be allowed to prime the
+        // stream before the first RX timestamp arrives.
+        self.tx_enabled() && (self.initial_time.is_some() || !self.use_get_hardware_time)
     }
 
     pub fn rx_sample_rate(&self) -> f64 {
