@@ -322,6 +322,10 @@ fn plan(cfg: &StackConfig, req: &JsonValue) -> Result<Vec<SdrPlan>, String> {
             }
         }
         let sample_rate = num(s, "sample_rate").filter(|f| *f > 0.0).or_else(|| (!device.is_empty()).then(|| device_default_sample_rate_hz(Some(device.as_str()))));
+        if let Some(fs) = sample_rate {
+            StackConfig::soapy_fft_size(fs).map_err(|why| format!("{what}: {why}"))?;
+        }
+        let ppm_err = num(s, "ppm_err").unwrap_or(0.0);
         let (tx_center, rx_center) = if carriers.len() > 1 {
             let fs = sample_rate.ok_or_else(|| format!("{what}: several carriers on one SDR need a sample rate"))?;
             let mid = |f: &dyn Fn(&(usize, u16, u32, u32)) -> u32| {
@@ -331,9 +335,12 @@ fn plan(cfg: &StackConfig, req: &JsonValue) -> Result<Vec<SdrPlan>, String> {
             };
             let (dlo, dhi, tx) = mid(&|c| c.2);
             let (ulo, uhi, rx) = mid(&|c| c.3);
-            if dhi - dlo > fs || uhi - ulo > fs {
+            let corrected = |f: f64| f + f / 1e6 * ppm_err;
+            if !StackConfig::carriers_fit(corrected(tx), fs, &[corrected(dlo), corrected(dhi)])
+                || !StackConfig::carriers_fit(corrected(rx) - StackConfig::SOAPY_RX_OFFSET_HZ, fs, &[corrected(ulo), corrected(uhi)])
+            {
                 return Err(format!(
-                    "{what}: the carriers span {:.3} MHz, more than the sample rate ({:.3} MHz) covers; raise the sample rate or move the carriers closer",
+                    "{what}: the {:.3} MHz carrier span plus RX offset and channel edges exceeds the passband at a sample rate of {:.3} MHz. Raise the sample rate or move the carriers closer",
                     (dhi - dlo).max(uhi - ulo) / 1e6,
                     fs / 1e6
                 ));
@@ -346,7 +353,7 @@ fn plan(cfg: &StackConfig, req: &JsonValue) -> Result<Vec<SdrPlan>, String> {
         plans.push(SdrPlan {
             device,
             sample_rate,
-            ppm_err: num(s, "ppm_err").unwrap_or(0.0),
+            ppm_err,
             rx_antenna: text_opt("rx_antenna"),
             tx_antenna: text_opt("tx_antenna"),
             rx_gains: gains(s, "rx_gains", &what)?,
@@ -718,6 +725,11 @@ colour_code = 1
         // Carriers too far apart for the sample rate.
         let far = pluto("multi_cell", json!([{"id": 0, "main_carrier": 1528}, {"main_carrier": 1600}]));
         assert!(apply_sdrs(BASE, &far).unwrap_err().contains("sample rate"));
+        let edge = pluto("multi_cell", json!([{"id": 0, "main_carrier": 1528}, {"main_carrier": 1566}]));
+        assert!(apply_sdrs(BASE, &edge).unwrap_err().contains("RX offset"));
+        let mut bad_rate = pluto("single", json!([{"id": 0, "main_carrier": 1528}]));
+        bad_rate["sdrs"][0]["sample_rate"] = json!(601000);
+        assert!(apply_sdrs(BASE, &bad_rate).unwrap_err().contains("FFT"));
         // Mode and cell count must agree.
         assert!(apply_sdrs(BASE, &pluto("multi_cell", json!([{"id": 0, "main_carrier": 1528}]))).is_err());
         assert!(apply_sdrs(BASE, &pluto("single", json!([{"id": 0, "main_carrier": 1528, "secondary_carrier": 1530}]))).is_err());

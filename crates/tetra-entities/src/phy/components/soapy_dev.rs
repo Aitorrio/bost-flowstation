@@ -45,8 +45,34 @@ pub struct PhyConfig<'a> {
     pub bs_carrier_numbers: &'a [u16],
 }
 
+/// Use one readback for passband validation, channelization and the TX monitor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Centers {
+    rx: f64,
+    tx: f64,
+}
+
+impl Centers {
+    fn read(sdr: &soapyio::SoapyIo) -> Result<Self, String> {
+        Ok(Self {
+            rx: if sdr.rx_enabled() { sdr.rx_center_frequency().map_err(|e| format!("read RX center: {e}"))? } else { 0.0 },
+            tx: if sdr.tx_enabled() { sdr.tx_center_frequency().map_err(|e| format!("read TX center: {e}"))? } else { 0.0 },
+        })
+    }
+
+    fn checked(self, phy: &PhyConfig, rx_fs: f64, tx_fs: f64) -> Result<Self, String> {
+        if !StackConfig::carriers_fit(self.rx, rx_fs, phy.bs_ul_frequencies) {
+            return Err("SDR readback does not cover all uplink channels".into());
+        }
+        if !StackConfig::carriers_fit(self.tx, tx_fs, phy.bs_dl_frequencies) {
+            return Err("SDR readback does not cover all downlink channels".into());
+        }
+        Ok(self)
+    }
+}
+
 pub struct RxTxDevSoapySdr {
-    /// `None` after [`Self::power_off_for_ota`] — streams/device released.
+    /// Released for OTA or if a failed live retune cannot be rolled back.
     sdr: Option<soapyio::SoapyIo>,
     rx_dsp: Option<RxDsp>,
     tx_dsp: Option<TxDsp>,
@@ -72,7 +98,8 @@ struct LiveSdr {
     cfg: SharedConfig,
     generation: u64,
     /// The SDR settings in effect.
-    applied: Option<CfgSoapySdr>,
+    applied: CfgSoapySdr,
+    centers: Centers,
     /// Carriers of the other cells on a shared SDR (see `with_shared_carriers`).
     extra_carriers: Vec<(u16, u32, u32)>,
     /// This cell's carriers (number, DL Hz, UL Hz) the SDR is tuned for.
@@ -109,7 +136,7 @@ struct SdrChanges {
     tx_gains: Vec<(String, f64)>,
     rx_ant: Option<String>,
     tx_ant: Option<String>,
-    ppm: bool,
+    retune: bool,
 }
 
 fn sdr_changes(old: &CfgSoapySdr, new: &CfgSoapySdr) -> SdrChanges {
@@ -123,7 +150,9 @@ fn sdr_changes(old: &CfgSoapySdr, new: &CfgSoapySdr) -> SdrChanges {
         tx_gains: changed(&old.tx_gains, &new.tx_gains),
         rx_ant: new.rx_ant.clone().filter(|a| old.rx_ant.as_ref() != Some(a)),
         tx_ant: new.tx_ant.clone().filter(|a| old.tx_ant.as_ref() != Some(a)),
-        ppm: old.ppm_err != new.ppm_err,
+        retune: old.ppm_err != new.ppm_err
+            || old.effective_rx_center_freq_corrected().0 != new.effective_rx_center_freq_corrected().0
+            || old.effective_tx_center_freq_corrected().0 != new.effective_tx_center_freq_corrected().0,
     }
 }
 
@@ -213,6 +242,7 @@ impl RxTxDevSoapySdr {
         let mut fft_planner = rustfft::FftPlanner::new();
 
         // TODO FIXME currently no MS and MON support in the below statement; need to fix
+        let generation = cfg.config_generation();
         let config_guard = cfg.config();
         let soapy_cfg = config_guard
             .as_ref()
@@ -240,15 +270,8 @@ impl RxTxDevSoapySdr {
             carrier_frequencies(&config_guard, soapy_cfg, extra_carriers);
         let tx_dc_offset = soapy_cfg.tx_dc_offset;
         let etsi_tx_measurement = soapy_cfg.etsi_tx_measurement;
-        let live = LiveSdr {
-            cfg: cfg.clone(),
-            generation: cfg.config_generation(),
-            applied: Some(soapy_cfg.clone()),
-            extra_carriers: extra_carriers.to_vec(),
-            carriers: config_guard.bs_phase_mod_carriers().unwrap_or_default(),
-            telemetry: telemetry.clone(),
-        };
-
+        let applied = soapy_cfg.clone();
+        let carriers = config_guard.bs_phase_mod_carriers().unwrap_or_default();
         let phy_config = soapy_dev::PhyConfig {
             monitor_frequencies: &[],
             monitor_carrier_numbers: &[],
@@ -262,7 +285,17 @@ impl RxTxDevSoapySdr {
 
         // Retry the open briefly rather than aborting the process — a software restart
         // can leave the USB SDR held for a moment, and a missing radio must not kill the dashboard.
-        let mut sdr = open_sdr_with_retry(cfg)?;
+        let sdr = open_sdr_with_retry(cfg)?;
+        let centers = Centers::read(&sdr)?.checked(&phy_config, sdr.rx_sample_rate(), sdr.tx_sample_rate())?;
+        let live = LiveSdr {
+            cfg: cfg.clone(),
+            generation,
+            applied,
+            centers,
+            extra_carriers: extra_carriers.to_vec(),
+            carriers,
+            telemetry: telemetry.clone(),
+        };
 
         let health_telemetry = telemetry.clone();
 
@@ -281,13 +314,13 @@ impl RxTxDevSoapySdr {
 
         Ok(Self {
             rx_dsp: if sdr.rx_enabled() {
-                Some(RxDsp::new(&mut fft_planner, &mut sdr, &phy_config))
+                Some(RxDsp::new(&mut fft_planner, sdr.rx_sample_rate(), centers.rx, &phy_config))
             } else {
                 None
             },
 
             tx_dsp: if sdr.tx_enabled() {
-                let mut tx = TxDsp::new(&mut fft_planner, &mut sdr, &phy_config, telemetry, etsi_tx_measurement);
+                let mut tx = TxDsp::new(&mut fft_planner, sdr.tx_sample_rate(), centers.tx, &phy_config, telemetry, etsi_tx_measurement);
                 tx.set_dc_offset(tx_dc_offset);
                 if tx_dc_offset != (0.0, 0.0) {
                     tracing::info!("PHY: TX DC offset I {:+.5} Q {:+.5}", tx_dc_offset.0, tx_dc_offset.1);
@@ -319,8 +352,66 @@ impl RxTxDevSoapySdr {
         }
         self.live.generation = generation;
         let config = self.live.cfg.config();
-        let Some(new) = config.phy_io.soapysdr.clone() else { return };
-        let Some(old) = self.live.applied.replace(new.clone()) else { return };
+        let Some(new) = config.phy_io.soapysdr.as_ref() else { return };
+        let Some(sdr) = self.sdr.as_mut() else { return };
+        let old = &self.live.applied;
+        let changes = sdr_changes(old, new);
+        let carriers = config.bs_phase_mod_carriers().unwrap_or_default();
+        let moved = carriers != self.live.carriers;
+        if moved && (!self.live.extra_carriers.is_empty() || carriers.len() != self.live.carriers.len()) {
+            tracing::warn!("PHY: carrier change on a shared SDR or with another number of carriers requires a restart");
+            crate::phy::phy_bs::publish_rx_reference(config.cell_id.0, Some(old));
+            return;
+        }
+        if changes.retune || moved {
+            let (numbers, dl, ul) = carrier_frequencies(&config, new, &self.live.extra_carriers);
+            let phy_config = PhyConfig {
+                bs_dl_frequencies: &dl,
+                bs_ul_frequencies: &ul,
+                bs_carrier_numbers: &numbers,
+                ..Default::default()
+            };
+            let rx_fs = sdr.rx_sample_rate();
+            let tx_fs = sdr.tx_sample_rate();
+            let result = sdr.retune(new, config.stack_mode)
+                .and_then(|_| Centers::read(sdr))
+                .and_then(|c| c.checked(&phy_config, rx_fs, tx_fs));
+            let centers = match result {
+                Ok(c) => c,
+                Err(error) => {
+                    // RX may have moved before TX failed. Keep the old DSP only
+                    // if the driver confirms both of its original LO frequencies.
+                    let restored = sdr.retune(old, config.stack_mode).and_then(|_| Centers::read(sdr));
+                    if restored == Ok(self.live.centers) {
+                        tracing::warn!("PHY: retune failed ({error}), restored the previous frequencies");
+                        crate::phy::phy_bs::publish_rx_reference(config.cell_id.0, Some(old));
+                    } else {
+                        tracing::error!("PHY: retune failed ({error}) and the old frequencies could not be verified: {restored:?}");
+                        self.rx_dsp = None;
+                        self.tx_dsp = None;
+                        self.health = None;
+                        drop(self.sdr.take());
+                        crate::rf_status::set_error("SoapySDR", "RF off after failed retune and rollback. Check settings and restart.");
+                        crate::phy::phy_bs::publish_rx_reference(config.cell_id.0, None);
+                    }
+                    return;
+                }
+            };
+            let mut planner = FftPlanner::new();
+            if let Some(old_rx) = self.rx_dsp.take() {
+                let mut rx = RxDsp::new(&mut planner, rx_fs, centers.rx, &phy_config);
+                rx.continue_from(old_rx);
+                self.rx_dsp = Some(rx);
+            }
+            if let Some(old_tx) = self.tx_dsp.take() {
+                let mut tx = TxDsp::new(&mut planner, tx_fs, centers.tx, &phy_config, self.live.telemetry.clone(), new.etsi_tx_measurement);
+                tx.continue_from(old_tx);
+                self.tx_dsp = Some(tx);
+            }
+            self.live.centers = centers;
+            self.live.carriers = carriers;
+            tracing::info!("PHY: retuned live (ppm {} -> {})", old.ppm_err, new.ppm_err);
+        }
         if old.tx_dc_offset != new.tx_dc_offset
             && let Some(tx) = self.tx_dsp.as_mut()
         {
@@ -333,76 +424,49 @@ impl RxTxDevSoapySdr {
             monitor.set_etsi(new.etsi_tx_measurement);
             tracing::info!("PHY: ETSI TX measurement {} (live configuration)", if new.etsi_tx_measurement { "on" } else { "off" });
         }
-        let mut changes = sdr_changes(&old, &new);
-        // A cell on its own SDR may move to another carrier (same number of carriers): retune
-        // like a ppm change. On a shared SDR the reload restarts instead.
-        let carriers = config.bs_phase_mod_carriers().unwrap_or_default();
-        let moved = carriers != self.live.carriers;
-        if moved {
-            if self.live.extra_carriers.is_empty() && carriers.len() == self.live.carriers.len() {
-                tracing::info!("PHY: carriers {:?} -> {:?} (live configuration), retuning", self.live.carriers.iter().map(|c| c.0).collect::<Vec<_>>(), carriers.iter().map(|c| c.0).collect::<Vec<_>>());
-                self.live.carriers = carriers;
-            } else {
-                tracing::warn!("PHY: carrier change on a shared SDR or with another number of carriers cannot apply live; restart the station");
-            }
-        }
-        let retune = changes.ppm || (moved && self.live.carriers == config.bs_phase_mod_carriers().unwrap_or_default());
-        changes.ppm = retune;
-        if changes == SdrChanges::default() {
-            return;
-        }
-        let Some(sdr) = self.sdr.as_mut() else { return };
-        for (name, db) in &changes.rx_gains {
-            match sdr.set_rx_gain(name, *db) {
-                Ok(()) => tracing::info!("PHY: RX gain {name} = {db} dB (live configuration)"),
-                Err(e) => tracing::warn!("PHY: live configuration: {e}"),
-            }
-        }
-        for (name, db) in &changes.tx_gains {
-            match sdr.set_tx_gain(name, *db) {
-                Ok(()) => tracing::info!("PHY: TX gain {name} = {db} dB (live configuration)"),
-                Err(e) => tracing::warn!("PHY: live configuration: {e}"),
+        let mut applied = new.clone();
+        for (rx, gains) in [(true, &changes.rx_gains), (false, &changes.tx_gains)] {
+            for (name, db) in gains {
+                // TOML parsing lowercases the keys. Use the same element names
+                // as the supported drivers use when the device is opened.
+                let element = name.to_ascii_uppercase();
+                let result = if rx { sdr.set_rx_gain(&element, *db) } else { sdr.set_tx_gain(&element, *db) };
+                if let Err(e) = result {
+                    tracing::warn!("PHY: live configuration: {e}");
+                    let (before, after) = if rx { (&old.rx_gains, &mut applied.rx_gains) } else { (&old.tx_gains, &mut applied.tx_gains) };
+                    if let Some(previous) = before.get(name) {
+                        after.insert(name.clone(), *previous);
+                    } else {
+                        after.remove(name);
+                    }
+                } else {
+                    tracing::info!("PHY: {} gain {element} = {db} dB (live configuration)", if rx { "RX" } else { "TX" });
+                }
             }
         }
         for (rx, ant) in [(true, &changes.rx_ant), (false, &changes.tx_ant)] {
             if let Some(ant) = ant {
-                match sdr.set_antenna(rx, ant) {
-                    Ok(()) => tracing::info!("PHY: {} antenna {ant} (live configuration)", if rx { "RX" } else { "TX" }),
-                    Err(e) => tracing::warn!("PHY: live configuration: {e}"),
+                if let Err(e) = sdr.set_antenna(rx, ant) {
+                    tracing::warn!("PHY: live configuration: {e}");
+                    if rx {
+                        applied.rx_ant.clone_from(&old.rx_ant);
+                    } else {
+                        applied.tx_ant.clone_from(&old.tx_ant);
+                    }
+                } else {
+                    tracing::info!("PHY: {} antenna {ant} (live configuration)", if rx { "RX" } else { "TX" });
                 }
             }
         }
-        if !changes.rx_gains.is_empty() || !changes.tx_gains.is_empty() {
-            if let Some(health) = self.health.as_mut() {
-                health.forget_gains();
-            }
+        if (!changes.rx_gains.is_empty() || !changes.tx_gains.is_empty())
+            && let Some(health) = self.health.as_mut()
+        {
+            health.forget_gains();
         }
-        if changes.ppm {
-            if let Err(e) = sdr.retune(&new, config.stack_mode) {
-                tracing::warn!("PHY: live configuration: retune not applied: {e}");
-                return;
-            }
-            let (numbers, dl, ul) = carrier_frequencies(&config, &new, &self.live.extra_carriers);
-            let phy_config = soapy_dev::PhyConfig {
-                monitor_frequencies: &[],
-                monitor_carrier_numbers: &[],
-                bs_dl_frequencies: &dl,
-                bs_ul_frequencies: &ul,
-                bs_carrier_numbers: &numbers,
-            };
-            let mut planner = rustfft::FftPlanner::new();
-            if let Some(old_rx) = self.rx_dsp.take() {
-                let mut rx = RxDsp::new(&mut planner, sdr, &phy_config);
-                rx.continue_from(old_rx);
-                self.rx_dsp = Some(rx);
-            }
-            if let Some(old_tx) = self.tx_dsp.take() {
-                let mut tx = TxDsp::new(&mut planner, sdr, &phy_config, self.live.telemetry.clone(), new.etsi_tx_measurement);
-                tx.continue_from(old_tx);
-                self.tx_dsp = Some(tx);
-            }
-            tracing::info!("PHY: retuned live (ppm {} -> {})", old.ppm_err, new.ppm_err);
+        if applied.rx_gains != new.rx_gains || applied.rx_ant != new.rx_ant {
+            crate::phy::phy_bs::publish_rx_reference(config.cell_id.0, Some(&applied));
         }
+        self.live.applied = applied;
     }
 
     /// Drop Soapy streams/device so the cell leaves the air (OTA compile path).
@@ -568,14 +632,13 @@ struct RxDsp {
 }
 
 impl RxDsp {
-    fn new(fft_planner: &mut FftPlanner, sdr: &mut soapyio::SoapyIo, phy_config: &PhyConfig) -> Self {
-        let sdr_sample_rate = sdr.rx_sample_rate();
+    fn new(fft_planner: &mut FftPlanner, sdr_sample_rate: f64, center_frequency: f64, phy_config: &PhyConfig) -> Self {
         let rx_fcfb_params = fcfb::AnalysisInputParameters {
             // Use a bin spacing of 500 Hz.
             // This is a submultiple of the 72 kHz modem sample rate
             // and allows tuning in steps of 500 Hz.
             fft_size: (sdr_sample_rate / 500.0).round() as usize,
-            center_frequency: sdr.rx_center_frequency().unwrap(),
+            center_frequency,
             sample_rate: sdr_sample_rate,
             overlap: fcfb::Overlap::O1_4,
         };
@@ -627,6 +690,11 @@ impl RxDsp {
 
     /// Take over the stream position of the channelizer this one replaces (live ppm change).
     fn continue_from(&mut self, old: RxDsp) {
+        // Each channel sees the same continuous stream of absolute input sample
+        // numbers. A fresh clock would interpret the entire uptime as an RX gap.
+        for (next, previous) in self.ul_demodulators.iter_mut().zip(&old.ul_demodulators) {
+            next.demodulator.continue_timing_from(&previous.demodulator);
+        }
         if old.rx_buffer.len() == self.rx_buffer.len() {
             self.rx_buffer = old.rx_buffer;
             self.rx_buffer_i = old.rx_buffer_i;
@@ -786,11 +854,10 @@ struct TxDsp {
 }
 
 impl TxDsp {
-    fn new(fft_planner: &mut FftPlanner, sdr: &mut soapyio::SoapyIo, phy_config: &PhyConfig, telemetry: Option<TelemetrySink>, etsi_tx_measurement: bool) -> Self {
-        let sdr_sample_rate = sdr.tx_sample_rate();
+    fn new(fft_planner: &mut FftPlanner, sdr_sample_rate: f64, center_frequency: f64, phy_config: &PhyConfig, telemetry: Option<TelemetrySink>, etsi_tx_measurement: bool) -> Self {
         let fcfb_params = fcfb::SynthesisOutputParameters {
             ifft_size: (sdr_sample_rate / 500.0).round() as usize,
-            center_frequency: sdr.tx_center_frequency().unwrap(),
+            center_frequency,
             sample_rate: sdr_sample_rate,
             overlap: fcfb::Overlap::O1_4,
         };
@@ -813,7 +880,7 @@ impl TxDsp {
                 fft_planner,
                 sink,
                 sdr_sample_rate as RealSample,
-                sdr.tx_center_frequency().unwrap(),
+                center_frequency,
                 carriers,
                 etsi_tx_measurement,
             )
@@ -860,7 +927,8 @@ impl TxDsp {
         // counts as behind too. Rounding down left the stack one partial slot short after a
         // catch-up, and the first TX block of every slot then stayed "too late" for good.
         let earliest_slot = -(-earliest).div_euclid(modulator::SAMPLES_SLOT);
-        let behind = earliest_slot - slot.time.to_int() as SampleCount;
+        let air_slot = earliest_slot.rem_euclid(i64::from(tetra_core::tdma_time::TIME_INT_WRAP)) as i32;
+        let behind = i64::from(tetra_core::tdma_time::time_int_diff(air_slot, slot.time.to_int()));
         // A huge gap means the clocks are not comparable (e.g. a re-anchor); don't spin on it.
         Ok(if (1..=4 * 18).contains(&behind) { behind } else { 0 })
     }
@@ -1866,6 +1934,53 @@ impl SdrHealthMonitor {
 mod live_tests {
     use super::*;
 
+    #[test]
+    fn continuous_input_after_retune_does_not_skip_air_slots() {
+        fn make(shift: f64) -> RxDsp {
+            let mut planner = FftPlanner::new();
+            let params = fcfb::AnalysisInputParameters {
+                fft_size: 1200,
+                center_frequency: 433_005_000.0 + shift,
+                sample_rate: 600_000.0,
+                overlap: fcfb::Overlap::O1_4,
+            };
+            let bank = fcfb::AnalysisInputProcessor::new(&mut planner, params);
+            let size = bank.input_block_size();
+            RxDsp {
+                rx_fcfb: bank,
+                rx_block_size: size,
+                rx_buffer: vec![ComplexSample::ZERO; size.new + size.overlap],
+                rx_buffer_i: 0,
+                rx_block_count: 0,
+                monitors: vec![],
+                ul_demodulators: vec![DemodulatorChannel::new(
+                    &mut planner, params, 433_025_000.0 + shift, demodulator::Mode::Ul, 1521,
+                )],
+            }
+        }
+        fn tick(rx: &mut RxDsp) {
+            let n = rx.rx_block_count;
+            let out = rx.rx_fcfb.process(&rx.rx_buffer, n);
+            rx.ul_demodulators[0].process(out, n);
+            drop(rx.take_slot_bits());
+            rx.rx_block_count += 1;
+        }
+        let mut previous = make(0.0);
+        for _ in 0..100 {
+            tick(&mut previous);
+        }
+        assert_eq!(previous.take_skipped_slots(), 0);
+        let before = previous.ul_demodulators[0].demodulator.current_slot();
+        let mut next = make(500.0);
+        next.continue_from(previous);
+        tick(&mut next);
+        assert_eq!(next.take_skipped_slots(), 0);
+        assert_eq!(next.ul_demodulators[0].demodulator.current_slot(), before);
+        next.rx_block_count += 100;
+        tick(&mut next);
+        assert!(next.take_skipped_slots() > 0, "a real gap must still be detected");
+    }
+
     /// Our own downlink chain (modulator, 4-sample pulse filter, synthesis filter bank at
     /// 600 kHz) measured as ETSI TS 100 392-2 clause 6.6.1.2: well inside the 10 % RMS and 30 %
     /// peak vector error and the 5 % residual carrier. The snapshot EVM the RF page showed
@@ -1969,6 +2084,32 @@ mod live_tests {
     }
 
     #[test]
+    fn readback_must_cover_both_sides_of_the_radio() {
+        let phy = PhyConfig {
+            bs_ul_frequencies: &[433_000_000.0],
+            bs_dl_frequencies: &[438_000_000.0],
+            ..Default::default()
+        };
+        let centers = Centers { rx: 432_980_000.0, tx: 438_000_000.0 };
+        assert!(centers.checked(&phy, 600e3, 600e3).is_ok());
+        let wrong_rx = Centers { rx: 432_710_000.0, ..centers };
+        let wrong_tx = Centers { tx: 438_290_000.0, ..centers };
+        assert!(wrong_rx.checked(&phy, 600e3, 600e3).unwrap_err().contains("uplink"));
+        assert!(wrong_tx.checked(&phy, 600e3, 600e3).unwrap_err().contains("downlink"));
+    }
+
+    #[test]
+    fn center_only_changes_also_retune_the_sdr() {
+        let old = soapy();
+        let mut new = old.clone();
+        new.rx_center_freq = Some(old.ul_freq + 500.0);
+        assert!(sdr_changes(&old, &new).retune);
+        new.rx_center_freq = old.rx_center_freq;
+        new.tx_center_freq = Some(old.dl_freq - 500.0);
+        assert!(sdr_changes(&old, &new).retune);
+    }
+
+    #[test]
     fn only_changed_gains_and_antennas_are_set() {
         let mut old = soapy();
         old.rx_gains.insert("LNA".into(), 20.0);
@@ -1984,7 +2125,7 @@ mod live_tests {
         assert_eq!(c.rx_gains, vec![("LNA".to_string(), 25.0)], "PGA unchanged is not set again");
         assert_eq!(c.tx_gains, vec![("PAD".to_string(), 40.0)]);
         assert_eq!((c.rx_ant.as_deref(), c.tx_ant.as_deref()), (Some("LNAW"), None));
-        assert!(c.ppm);
+        assert!(c.retune);
     }
 
     #[test]

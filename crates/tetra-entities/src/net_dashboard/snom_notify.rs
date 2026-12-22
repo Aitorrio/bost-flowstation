@@ -110,5 +110,5 @@ pub fn write_snom_notify_to_toml(config_path: &str, ov: &SnomNotifyRuntimeOverri
 
     let backup = format!("{config_path}.snom.bak");
     let _ = std::fs::copy(config_path, &backup);
-    std::fs::write(config_path, new_content)
+    super::server::atomic_write(config_path, &new_content)
 }

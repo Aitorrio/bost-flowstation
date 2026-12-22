@@ -14,7 +14,7 @@
 #                       Dashboard OTA channel is set to match (stable↔main, beta↔beta).
 #   BOST_REPO           git URL (default: https://github.com/Aitorrio/bost-flowstation.git)
 #   BOST_FORCE_CLEAN=1  delete source tree and re-clone (keeps /etc/flowstation)
-#   BOST_USE_DEB=1      prefer .deb asset if available (optional)
+#   BOST_USE_DEB=1      reserved, warns and still builds from source
 #   BOST_SKIP_BUILD=1   skip cargo build (use existing binary)
 #   BOST_SKIP_TETRA_CODEC=1  skip outerplane ACELP lib (LST voice / Asterisk feature off)
 #   BOST_DASH_PORTS     standard (80→443) or high (HTTPS 8443 only); prompted on TTY if unset

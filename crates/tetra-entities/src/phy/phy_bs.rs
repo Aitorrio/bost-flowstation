@@ -33,6 +33,7 @@ pub struct PhyBs<D: RxTxDev> {
     rxtxdev: D,
 
     tick: u64,
+    rx_generation: Option<u64>,
 
     /// Next time a device/file error may be logged at warn level. These fire per
     /// timeslot (~70/s), so an unfiltered warning would bury the journal.
@@ -53,6 +54,11 @@ fn may_warn(next: &mut std::time::Instant) -> bool {
     } else {
         false
     }
+}
+
+pub(super) fn publish_rx_reference(cell: u8, sdr: Option<&tetra_config::bluestation::CfgSoapySdr>) {
+    tetra_core::rx_level::set_rx_ref(cell, rx_ref(sdr));
+    tetra_core::rx_level::set_rx_desc(cell, rx_desc(sdr));
 }
 
 /// What stands for the receive settings of a cell's SDR for the RX alignment table: the uplink
@@ -131,6 +137,7 @@ impl<D: RxTxDev> PhyBs<D> {
             ul_input_file,
             rxtxdev,
             tick: 0,
+            rx_generation: None,
             err_log_next: std::time::Instant::now(),
         }
     }
@@ -345,6 +352,16 @@ impl<D: RxTxDev> PhyBs<D> {
             }
         }
 
+        // Refresh on the first slot and on reload, before the driver can report
+        // any settings it had to retain after a failed live change.
+        let generation = self.config.config_generation();
+        let c = self.config.config();
+        if self.rx_generation != Some(generation) {
+            publish_rx_reference(c.cell_id.0, c.phy_io.soapysdr.as_ref());
+            self.rx_generation = Some(generation);
+        }
+        let (rxl_cell, main_carrier) = (c.cell_id.0, c.cell.main_carrier);
+
         // A failed timeslot must never unwind: everything runs on one thread with no
         // catch_unwind, so a panic here kills the whole cell and systemd crash-loops it.
         // An RX overflow on a loaded RPi + LimeSDR is an everyday event -- drop this
@@ -363,15 +380,6 @@ impl<D: RxTxDev> PhyBs<D> {
 
         // The uplink slot just received: its level on the main carrier is what the cell receives
         // right now, for the RX alignment (`tetra_core::rx_level`).
-        let (rxl_cell, main_carrier) = {
-            let c = self.config.config();
-            if self.tick % 1024 == 1 {
-                // About every 14 s: the receive settings a measuring table belongs to.
-                tetra_core::rx_level::set_rx_ref(c.cell_id.0, rx_ref(c.phy_io.soapysdr.as_ref()));
-                tetra_core::rx_level::set_rx_desc(c.cell_id.0, rx_desc(c.phy_io.soapysdr.as_ref()));
-            }
-            (c.cell_id.0, c.cell.main_carrier)
-        };
         for rx_slot in rx {
             if let Some(rx_slot) = rx_slot {
                 if rx_slot.carrier_num == main_carrier {

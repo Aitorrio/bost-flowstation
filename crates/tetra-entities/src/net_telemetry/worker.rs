@@ -780,6 +780,9 @@ mod tests {
             let transport = WebSocketTransport::new(config);
             let mut worker = TelemetryWorker::new(source, transport);
             worker.run();
+            // The queue can close normally after a failed handshake or write.
+            // Check the last send status before accepting this integration run.
+            assert!(worker.connected, "telemetry handshake or send failed");
         });
 
         sink.send(TelemetryEvent::MsRegistration { issi: 1234 });
@@ -820,6 +823,9 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let mut worker = TelemetryWorker::new(source, transport);
             worker.run();
+            // The queue can close normally after a failed handshake or write.
+            // Check the last send status before accepting this integration run.
+            assert!(worker.connected, "telemetry handshake or send failed");
         });
 
         sink.send(TelemetryEvent::MsRegistration { issi: 1234 });

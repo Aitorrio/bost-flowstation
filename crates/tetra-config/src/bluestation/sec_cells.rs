@@ -256,6 +256,26 @@ colour_code = 2
     }
 
     #[test]
+    fn shared_sdr_accounts_for_rx_offset_and_the_whole_channel() {
+        use crate::bluestation::StackConfig;
+        // 1 MS/s. With the LO 20 kHz below the midpoint the upper RX channel
+        // at 1560 is outside the passband. At 1561 even the TX centres alias.
+        for (second, fits) in [(1558, true), (1559, false), (1560, false), (1561, false)] {
+            let cfg = parse(&format!("[[cells]]\nid=1\n[cells.cell_info]\nmain_carrier={second}\n")).unwrap();
+            let cells = cfg.cells();
+            let pair = |i: usize| StackConfig::cell_phase_mod_carriers(cells[i].1).unwrap()[0];
+            let (_, d0, u0) = pair(0);
+            let (_, d1, u1) = pair(1);
+            let mut s = soapy("d", Some(1e6), (d0 + d1) as f64 / 2.0);
+            s.rx_center_freq = Some((u0 + u1) as f64 / 2.0);
+            let delta = u1 as f64 - (s.effective_rx_center_freq_corrected().0 - 20_000.0);
+            assert_eq!(delta + 12_500.0 <= 500_000.0, fits);
+            let shared = [(cells[0].0, cells[0].1, Some(&s)), (cells[1].0, cells[1].1, Some(&s))];
+            assert_eq!(StackConfig::validate_shared_sdrs(&shared).is_ok(), fits, "carrier {second}");
+        }
+    }
+
+    #[test]
     fn cells_may_share_one_sdr_when_carriers_fit_the_passband() {
         use crate::bluestation::StackConfig;
         let cfg = parse("[[cells]]\nid = 1\n[cells.cell_info]\nmain_carrier = 1522\n").unwrap();

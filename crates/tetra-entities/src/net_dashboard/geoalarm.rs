@@ -113,5 +113,5 @@ pub fn write_geoalarm_to_toml(config_path: &str, ov: &GeoalarmRuntimeOverride) -
 
     let backup = format!("{config_path}.geoalarm.bak");
     let _ = std::fs::copy(config_path, &backup);
-    std::fs::write(config_path, new_content)
+    super::server::atomic_write(config_path, &new_content)
 }

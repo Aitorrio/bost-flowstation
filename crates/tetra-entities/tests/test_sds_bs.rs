@@ -1318,6 +1318,72 @@ fn test_emergency_status_forwarded_to_brew_when_opted_in() {
     );
 }
 
+/// The dashboard sends its clear command to the primary CMCE even when the last
+/// emergency status arrived through a different cell of the same network.
+#[test]
+fn emergency_follows_the_radio_and_can_be_cleared_on_the_primary() {
+    use std::sync::Arc;
+    use tetra_entities::cmce::cmce_bs::EmergencySessions;
+    use tetra_entities::net_telemetry::{TelemetryEvent, telemetry_channel};
+
+    let sessions = Arc::new(EmergencySessions::default());
+    let (sink, source) = telemetry_channel();
+    let (dashboard, endpoint) = make_control_link();
+    let cell = |id, other_network, control| {
+        let mut cfg = brew_test_config();
+        cfg.cell_id = tetra_core::CellId(id);
+        if other_network {
+            cfg.net.mnc ^= 1;
+        }
+        let mut test = ComponentTest::from_config(cfg, Some(TdmaTime { h: 0, m: 1, f: 1, t: 1 }));
+        test.populate_entities(vec![], vec![TetraEntity::Mle, TetraEntity::Brew]);
+        let mut cmce = CmceBs::new(test.get_shared_config(), Some(sink.for_cell(id)), control);
+        cmce.share_emergency_sessions(sessions.clone());
+        test.register_entity(cmce);
+        test
+    };
+    let mut primary = cell(0, false, Some(endpoint));
+    let mut sibling = cell(1, false, None);
+    let mut other = cell(2, true, None);
+    let radio = 1_000_001;
+    let status = |test: &mut ComponentTest, code| {
+        test.submit_message(build_u_status_msg(radio, 9, code));
+        test.run_stack(Some(1));
+        test.dump_sinks();
+    };
+    let transitions = || {
+        std::iter::from_fn(|| source.try_recv())
+            .filter_map(|event| match event {
+                TelemetryEvent::EmergencyAlarm { source_issi, .. } if source_issi == radio => Some("alarm"),
+                TelemetryEvent::EmergencyCancel { source_issi } if source_issi == radio => Some("clear"),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    status(&mut primary, 0);
+    status(&mut sibling, 0);
+    status(&mut sibling, 31744); // SDS-TL delivery report.
+    status(&mut other, 0x8001); // Same ISSI, different network.
+    assert_eq!(transitions(), ["alarm"]);
+    status(&mut sibling, 0x8001);
+    assert_eq!(transitions(), ["clear"]);
+
+    status(&mut sibling, 0);
+    dashboard.send(ControlCommand::ClearEmergency { issi: radio });
+    primary.run_stack(Some(1));
+    assert_eq!(transitions(), ["alarm", "clear"]);
+    status(&mut sibling, 0x8001);
+    assert!(transitions().is_empty(), "only one cancellation");
+
+    status(&mut other, 0);
+    dashboard.send(ControlCommand::ClearEmergency { issi: radio });
+    primary.run_stack(Some(1));
+    assert_eq!(transitions(), ["alarm"], "a different network retains its alarm");
+    status(&mut other, 0x8001);
+    assert_eq!(transitions(), ["clear"]);
+}
+
 /// Regression: an SDS-TL delivery short report (a U-STATUS with pre-coded status in the SDS-TL
 /// range, dest != 9999) must NOT clear an active emergency. A radio in emergency that auto-ACKs a
 /// received text would otherwise cancel its own emergency session, flapping cancel → re-alarm on the

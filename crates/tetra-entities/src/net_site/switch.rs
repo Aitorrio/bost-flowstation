@@ -1,9 +1,9 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use tetra_config::bluestation::{SharedConfig, StackConfig};
+use tetra_config::bluestation::{BrewGroupAccess, SharedConfig, StackConfig};
 use tetra_core::{CellId, Sap, TdmaTime, tetra_entities::TetraEntity};
 use tetra_pdus::cmce::enums::disconnect_cause::DisconnectCause;
 use tetra_saps::{
@@ -446,7 +446,13 @@ impl CallIdMap {
 }
 
 /// Link state the network entity keeps in the primary cell's `StackState`, mirrored to the others.
-type LinkState = (bool, bool, Option<Instant>);
+struct LinkState {
+    connected: bool,
+    brew_up: bool,
+    recovery: Option<Instant>,
+    access: BTreeMap<u32, BrewGroupAccess>,
+    managed: Option<BTreeSet<u32>>,
+}
 
 /// Wraps the network entity (Brew / LST Dispatch) in the primary router; see the module docs.
 pub struct SiteSwitch {
@@ -549,6 +555,7 @@ impl SiteSwitch {
                     self.ports.to_cells.insert(id, tx);
                     self.extra.retain(|(c, _)| *c != id);
                     self.extra.push((id, cfg));
+                    self.mirrored_link = None; // Seed the new cell even when the link did not change.
                     if !self.all_cells.contains(&id) {
                         self.all_cells.push(id);
                     }
@@ -1764,21 +1771,38 @@ impl SiteSwitch {
 
     // ── Housekeeping ────────────────────────────────────────────────────────────────────────
 
-    /// Copy the network entity's link state (kept in the primary's `StackState`) to the other
-    /// cells, so they advertise the same network connection and accept network calls.
+    /// MM and CMCE check access on the serving cell. The server may replace either group
+    /// table without a link change. Copy both together and never lock two cells at once.
     fn mirror_link_state(&mut self) {
-        let now = {
-            let s = self.primary.state_read();
-            (s.network_connected, s.brew_link_up, s.brew_soft_recovery_until)
-        };
-        if self.mirrored_link == Some(now) {
+        if self.extra.is_empty() {
             return;
         }
+        let now = {
+            let s = self.primary.state_read();
+            if self.mirrored_link.as_ref().is_some_and(|last| {
+                last.connected == s.network_connected
+                    && last.brew_up == s.brew_link_up
+                    && last.recovery == s.brew_soft_recovery_until
+                    && last.access == s.brew_group_access
+                    && last.managed == s.brew_managed_groups
+            }) {
+                return;
+            }
+            LinkState {
+                connected: s.network_connected,
+                brew_up: s.brew_link_up,
+                recovery: s.brew_soft_recovery_until,
+                access: s.brew_group_access.clone(),
+                managed: s.brew_managed_groups.clone(),
+            }
+        };
         for (_, cfg) in &self.extra {
             let mut s = cfg.state_write();
-            s.network_connected = now.0;
-            s.brew_link_up = now.1;
-            s.brew_soft_recovery_until = now.2;
+            s.network_connected = now.connected;
+            s.brew_link_up = now.brew_up;
+            s.brew_soft_recovery_until = now.recovery;
+            s.brew_group_access.clone_from(&now.access);
+            s.brew_managed_groups.clone_from(&now.managed);
         }
         self.mirrored_link = Some(now);
     }
@@ -2701,6 +2725,35 @@ main_carrier = 1529
         site.tick();
         let s = site.cell1.state_read();
         assert!(s.network_connected && s.brew_link_up);
+    }
+
+    #[test]
+    fn group_access_tracks_live_replacements_and_new_cells_without_reconnecting() {
+        let mut site = Site::new();
+        let (radio, group) = (9_010_001, 4321);
+        site.primary.state_write().brew_link_up = true;
+        site.tick();
+        let rule = BrewGroupAccess { gssi: group, rx_only: true, ..Default::default() };
+        site.primary.state_write().brew_group_access.insert(group, rule);
+        site.tick();
+        assert!(site.cell1.state_read().group_may_join(group, radio));
+        assert!(!site.cell1.state_read().group_may_talk(group, radio));
+
+        site.primary.state_write().brew_managed_groups = Some(BTreeSet::from([group]));
+        site.tick();
+        assert!(!site.cell1.state_read().group_may_join(group + 1, radio));
+        let replacement = SharedConfig::from_parts((*site.cell1.config()).clone(), None);
+        site.link = site.switch.ports.handle.add_cell(CellId(1), replacement.clone());
+        site.tick();
+        assert!(replacement.state_read().brew_link_up);
+        assert!(!replacement.state_read().group_may_talk(group, radio));
+        assert!(!replacement.state_read().group_may_join(group + 1, radio));
+
+        site.primary.state_write().brew_group_access.clear();
+        site.primary.state_write().brew_managed_groups = None;
+        site.tick();
+        assert!(replacement.state_read().group_may_talk(group, radio));
+        assert!(replacement.state_read().group_may_join(group + 1, radio));
     }
 
     // ── Mobility (phase 5) ──────────────────────────────────────────────────────────────────

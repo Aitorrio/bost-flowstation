@@ -61,6 +61,54 @@ use state::{
     TxDemandQueueResult,
 };
 
+// One station can run several cells, with or without a dashboard. Each CMCE
+// owns its contribution until it is retired. No lock on the radio thread.
+static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn station_call_count() -> usize {
+    CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct CellCalls<'a> {
+    total: &'a std::sync::atomic::AtomicUsize,
+    count: usize,
+}
+
+impl CellCalls<'_> {
+    fn publish(&mut self, count: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if count > self.count {
+            self.total.fetch_add(count - self.count, Relaxed);
+        } else if count < self.count {
+            self.total.fetch_sub(self.count - count, Relaxed);
+        }
+        self.count = count;
+    }
+}
+
+impl Drop for CellCalls<'_> {
+    fn drop(&mut self) {
+        self.publish(0);
+    }
+}
+
+#[test]
+fn station_count_tracks_calls_and_cell_retirement_without_a_dashboard() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let total = AtomicUsize::new(0);
+    let mut primary = CellCalls { total: &total, count: 0 };
+    primary.publish(1);
+    {
+        let mut secondary = CellCalls { total: &total, count: 0 };
+        secondary.publish(2);
+        secondary.publish(2);
+        assert_eq!(total.load(Relaxed), 3);
+        primary.publish(0);
+        assert_eq!(total.load(Relaxed), 2);
+    }
+    assert_eq!(total.load(Relaxed), 0);
+}
+
 /// Clause 11 Call Control CMCE sub-entity
 pub struct CcBsSubentity {
     config: SharedConfig,
@@ -74,6 +122,7 @@ pub struct CcBsSubentity {
     circuits: CircuitMgr,
     /// Active group calls: call_id -> call info
     active_calls: HashMap<u16, ActiveCall>,
+    station_calls: CellCalls<'static>,
     /// Active or pending individual calls (P2P)
     individual_calls: HashMap<u16, IndividualCall>,
     /// Registered subscriber groups (ISSI -> set of GSSIs)

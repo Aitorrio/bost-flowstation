@@ -112,7 +112,21 @@ impl Demodulator {
         self_
     }
 
+    /// Keep the air clock across live retunes, while discarding filter history
+    /// and any demodulated data from the old carrier.
+    pub(super) fn continue_timing_from(&mut self, old: &Self) {
+        self.reference_time = old.reference_time;
+        self.current_slot = old.current_slot;
+        self.slot_ready_time = old.slot_ready_time;
+        self.next_input_sample_count = old.next_input_sample_count;
+        self.skipped_slots = old.skipped_slots;
+    }
+
     fn add_slots(&mut self, slots: i32) {
+        // The TDMA hyperframe wraps at 16 bits, the hardware sample clock does not.
+        let period = tetra_core::tdma_time::TIME_INT_WRAP;
+        let wraps = (self.current_slot.to_int() + slots).div_euclid(period);
+        self.reference_time += i64::from(wraps) * i64::from(period) * SAMPLES_SLOT;
         self.set_slot(self.current_slot.add_timeslots(slots));
     }
 
@@ -643,6 +657,18 @@ mod tests {
         for n in from..to {
             demod.sample(ComplexSample::new(0.0, 0.0), n);
         }
+    }
+
+    #[test]
+    fn uplink_time_stays_continuous_across_the_last_hyperframe() {
+        let mut rx = Demodulator::new(Mode::Ul, 1);
+        rx.set_slot(TdmaTime::from_int(tetra_core::tdma_time::TIME_INT_WRAP - 1));
+        let end = rx.slot_ready_time;
+        rx.add_slots(1);
+        assert_eq!(rx.current_slot.to_int(), 0);
+        assert_eq!(rx.slot_ready_time, end + SAMPLES_SLOT);
+        rx.add_slots(-1);
+        assert_eq!(rx.slot_ready_time, end);
     }
 
     #[test]

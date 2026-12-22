@@ -34,7 +34,7 @@ use tetra_entities::net_telemetry::{
 };
 use tetra_entities::network::transports::websocket::{WebSocketTransport, WebSocketTransportConfig};
 use tetra_entities::{
-    cmce::cmce_bs::CmceBs,
+    cmce::cmce_bs::{CmceBs, EmergencySessions},
     llc::llc_bs_ms::Llc,
     lmac::lmac_bs::LmacBs,
     mle::mle_bs::MleBs,
@@ -371,14 +371,15 @@ fn spawn_cell(
     shared: Option<SharedSdrView>,
     link: Option<CellLink>,
     home: Option<NetworkHome>,
-    tsink: Option<&TelemetrySink>,
+    manager: &CellManager,
     running: Arc<AtomicBool>,
 ) -> Option<thread::JoinHandle<()>> {
-    let cell_sink = tsink.map(|s| s.for_cell(id.0));
+    let cell_sink = manager.tsink.as_ref().map(|s| s.for_cell(id.0));
+    let emergencies = manager.emergencies.clone();
     let spawned = thread::Builder::new().name(format!("{id}")).spawn(move || {
         tetra_entities::cell_context::set_current(id);
         let phy_sink = cell_sink.clone();
-        let mut router = build_cell_router(&cell_cfg, link, home, cell_sink);
+        let mut router = build_cell_router(&cell_cfg, link, home, cell_sink, emergencies);
         eprintln!(" -> {id}: opening SDR…");
         let attached = {
             let _sdr = SDR_OPEN_CLOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -428,16 +429,18 @@ struct CellManager {
     /// The primary network's site switch, to join or detach cells (linked cells only).
     site: Option<tetra_entities::net_site::SiteHandle>,
     tsink: Option<TelemetrySink>,
+    emergencies: Arc<EmergencySessions>,
     stopping: AtomicBool,
 }
 
 impl CellManager {
-    fn new(site: Option<tetra_entities::net_site::SiteHandle>, tsink: Option<TelemetrySink>) -> Self {
+    fn new(site: Option<tetra_entities::net_site::SiteHandle>, tsink: Option<TelemetrySink>, emergencies: Arc<EmergencySessions>) -> Self {
         Self {
             cells: Default::default(),
             retiring: Default::default(),
             site,
             tsink,
+            emergencies,
             stopping: AtomicBool::new(false),
         }
     }
@@ -453,7 +456,7 @@ impl CellManager {
         let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         for (id, cell_cfg) in cell_cfgs {
             let running = Arc::new(AtomicBool::new(true));
-            let handle = spawn_cell(id, cell_cfg, shared_sdrs.remove(&id), links.remove(&id), hosts.remove(&id), self.tsink.as_ref(), running.clone());
+            let handle = spawn_cell(id, cell_cfg, shared_sdrs.remove(&id), links.remove(&id), hosts.remove(&id), self, running.clone());
             if handle.is_some() {
                 cells.insert(id, RunningCell { running, handle });
             }
@@ -525,7 +528,7 @@ impl CellManager {
             let link = if cfg.config().is_site_linked() { self.site.as_ref().map(|h| h.add_cell(id, cfg.clone())) } else { None };
             tetra_entities::net_site::add_extra_cell(id, cfg.clone());
             let running = Arc::new(AtomicBool::new(true));
-            let handle = spawn_cell(id, cfg, views.remove(&id), link, None, self.tsink.as_ref(), running.clone());
+            let handle = spawn_cell(id, cfg, views.remove(&id), link, None, self, running.clone());
             cells.insert(id, RunningCell { running, handle });
         }
     }
@@ -582,7 +585,7 @@ fn network_entity(cfg: &SharedConfig, directory: Option<&SharedDirectory>, tsink
 /// restart recovery. `link` connects a linked cell to its network's site switch; `home` makes
 /// this cell host its network's switch and core link instead (a network the primary does not
 /// serve); `tsink` is the station's telemetry stream tagged for this cell.
-fn build_cell_router(cfg: &SharedConfig, link: Option<CellLink>, home: Option<NetworkHome>, tsink: Option<TelemetrySink>) -> MessageRouter {
+fn build_cell_router(cfg: &SharedConfig, link: Option<CellLink>, home: Option<NetworkHome>, tsink: Option<TelemetrySink>, emergencies: Arc<EmergencySessions>) -> MessageRouter {
     let mut router = MessageRouter::new(cfg.clone());
     router.register_entity(Box::new(LmacBs::new(cfg.clone())));
     router.register_entity(Box::new(UmacBs::new(cfg.clone(), tsink.clone())));
@@ -593,6 +596,7 @@ fn build_cell_router(cfg: &SharedConfig, link: Option<CellLink>, home: Option<Ne
     // CMCE gets its own command link so the WX/METAR responder can send its replies.
     let (c_d, mut c_e) = build_all_control_links();
     let mut cmce = CmceBs::new(cfg.clone(), tsink, c_e.remove(&TetraEntity::Cmce));
+    cmce.share_emergency_sessions(emergencies);
     if let Some(d) = c_d.get(&TetraEntity::Cmce) {
         cmce.set_wx_cmd_sender(d.clone_sender());
     }
@@ -650,6 +654,7 @@ fn build_bs_stack(
     config_path: &str,
     lst_handle: Option<LstDispatchHandle>,
     mut site: Option<SiteSetup>,
+    emergencies: Arc<EmergencySessions>,
 ) -> (
     MessageRouter,
     Option<TelemetrySource>,
@@ -735,6 +740,7 @@ fn build_bs_stack(
     let mut mm = MmBs::new(cfg.clone(), tsink.clone(), c_e.remove(&TetraEntity::Mm));
     let sndcp = Sndcp::new(cfg.clone());
     let mut cmce = CmceBs::new(cfg.clone(), tsink.clone(), c_e.remove(&TetraEntity::Cmce));
+    cmce.share_emergency_sessions(emergencies);
     // Wire the built-in WX/METAR service's reply channel: its background fetch threads
     // re-inject SendSds commands through the CMCE command dispatcher, same as the dashboard.
     if let Some(d) = c_d.get(&TetraEntity::Cmce) {
@@ -1052,8 +1058,9 @@ fn main() {
     }
 
     let site_handle = site.as_ref().map(|(ports, _, _)| ports.handle());
+    let emergencies = Arc::new(EmergencySessions::default());
     let (mut router, tsource, cdispatchers, dapnet_telemetry_sink) =
-        build_bs_stack(&mut cfg, &args.config, lst_handle.clone(), site);
+        build_bs_stack(&mut cfg, &args.config, lst_handle.clone(), site, emergencies.clone());
     // A station of one cell can gain or lose its core link at run time: the reload sends the Brew
     // entity to the router between two ticks.
     if cfg.config().extra_cells.is_empty() && cfg.config().disabled_cells.is_empty() && lst_handle.is_none() {
@@ -1364,7 +1371,7 @@ fn main() {
     try_attach_phy(&mut router, &cfg, phy_tsink, shared_sdrs.remove(&CellId::PRIMARY));
 
     // Multi-cell: one thread per additional cell; a live reload may add or remove cells.
-    let cell_manager = Arc::new(CellManager::new(site_handle, cell_tsink));
+    let cell_manager = Arc::new(CellManager::new(site_handle, cell_tsink, emergencies));
     let started = cell_manager.start_boot_cells(extra_cell_cfgs, shared_sdrs, cell_links, network_homes);
     if started > 0 {
         tracing::warn!("{started} additional cell(s) started — calls and SDS are routed across cells through the site switch");

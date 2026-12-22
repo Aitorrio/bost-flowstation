@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+
 use tetra_config::bluestation::SharedConfig;
 use tetra_core::Layer2Service;
 use tetra_core::{BitBuffer, Sap, SsiType, TdmaTime, TetraAddress, TxReporter, TxState, tetra_entities::TetraEntity, unimplemented_log};
@@ -102,13 +105,29 @@ const SDS_CMD_REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_sec
 /// map into unbounded growth.
 const SDS_CMD_DEDUP_MAX: usize = 64;
 
-/// One active status-based emergency session (keyed by source ISSI in `emergency_sessions`).
+/// One active status-based emergency session.
 /// The radio re-sends the emergency status periodically while active and goes silent on exit, so
 /// `last_seen` drives the clear-timeout sweep. Call-raised emergencies are NOT tracked here — the
 /// dashboard derives those from the call lifecycle.
 struct EmergencySession {
     dest_ssi: u32,
     last_seen: std::time::Instant,
+}
+
+type EmergencyMap = std::collections::HashMap<(u16, u16, u32), EmergencySession>;
+
+/// One table per station. The radio can change cells between two statuses. Its
+/// MCC, MNC and ISSI still identify the same session, even on a replacement cell.
+#[derive(Default)]
+pub struct EmergencySessions {
+    active: AtomicBool,
+    entries: Mutex<EmergencyMap>,
+}
+
+impl EmergencySessions {
+    fn lock(&self) -> MutexGuard<'_, EmergencyMap> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// "General status acknowledgement" (TCCA TTR 001-01 V7.0.0 clause 11.2 table 11).
@@ -164,11 +183,8 @@ pub struct SdsBsSubentity {
     last_periodic_wx: Option<std::time::Instant>,
     /// Monotonic timestamp of the last periodic APRS-weather auto-send (`[aprs_wx]`).
     last_periodic_aprs_wx: Option<std::time::Instant>,
-    /// Active status-based emergency sessions, keyed by source ISSI. Populated when a radio sends
-    /// an emergency status (U-STATUS pre-coded status Emergency); refreshed on re-sends; removed on
-    /// a non-Emergency status, clear-timeout (tick), or operator clear. Non-empty means at least one
-    /// radio is in emergency. See [`EmergencySession`].
-    emergency_sessions: std::collections::HashMap<u32, EmergencySession>,
+    emergency_sessions: Arc<EmergencySessions>,
+    sweep_emergencies: bool,
     /// Last execution of each SDS remote command, keyed by (source ISSI, status code), so a
     /// retransmitted U-STATUS does not run the action again. Pruned and capped — see
     /// `SDS_CMD_REPEAT_WINDOW` / `SDS_CMD_DEDUP_MAX` and `sds_command_is_new`.
@@ -192,13 +208,19 @@ impl SdsBsSubentity {
             last_periodic_wx: None,
             last_periodic_aprs_wx: None,
             status_answers: Vec::new(),
-            emergency_sessions: std::collections::HashMap::new(),
+            emergency_sessions: Arc::default(),
+            sweep_emergencies: true,
             recent_commands: std::collections::HashMap::new(),
         }
     }
 
     pub fn set_telemetry(&mut self, sink: TelemetrySink) {
         self.telemetry = Some(sink);
+    }
+
+    pub(crate) fn share_emergency_sessions(&mut self, sessions: Arc<EmergencySessions>) {
+        self.emergency_sessions = sessions;
+        self.sweep_emergencies = self.config.config().cell_id.is_primary();
     }
 
     /// Provide the control-command sender used to deliver WX/METAR replies.
@@ -228,27 +250,56 @@ impl SdsBsSubentity {
     /// Raise (or refresh) a status-based emergency for `source_issi`. Emits `EmergencyAlarm` only
     /// on the idle→emergency transition so periodic re-sends don't re-fire the alarm / Telegram.
     fn emergency_enter(&mut self, source_issi: u32, dest_ssi: u32) {
+        let cfg = self.config.config();
+        let key = (cfg.net.mcc, cfg.net.mnc, source_issi);
+        let mut entries = self.emergency_sessions.lock();
         let now = std::time::Instant::now();
-        match self.emergency_sessions.get_mut(&source_issi) {
-            Some(s) => {
-                // REFRESH — radio is still in emergency; keep the session alive.
-                s.last_seen = now;
-                s.dest_ssi = dest_ssi;
-            }
-            None => {
-                self.emergency_sessions
-                    .insert(source_issi, EmergencySession { dest_ssi, last_seen: now });
-                tracing::warn!("EMERGENCY: ISSI {} entered emergency (status to ISSI {})", source_issi, dest_ssi);
-                self.emit(TelemetryEvent::EmergencyAlarm { source_issi, dest_ssi });
-            }
+        if let Some(session) = entries.get_mut(&key) {
+            session.last_seen = now;
+            session.dest_ssi = dest_ssi;
+            return;
         }
+        entries.insert(key, EmergencySession { dest_ssi, last_seen: now });
+        self.emergency_sessions.active.store(true, Ordering::Release);
+        // Keep the non-blocking telemetry sends in transition order across cells.
+        self.emit(TelemetryEvent::EmergencyAlarm { source_issi, dest_ssi });
+        drop(entries);
+        tracing::warn!("EMERGENCY: ISSI {} entered emergency (status to ISSI {})", source_issi, dest_ssi);
     }
 
     /// Clear a status-based emergency for `source_issi` if present, emitting `EmergencyCancel`.
     fn emergency_clear(&mut self, source_issi: u32, reason: &str) {
-        if self.emergency_sessions.remove(&source_issi).is_some() {
-            tracing::info!("EMERGENCY: ISSI {} cleared ({})", source_issi, reason);
+        if !self.emergency_sessions.active.load(Ordering::Acquire) {
+            return;
+        }
+        let cfg = self.config.config();
+        let network = (cfg.net.mcc, cfg.net.mnc);
+        self.clear_sessions(self.emergency_sessions.lock(), reason, |(mcc, mnc, issi), _| (mcc, mnc) == network && issi == source_issi);
+    }
+
+    fn clear_sessions(&self, mut entries: MutexGuard<'_, EmergencyMap>, reason: &str, mut remove: impl FnMut((u16, u16, u32), &EmergencySession) -> bool) {
+        let mut cleared = std::collections::BTreeSet::new();
+        entries.retain(|&key, session| {
+            if !remove(key, session) {
+                return true;
+            }
+            cleared.insert(key.2);
+            false
+        });
+        // The dashboard has one banner per ISSI. Another network can have its own
+        // emergency for that ISSI. Keep the banner until the last such alarm ends.
+        if !cleared.is_empty() {
+            for &(_, _, issi) in entries.keys() {
+                cleared.remove(&issi);
+            }
+        }
+        self.emergency_sessions.active.store(!entries.is_empty(), Ordering::Release);
+        for &source_issi in &cleared {
             self.emit(TelemetryEvent::EmergencyCancel { source_issi });
+        }
+        drop(entries);
+        for source_issi in cleared {
+            tracing::info!("EMERGENCY: ISSI {} cleared ({})", source_issi, reason);
         }
     }
 
@@ -257,13 +308,11 @@ impl SdsBsSubentity {
         self.emergency_clear(issi, "ended at the radio");
     }
 
-    /// Operator/manual clear dispatched from the dashboard (`issi == 0` clears every session).
+    /// Operator clear on this network (`issi == 0` clears all its sessions).
     pub fn clear_emergency_command(&mut self, issi: u32) {
         if issi == 0 {
-            let all: Vec<u32> = self.emergency_sessions.keys().copied().collect();
-            for i in all {
-                self.emergency_clear(i, "operator clear (all)");
-            }
+            let cfg = self.config.config();
+            self.clear_sessions(self.emergency_sessions.lock(), "operator clear (all)", |(mcc, mnc, _), _| mcc == cfg.net.mcc && mnc == cfg.net.mnc);
         } else {
             self.emergency_clear(issi, "operator clear");
         }
@@ -271,20 +320,18 @@ impl SdsBsSubentity {
 
     /// Sweep emergency sessions whose last emergency status is older than `clear_timeout_secs`.
     /// The radio sends nothing on exit, so silence past the timeout is treated as "cleared".
-    fn expire_emergency_sessions(&mut self) {
-        if self.emergency_sessions.is_empty() {
+    fn expire_emergency_sessions(&self, now: std::time::Instant) {
+        if !self.sweep_emergencies || !self.emergency_sessions.active.load(Ordering::Acquire) {
             return;
         }
         let timeout = std::time::Duration::from_secs(self.config.config().emergency.clear_timeout_secs);
-        let expired: Vec<u32> = self
-            .emergency_sessions
-            .iter()
-            .filter(|(_, s)| s.last_seen.elapsed() > timeout)
-            .map(|(issi, _)| *issi)
-            .collect();
-        for issi in expired {
-            self.emergency_clear(issi, "timeout");
-        }
+        // Only the primary sweeps. Never stall a TDMA tick behind a cell updating the table.
+        let entries = match self.emergency_sessions.entries.try_lock() {
+            Ok(entries) => entries,
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        self.clear_sessions(entries, "timeout", |_, s| now.saturating_duration_since(s.last_seen) > timeout);
     }
 
     /// Record one SDS in the dashboard's SDS Log (best-effort, fire-and-forget). `direction`
@@ -454,7 +501,7 @@ impl SdsBsSubentity {
         self.last_dltime = dltime; // record current time for the EE monitoring-window gate
         // Auto-clear emergency sessions whose radio stopped re-sending the emergency status
         // (the radio is silent on exit, so silence past clear_timeout_secs == cleared).
-        self.expire_emergency_sessions();
+        self.expire_emergency_sessions(std::time::Instant::now());
         self.poll_status_answers(queue);
         // Flush SDS that were deferred while their destination was in a call or asleep (EE).
         self.flush_pending_sds(queue);
@@ -2082,6 +2129,35 @@ fn read_bits_msb(data: &[u8], offset: usize, width: usize) -> Option<u32> {
 
 fn sign_extend(value: u32, width: u32) -> i32 {
     ((value << (32 - width)) as i32) >> (32 - width)
+}
+
+#[cfg(test)]
+#[test]
+fn primary_alone_expires_the_latest_status_from_any_sibling() {
+    use std::time::Duration;
+
+    let mut cfg = tetra_config::bluestation::from_toml_str(include_str!("../../../../../example_config/config.toml")).unwrap();
+    cfg.emergency.clear_timeout_secs = 30;
+    let mut primary = SdsBsSubentity::new(SharedConfig::from_parts(cfg.clone(), None));
+    cfg.cell_id = tetra_core::CellId(1);
+    let mut sibling = SdsBsSubentity::new(SharedConfig::from_parts(cfg, None));
+    let sessions = Arc::new(EmergencySessions::default());
+    primary.share_emergency_sessions(sessions.clone());
+    sibling.share_emergency_sessions(sessions.clone());
+    let (sink, source) = crate::net_telemetry::telemetry_channel();
+    primary.set_telemetry(sink.clone());
+    sibling.set_telemetry(sink.for_cell(1));
+    primary.emergency_enter(1_000_001, 9);
+    sibling.emergency_enter(1_000_001, 9);
+    assert!(matches!(source.try_recv(), Some(TelemetryEvent::EmergencyAlarm { .. })));
+    let seen = sessions.lock().values().next().unwrap().last_seen;
+    primary.expire_emergency_sessions(seen + Duration::from_secs(30));
+    sibling.expire_emergency_sessions(seen + Duration::from_secs(31));
+    assert!(source.try_recv().is_none());
+    primary.expire_emergency_sessions(seen + Duration::from_secs(31));
+    primary.expire_emergency_sessions(seen + Duration::from_secs(32));
+    assert!(matches!(source.try_recv(), Some(TelemetryEvent::EmergencyCancel { .. })));
+    assert!(source.try_recv().is_none());
 }
 
 #[cfg(test)]

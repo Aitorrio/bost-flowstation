@@ -11,6 +11,7 @@ const SPS: SampleCount = 4;
 
 /// Samples per slot
 pub const SAMPLES_SLOT: SampleCount = SPS * 255;
+const SAMPLES_PER_CYCLE: SampleCount = tetra_core::tdma_time::TIME_INT_WRAP as SampleCount * SAMPLES_SLOT;
 
 /// Output sample rate
 pub const SAMPLE_RATE: f64 = 18000.0 * SPS as f64;
@@ -51,17 +52,20 @@ impl Modulator {
         // Compensate for delay of pulse shaping filter in sample count
         let sample_counter = sample_counter + CHANNEL_FILTER_TAPS.len() as SampleCount;
 
-        // Sample counter at beginning of current slot.
-        // TODO: adjust self.reference_time when hyperframe number wraps to 0.
-        // Now it breaks after 46 days.
-        // This could also be further optimized by computing and storing it
-        // only when a new slot becomes available.
+        // The hardware clock runs continuously across TDMA wraps. Pick the nearest
+        // cycle, including on the first sample after rebuilding a live TX channel.
         let slot_begin = self.reference_time + TdmaTime::to_int(tx_slot.time) as SampleCount * SAMPLES_SLOT;
+        let mut sample_in_slot = sample_counter - slot_begin;
+        let half = SAMPLES_PER_CYCLE / 2;
+        if !(-half..half).contains(&sample_in_slot) {
+            let shift = (sample_in_slot + half).div_euclid(SAMPLES_PER_CYCLE) * SAMPLES_PER_CYCLE;
+            self.reference_time += shift;
+            sample_in_slot -= shift;
+        }
 
         let mut sample = ComplexSample::ZERO;
         match self.mode {
             Mode::Dl => {
-                let sample_in_slot = sample_counter - slot_begin;
                 if sample_in_slot < 0 {
                     // Slot is in the future.
                     // Transmit silence until we reach the slot.
@@ -79,6 +83,17 @@ impl Modulator {
         }
         Ok(self.filter.sample(&CHANNEL_FILTER_TAPS, sample))
     }
+}
+
+#[test]
+fn downlink_tracks_the_sample_clock_across_hyperframe_wrap() {
+    let mut tx = Modulator::new(Mode::Dl);
+    let first = TxSlotBits::default();
+    let next = TxSlotBits { time: TdmaTime::from_int(1), ..Default::default() };
+    let base = SAMPLES_PER_CYCLE - CHANNEL_FILTER_TAPS.len() as SampleCount;
+    assert!(tx.sample(base, &first).is_ok());
+    assert!(tx.sample(base + SAMPLES_SLOT, &first).is_err());
+    assert!(tx.sample(base + SAMPLES_SLOT, &next).is_ok());
 }
 
 struct DqpskMapper {

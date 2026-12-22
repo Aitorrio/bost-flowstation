@@ -580,11 +580,14 @@ impl<T: NetworkTransport> BrewWorker<T> {
     /// at most `live_wait_secs`; `live_apply_immediately` reconnects at once. A newer change
     /// replaces a waiting one and keeps its start time.
     fn follow_config_at(&mut self, now: Instant) -> Result<(), String> {
-        self.follow_cells();
         let busy = self.last_call_activity.is_some_and(|t| now.saturating_duration_since(t) < REREGISTER_QUIET);
+        let changed = self.live.as_mut().and_then(|l| l.poll()).flatten();
+        if changed.is_none() && self.live_pending.is_none() {
+            return Ok(());
+        }
         let brew = self.config.config().brew.clone();
         let (wait, immediately) = brew.as_ref().map_or((0, true), |b| (b.live_wait_secs, b.live_apply_immediately));
-        if let Some(Some(transport)) = self.live.as_mut().and_then(|l| l.poll()) {
+        if let Some(transport) = changed {
             let since = match self.live_pending.take() {
                 Some((_, since)) => since,
                 None => {
@@ -611,6 +614,37 @@ impl<T: NetworkTransport> BrewWorker<T> {
         self.transport.disconnect();
         self.transport = transport;
         Err("configuration changed, reconnecting".to_string())
+    }
+
+    /// There is no call left to wait for when the socket is down. Check for a newer
+    /// profile even if the old server has never answered, and wake promptly on shutdown.
+    /// Registrations are replayed by the entity. Queued signalling belongs to the old
+    /// session and text waiting for delivery is held separately in its SDS backlog.
+    fn wait_for_retry(&mut self, delay: Duration) -> bool {
+        self.last_call_activity = None;
+        self.cells_announced = None;
+        let start = Instant::now();
+        loop {
+            let changed = self.follow_config().is_err();
+            let left = delay.saturating_sub(start.elapsed());
+            if changed || left.is_zero() {
+                return self.discard_old_commands();
+            }
+            match self.command_receiver.recv_timeout(left.min(Duration::from_millis(200))) {
+                Ok(BrewCommand::Disconnect) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return false,
+                Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn discard_old_commands(&self) -> bool {
+        loop {
+            match self.command_receiver.try_recv() {
+                Ok(BrewCommand::Disconnect) | Err(crossbeam_channel::TryRecvError::Disconnected) => return false,
+                Ok(_) => {}
+                Err(crossbeam_channel::TryRecvError::Empty) => return true,
+            }
+        }
     }
 
     // ── Re-registration (`reregister_minutes`) ──
@@ -862,7 +896,8 @@ impl<T: NetworkTransport> BrewWorker<T> {
     pub fn run(&mut self) {
         tracing::info!("BrewWorker: starting");
 
-        loop {
+        let mut delay = Duration::ZERO;
+        while self.wait_for_retry(delay) {
             // A (re)connection to the core starts with a clean registration slate: the core may have
             // restarted while we were disconnected and no longer knows any of our subscribers.
             // Clearing this map makes the post-reconnect resync (BrewEntity::resync_subscribers) emit
@@ -870,6 +905,8 @@ impl<T: NetworkTransport> BrewWorker<T> {
             // sent to a fresh core (which can leave local MS unregistered until a power-cycle). The
             // entity re-drives all affiliations right after Connected, so no group state is lost.
             self.subscriber_groups.clear();
+            self.pending_sds.clear();
+            self.pending_status.clear();
             self.mni_visitors.clear();
             self.mni_calls_in.clear();
             self.mni_group_calls.clear();
@@ -878,6 +915,16 @@ impl<T: NetworkTransport> BrewWorker<T> {
             // Attempt connection via transport
             match self.transport.connect() {
                 Ok(()) => {
+                    // A blocking handshake can span a reload or shutdown. Do not publish
+                    // a stale Connected event: it would trigger registration and SDS replay.
+                    if !self.discard_old_commands() {
+                        self.transport.disconnect();
+                        break;
+                    }
+                    if self.follow_config().is_err() {
+                        delay = Duration::ZERO;
+                        continue;
+                    }
                     tracing::info!("BrewWorker: transport connected");
                     let server_version = self.transport.server_brew_version();
                     {
@@ -906,8 +953,9 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         e,
                         self.brew_config.reconnect_delay
                     );
-                    self.send_event(BrewEvent::Disconnected(e.to_string()));
-                    std::thread::sleep(self.brew_config.reconnect_delay);
+                    // A failed attempt is not another loss of an established link.
+                    // Repeated disconnect events would keep postponing SYSINFO hysteresis.
+                    delay = self.brew_config.reconnect_delay;
                     continue;
                 }
             }
@@ -927,7 +975,7 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         self.brew_config.reconnect_delay
                     );
                     self.send_event(BrewEvent::Disconnected(e));
-                    std::thread::sleep(self.brew_config.reconnect_delay);
+                    delay = self.brew_config.reconnect_delay;
                 }
             }
         }
@@ -1007,6 +1055,7 @@ impl<T: NetworkTransport> BrewWorker<T> {
         self.last_call_activity = None;
         loop {
             self.follow_config()?;
+            self.follow_cells();
             let now = Instant::now();
             self.drive_reregistration(now);
 
@@ -3452,6 +3501,102 @@ password = "x"
         let mut c = (*w.config.config()).clone();
         c.brew.as_mut().unwrap().host = host.to_string();
         w.config.replace_config(c).unwrap();
+    }
+
+    #[test]
+    fn a_dead_link_applies_the_waiting_profile_and_discards_old_signalling() {
+        let mut w = live_worker("live_wait_secs = 60\n");
+        let (tx, rx) = bounded(4);
+        w.command_receiver = rx;
+        w.last_call_activity = Some(Instant::now());
+        change_brew_host(&w, "next.example");
+        w.follow_config().unwrap();
+        assert!(w.live_pending.is_some());
+        w.transport.disconnect();
+        tx.send(BrewCommand::SendCallRelease { uuid: Uuid::nil(), cause: 0 }).unwrap();
+        assert!(w.wait_for_retry(Duration::ZERO));
+        assert!(w.command_receiver.is_empty());
+        assert_eq!(w.brew_config.host, "next.example");
+        assert!(w.live_pending.is_none());
+
+        change_brew_host(&w, "last.example");
+        assert!(w.wait_for_retry(Duration::ZERO));
+        assert_eq!(w.brew_config.host, "last.example");
+        tx.send(BrewCommand::Disconnect).unwrap();
+        assert!(!w.wait_for_retry(Duration::from_secs(1)), "stop even during backoff");
+    }
+
+    #[test]
+    fn retries_do_not_extend_sysinfo_hysteresis_or_announce_a_superseded_connection() {
+        use crate::network::transports::{NetworkError, NetworkMessage};
+
+        // The first link drops, the second handshake fails, and the operator switches
+        // profiles during the third attempt. Only the replacement can remain connected.
+        struct Link {
+            config: SharedConfig,
+            commands: Sender<BrewCommand>,
+            attempt: usize,
+            replacement: bool,
+            stale_success: bool,
+        }
+
+        impl NetworkTransport for Link {
+            fn connect(&mut self) -> Result<(), NetworkError> {
+                self.attempt += 1;
+                if self.replacement {
+                    assert_eq!(self.attempt, 1);
+                    return Ok(());
+                }
+                match self.attempt {
+                    1 => Ok(()),
+                    2 => Err(NetworkError::Timeout),
+                    3 => {
+                        let mut next = (*self.config.config()).clone();
+                        next.brew.as_mut().unwrap().host = "next.example".into();
+                        self.config.replace_config(next).unwrap();
+                        if self.stale_success { Ok(()) } else { Err(NetworkError::Timeout) }
+                    }
+                    _ => panic!("a stale transport was retried"),
+                }
+            }
+            fn is_connected(&self) -> bool {
+                self.replacement
+            }
+            fn send_reliable(&mut self, _: &[u8]) -> Result<(), NetworkError> {
+                Ok(())
+            }
+            fn send_unreliable(&mut self, _: &[u8]) -> Result<(), NetworkError> {
+                Ok(())
+            }
+            fn receive_reliable(&mut self) -> Vec<NetworkMessage> {
+                if self.replacement {
+                    self.commands.send(BrewCommand::Disconnect).unwrap();
+                }
+                Vec::new()
+            }
+            fn receive_unreliable(&mut self) -> Vec<NetworkMessage> {
+                Vec::new()
+            }
+            fn wait_for_response_reliable(&mut self) -> Result<NetworkMessage, NetworkError> {
+                Err(NetworkError::Timeout)
+            }
+        }
+
+        for stale_success in [false, true] {
+            let cfg = config("reconnect_delay_secs = 0\n");
+            let (events, rx) = bounded(16);
+            let (commands, requests) = bounded(4);
+            let shared = cfg.clone();
+            let link = move |replacement| Link { config: shared.clone(), commands: commands.clone(), attempt: 0, replacement, stale_success };
+            let first = link(false);
+            let live = LiveLink::new(cfg.clone(), |c| c.brew.as_ref().unwrap().host.clone(), Box::new(move |_| Some(link(true))));
+            let mut worker = BrewWorker::new(cfg, events, requests, first).with_live(live);
+            worker.run();
+            assert_eq!(worker.brew_config.host, "next.example");
+            assert!(matches!(rx.try_iter().collect::<Vec<_>>().as_slice(), [
+                BrewEvent::Connected { .. }, BrewEvent::Disconnected(_), BrewEvent::Connected { .. }
+            ]));
+        }
     }
 
     #[test]
