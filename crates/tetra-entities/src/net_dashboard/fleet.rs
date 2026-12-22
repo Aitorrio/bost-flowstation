@@ -53,6 +53,8 @@ pub fn status_json(table: &Table, cfg: &StackConfig, shared: Option<&SharedConfi
         && (!fc.connected || !fc.offered || target.as_ref().is_none_or(|t| t["available"] != true));
     json!({
         "offered": fc.offered || brew_offered,
+        "control_offered": fc.connected && fc.offered,
+        "auth_failed": fc.auth_failed,
         "suspended": suspended,
         "enabled": if shared.is_some() { fc.enabled } else { configured },
         "connected": fc.connected,
@@ -306,6 +308,35 @@ mod tests {
         assert!(shared.state_read().fleet_control.enabled, "the running switch starts from the config");
         shared.state_write().fleet_control.offered = true;
         assert_eq!(status_json(&table, &shared.config(), Some(&shared))["offered"], true);
+    }
+
+    #[test]
+    fn control_offer_and_authentication_are_separate_from_brew_discovery_and_the_public_banner() {
+        let text = with_command("fleet_control = true\n");
+        let table: Table = toml::from_str(&text).unwrap();
+        let shared = SharedConfig::from_parts(parsing::from_toml_str(&text).unwrap(), None);
+        {
+            let mut state = shared.state_write();
+            state.brew_server_extensions.push(EXT_FLEET_CONTROL.into());
+            state.fleet_control.auth_failed = true;
+        }
+        let status = || status_json(&table, &shared.config(), Some(&shared));
+        let rejected = status();
+        assert_eq!(rejected["offered"], true);
+        assert_eq!(rejected["auth_failed"], true);
+        assert_eq!(rejected["control_offered"], false);
+        let banner = banner_json(Some(&shared));
+        assert!(banner.get("auth_failed").is_none() && banner.get("control_offered").is_none());
+        for (connected, offered) in [(true, false), (false, true), (true, true)] {
+            {
+                let mut state = shared.state_write();
+                state.fleet_control.auth_failed = false;
+                state.fleet_control.connected = connected;
+                state.fleet_control.offered = offered;
+            }
+            assert_eq!(status()["control_offered"], connected && offered);
+            assert_eq!(status()["auth_failed"], false);
+        }
     }
 
     #[test]

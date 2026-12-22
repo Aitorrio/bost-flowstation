@@ -720,10 +720,12 @@ pub struct AirChange {
 pub struct FleetControlState {
     /// The local switch (`[command] fleet_control`); the dashboard changes it at run time.
     pub enabled: bool,
-    /// The control server offered `fleet-control` (`X-Brew-Extensions`) on its last connect.
+    /// The current control connection offers `fleet-control` (`X-Brew-Extensions`).
     pub offered: bool,
     /// The control channel is connected now.
     pub connected: bool,
+    /// The most recent control WebSocket handshake for this profile returned HTTP 401.
+    pub auth_failed: bool,
 }
 
 /// Mutable, stack-editable state (mutex-protected).

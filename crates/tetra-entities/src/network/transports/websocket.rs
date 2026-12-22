@@ -508,6 +508,16 @@ impl WebSocketTransport {
     }
 }
 
+/// Only a rejected WebSocket upgrade counts. The initial HTTP 401 challenge in
+/// Brew's separate Digest exchange is part of a normal login.
+fn handshake_error<R: tungstenite::handshake::HandshakeRole>(error: tungstenite::HandshakeError<R>) -> NetworkError {
+    match error {
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))
+            if response.status() == tungstenite::http::StatusCode::UNAUTHORIZED => NetworkError::WebSocketUnauthorized,
+        other => NetworkError::ConnectionFailed(format!("WebSocket connect failed: {other}")),
+    }
+}
+
 impl NetworkTransport for WebSocketTransport {
     fn connect(&mut self) -> Result<(), NetworkError> {
         // Drop any existing connection
@@ -582,8 +592,7 @@ impl NetworkTransport for WebSocketTransport {
             None
         };
 
-        let (ws, response) = tungstenite::client_tls_with_config(request, tcp, None, connector)
-            .map_err(|e| NetworkError::ConnectionFailed(format!("WebSocket connect failed: {}", e)))?;
+        let (ws, response) = tungstenite::client_tls_with_config(request, tcp, None, connector).map_err(handshake_error)?;
 
         // Brew version source. Preferred: an authoritative version the server advertises in the
         // 101 upgrade response (we offer "X-Brew-Version: 1", which a conformant server may echo).
@@ -829,7 +838,25 @@ impl NetworkTransport for WebSocketTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_brew_extensions, parse_ca_certs};
+    use super::{NetworkError, handshake_error, parse_brew_extensions, parse_ca_certs};
+
+    #[test]
+    fn only_a_websocket_401_is_an_authentication_failure() {
+        use tungstenite::{ClientHandshake, Error, HandshakeError, http::Response};
+
+        type UpgradeError = HandshakeError<ClientHandshake<std::io::Cursor<Vec<u8>>>>;
+        let rejected = |status: u16| {
+            let response = Response::builder().status(status).body(Some(b"private body".to_vec())).unwrap();
+            handshake_error(UpgradeError::Failure(Error::Http(response)))
+        };
+        let error = rejected(401);
+        assert!(matches!(error, NetworkError::WebSocketUnauthorized));
+        assert!(error.to_string().contains("HTTP 401"));
+        assert!(!error.to_string().contains("private body"));
+        for status in [403, 404, 429, 503] {
+            assert!(matches!(rejected(status), NetworkError::ConnectionFailed(_)));
+        }
+    }
 
     #[test]
     fn ca_cert_files_are_read_as_der_or_pem() {

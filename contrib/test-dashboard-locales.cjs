@@ -302,7 +302,7 @@ const refreshGlobals = {
   fetch: forbiddenRequest('fetch'), console: {...console, warn: (...args) => refreshWarnings.push(args)},
   PAGE_TITLES: pageTitles,
   state: {ms: {}, calls: {}, emergencies: {}, brewOnline: false, brewVer: 1, cellSec: null},
-  roamData: null, fleetState: {offered:true, enabled:true}, serviceStandby: false, dashLinkState: 'online', dcState: {}, tsCarrierInfo: {}, tsCells: [], rfCellsCache: null,
+  roamData: null, fleetState: {offered:true, enabled:true, connected:false}, serviceStandby: false, dashLinkState: 'online', dcState: {}, tsCarrierInfo: {}, tsCells: [], rfCellsCache: null,
   BTS_TOWER_ICON: '<svg></svg>', BTS_CLOCK_ICON: '<svg></svg>',
   setText(id, text) { const el = refreshDocument.getElementById(id); if (el) el.textContent = text; },
   escHtml: text => String(text).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])),
@@ -323,7 +323,7 @@ const refreshGlobals = {
 for (const name of ['renderStations', 'renderCalls', 'renderLastHeard', 'renderEmergencyBanner', 'renderDgnaPage', 'renderSdsLog', 'renderDapnetLog', 'renderGeoalarmEvents', 'renderRemoteIssis', 'renderRemoteCmds', 'renderTgChips', 'lstRenderRoster', 'lstRenderScan', 'lstRenderActivity', 'lstRenderSdsInbox', 'updateTsBlocksCarrier', 'updateWhitelistBanner', 'renderWhitelist', 'applyServiceStateUi', 'updateHwRfUi', 'installCfgHelp', 'setDcSub', 'tsEnsureCarrierInfo', 'renderTsGridCarrier', 'renderRfCells', 'updateSysHero', 'syncLanguageMenuUi', 'applyTableStackLabels', 'renderHealthIntegrations', 'updateRfStatusBanner']) refreshGlobals[name] = noop;
 for (const name of ['loadConfig', 'loadVisualConfig', 'loadBtsInfo', 'loadBtsInfoLegacy', 'loadCells', 'loadDualCarrier', 'refreshProfileSelects', 'networkLoadStatus', 'networkLoadEthernetSaved', 'wifiLoadSaved', 'wifiLoadStatus', 'wifiScan', 'loadSystemInfo']) refreshGlobals[name] = forbiddenRequest(name);
 const refreshContext = vm.createContext(refreshGlobals);
-for (const name of ['t', 'dashboardLanguage', 'renderBtsInfo', 'renderFleetBadge', 'renderMaintBanner', 'cellNetLabel', 'cellSdrLabel', 'renderCells', 'renderRemoteCmds', 'refreshRemoteCommandTranslations', 'refreshProfileSelectTranslations', 'networkKindLabel', 'networkLocalizeState', 'networkLocalizeConn', 'renderNetworkError', 'networkRenderLinks', 'networkRenderEthernetSaved', 'wifiRenderStatus', 'wifiRenderSaved', 'wifiRenderScan', 'wifiSignalBars', 'setDashLinkState', 'setBrewStatus', 'setCellSecurity', 'updateSysBtsPanel', 'syncTopbarChips', 'syncPowerMenuUi', 'syncThemeMenuUi', 'syncPrefsMenuUi', 'renderSystemInfo', 'renderSecurityLabels', 'renderSetupStatus', 'paintRfPill', 'renderDeviceList', 'renderAsteriskStatus', 'setIntegrationHero', 'renderDetectedTelegramChats', 'tgEsc', 'refreshCachedPanelTranslations', 'refreshOtaTranslations', 'applyLang', 'setLang']) vm.runInContext(dashboardFunction(name), refreshContext);
+for (const name of ['t', 'dashboardLanguage', 'renderBtsInfo', 'fleetIssue', 'renderFleetBadge', 'renderMaintBanner', 'cellNetLabel', 'cellSdrLabel', 'renderCells', 'renderRemoteCmds', 'refreshRemoteCommandTranslations', 'refreshProfileSelectTranslations', 'networkKindLabel', 'networkLocalizeState', 'networkLocalizeConn', 'renderNetworkError', 'networkRenderLinks', 'networkRenderEthernetSaved', 'wifiRenderStatus', 'wifiRenderSaved', 'wifiRenderScan', 'wifiSignalBars', 'setDashLinkState', 'setBrewStatus', 'setCellSecurity', 'updateSysBtsPanel', 'syncTopbarChips', 'syncPowerMenuUi', 'syncThemeMenuUi', 'syncPrefsMenuUi', 'renderSystemInfo', 'renderSecurityLabels', 'renderSetupStatus', 'paintRfPill', 'renderDeviceList', 'renderAsteriskStatus', 'setIntegrationHero', 'renderDetectedTelegramChats', 'tgEsc', 'refreshCachedPanelTranslations', 'refreshOtaTranslations', 'applyLang', 'setLang']) vm.runInContext(dashboardFunction(name), refreshContext);
 refreshContext.setIntegrationHero('dap', true, true, langs.en.online, '', 'online');
 refreshContext.setIntegrationHero('geo', false, false, langs.en.ui_disabled, '', 'ui_disabled');
 
@@ -343,7 +343,7 @@ for (const language of ['en', 'pt', 'fr']) {
       // Current-state hints supersede the static labels on these controls.
       if (!key) continue;
       const expected = el.id === 'fleet-badge' && attribute === 'title'
-        ? tr.fleet_key + ' · ' + tr.fleet_on + '\n' + tr.fleet_not_connected
+        ? tr.fleet_key + ' · ' + tr.offline + '\n' + tr.fleet_not_connected
         : tr[el.id === 'power-menu-btn' ? 'top_power_menu_hint' : key];
       assert.equal(el.getAttribute(attribute), expected, `${language}: translated ${attribute}`);
     }
@@ -367,7 +367,7 @@ for (const language of ['en', 'pt', 'fr']) {
   assert.equal(element('power-opt-suspend-label').textContent, tr.svc_suspend, `${language}: power submenu`);
   assert.equal(element('theme-btn').attributes['aria-label'], tr.prefs_theme + ': ' + tr.ui_light, `${language}: appearance submenu`);
   assert.equal(element('theme-current').textContent, tr.ui_light, `${language}: selected theme label`);
-  assert.equal(element('fleet-badge-label').textContent, tr.fleet_on, language + ': Fleet Control status');
+  assert.equal(element('fleet-badge-label').textContent, tr.offline, language + ': Fleet Control status');
   assert.equal(element('cells-link').textContent, tr.cells_single, `${language}: cached cell summary`);
   assert.ok(element('cells-list').innerHTML.includes(tr.cells_radios.replace('{n}', '3')), `${language}: cached cell radio count`);
   assert.equal(draft.value, 'unsaved station settings');

@@ -19,6 +19,7 @@ const dashboard = [
   extract('function vcPresenceSecs(v)', 'function syncAllVcTimerResets('),
   extract('async function loadRoaming()', 'function roamRenderBrew()'),
   extract('let fleetState=null;', 'function renderMaintBanner()'),
+  extract('function renderFleetBadge()', 'setInterval(refreshFleetControl,'),
   extract('function roamReregBody()', '// What the primary network'),
   extract('function roamTelemetryMode()', "['rm-rxlev','rm-fast-th'"),
 ].join('\n');
@@ -43,9 +44,9 @@ async function exercise(reload) {
     return elements.get(id);
   }
   const core = {host: 'core.example.test', port: 443, available: true};
-  let active = false;
+  let active = false, fault = {};
   const fleet = () => ({
-    enabled: active, connected: active, command: active ? 'on' : 'missing',
+    enabled: active, connected: active, control_offered: active, ...fault, command: active ? 'on' : 'missing',
     automatic_target: core, offered: true, suspended: false, brew_login: '1000001',
   });
   const reply = data => ({ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data)});
@@ -76,7 +77,7 @@ async function exercise(reload) {
     fetch, t: k => k, escHtml: v => v, setText: (key, value) => messages.set(key, value), roamInitSelects: skip, roamMnShow: skip,
     roamRenderBrew: skip, roamRenderNetworks: skip, roamCloseEditor: skip,
     roamRenderNeighbours: skip, roamDbmHint: skip, installCfgHelp: skip,
-    renderFleetBadge: skip, renderMaintBanner: skip,
+    renderMaintBanner: skip,
     roamRenderCells: () => { element('rm-la-0').value = ctx.roamData.cells[0].location_area; },
     document: {
       getElementById: element, querySelectorAll: () => [], createTextNode: x => x, createElement: () => ({}),
@@ -103,6 +104,19 @@ async function exercise(reload) {
   await ctx.refreshFleetControl();
   assert.equal(ctx.roamData.fleet_control.connected, true);
   assert.equal(ctx.roamData.fleet_control.command, 'on');
+  // A Brew offer by itself cannot make the control connection operational.
+  for (const [failure, reason] of [
+    [{connected: false, auth_failed: true}, 'fc_auth_failed'],
+    [{connected: false}, 'fleet_not_connected'],
+    [{control_offered: false}, 'fc_no_offer'],
+    [{}, 'fleet_desc'],
+  ]) {
+    fault = failure;
+    await ctx.refreshFleetControl();
+    assert.ok(ctx.fleetRow().includes(reason));
+    assert.equal(element('fleet-badge-label').textContent, reason === 'fleet_desc' ? 'fleet_on' : 'offline');
+    assert.ok(ctx.fleetRow().includes(' checked'), 'Connection status must not revoke permission');
+  }
   if (reload) await ctx.loadRoaming();
   assert.equal(element('rm-cmd-on').checked, true);
   assert.equal(await ctx.roamSave(), true);

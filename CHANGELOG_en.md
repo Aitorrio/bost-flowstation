@@ -4,7 +4,7 @@ Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), whi
 
 ## Unreleased — Releases from a fork
 
-- **Fleet Control** keeps the automatic or manual channel when saving other Infrastructure settings. If validation or writing fails, the previous consent stays in place. Disconnecting clears the control channel’s offer. The station checks for calls across all cells even without a local dashboard.
+- **Fleet Control** keeps the automatic or manual channel when saving other Infrastructure settings. If validation or writing fails, the previous consent stays in place. The dashboard distinguishes local consent, rejected logins and actual control channel availability. Disconnecting clears the control channel’s offer. The station checks for calls across all cells even without a local dashboard.
 - **Brew and multi-cell stations.** Linked cells receive group access changes. Switching servers works while the previous server is unreachable. Retries respect the network loss delay. Queued SDS texts are never forwarded to another account or server. Cells on the same network share emergency status renewals.
 - **Radio.** The station checks the usable SDR bandwidth and FFT size before startup. Retuning preserves the receive clock and handles device errors. Fixes cover the RSSI reference after gain changes, hyperframe rollover and Pluto direct mode startup.
 - **Dashboard and tests.** Settings are saved before being applied and write errors are reported. This update completes the French labels, fixes I/Q limits, improves macOS compatibility and checks telemetry sends in integration tests.
