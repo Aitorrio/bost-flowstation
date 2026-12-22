@@ -599,7 +599,7 @@ pub fn write_wx_to_toml(config_path: &str, ov: &tetra_config::bluestation::WxRun
 
     let backup = format!("{config_path}.wx.bak");
     let _ = std::fs::copy(config_path, &backup);
-    std::fs::write(config_path, new_content)
+    super::server::atomic_write(config_path, &new_content)
 }
 
 /// TOML basic-string escape for values written by the dashboard.
@@ -690,7 +690,7 @@ pub fn write_aprs_wx_to_toml(config_path: &str, ov: &tetra_config::bluestation::
 
     let backup = format!("{config_path}.aprs_wx.bak");
     let _ = std::fs::copy(config_path, &backup);
-    std::fs::write(config_path, new_content)
+    super::server::atomic_write(config_path, &new_content)
 }
 
 #[cfg(test)]

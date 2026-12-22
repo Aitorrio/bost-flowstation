@@ -25,8 +25,14 @@ test('Setup refresh preserves typed wizard device and selected device',()=>{
 });
 test('Security refresh preserves key fields, selected algorithm and dirty flags',()=>{
  const fields=new Map(['secp-running','secp-saved','secp-msg','secp-sck','secp-ksg'].map(id=>[id,node()]));const select=fields.get('secp-ksg');select.value='tea3';select.options=[{value:'tea3',textContent:'old'}];fields.get('secp-msg').dataset.translationKey='secp_unsaved';
- const c=ctx({document:{getElementById:id=>fields.get(id)||null},secpData:{running:{invalid_subscriber_keys:[]},saved:null,ksgs:[{id:'tea3',name:'TEA3',available:true}]},secpChanged:true,secpSckDirty:true,secpSubs:[{issi:1,k:'secret'}],secpPosture:()=>'<span>fr:posture</span>',secpRenderSubs:()=>{},secpRenderAlgos:()=>{}});
+ for(const id of ['secp-class','secp-sc2-fields','secp-sc3-fields','secp-class-help','secp-auth','secp-mutual','secp-send-all','secp-runtime-card','secp-revision','secp-cck-all','secp-runtime'])fields.set(id,node());
+ fields.get('secp-class').value='2';
+ const c=ctx({document:{getElementById:id=>fields.get(id)||null},secpRuntime:null,secpData:{running:{invalid_subscriber_keys:[]},saved:null,ksgs:[{id:'tea3',name:'TEA3',available:true}]},secpChanged:true,secpSckDirty:true,secpSubs:[{issi:1,k:'secret'}],secpPosture:()=>'<span>fr:posture</span>',secpRenderSubs:()=>{},secpRenderAlgos:()=>{}});
+ const classFields=source.slice(source.indexOf('function secpClass()'),source.indexOf('function secpClassChanged()'));
+ vm.runInContext(classFields+fn('secpCanCck')+'\n'+fn('secpRenderRuntime'),c);
  vm.runInContext(fn('renderSecurityLabels'),c);vm.runInContext('renderSecurityLabels()',c);
+ assert.equal(fields.get('secp-class-help').textContent,'fr:secp_sc2_help');
+ assert(fields.get('secp-runtime').innerHTML.includes('fr:secp_runtime_empty'));
  assert.equal(fields.get('secp-sck').value,'typed');assert.equal(select.value,'tea3');assert(c.secpChanged);assert(c.secpSckDirty);assert.equal(c.secpSubs[0].k,'secret');assert.equal(fields.get('secp-msg').textContent,'fr:secp_unsaved');
 });
 test('Profile list repaints translated labels without touching profile editor',()=>{
@@ -109,7 +115,8 @@ test('Live SDS fetch errors survive language repaint and successful refresh resu
 });
 test('Security response errors replace unsaved translation metadata and survive a language change',()=>{
  const message=node();
- const c=ctx({document:{getElementById:id=>id==='secp-msg'?message:null},secpChanged:false,secpData:{running:{invalid_subscriber_keys:[]},ksgs:[]},secpPosture:()=>'',secpRenderSubs:()=>{},secpRenderAlgos:()=>{}});
+ const sendAll=node();
+ const c=ctx({document:{getElementById:id=>id==='secp-msg'?message:id==='secp-send-all'?sendAll:null},secpClassFields(){},secpRenderRuntime(){},secpChanged:false,secpData:{running:{invalid_subscriber_keys:[]},ksgs:[]},secpPosture:()=>'',secpRenderSubs:()=>{},secpRenderAlgos:()=>{}});
  for(const name of ['secpMsg','secpDirty','renderSecurityLabels'])vm.runInContext(fn(name),c);
  vm.runInContext('secpDirty()',c);assert.equal(message.dataset.translationKey,'secp_unsaved');vm.runInContext("secpMsg('ERROR: subscriber key rejected',false)",c);assert.equal(message.dataset.translationKey,undefined);c.t=key=>'pt:'+key;vm.runInContext('renderSecurityLabels()',c);assert(c.secpChanged);assert.equal(message.textContent,'ERROR: subscriber key rejected');vm.runInContext('secpDirty()',c);c.t=key=>'fr:'+key;vm.runInContext('renderSecurityLabels()',c);assert.equal(message.textContent,'fr:secp_unsaved');
 });

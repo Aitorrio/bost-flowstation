@@ -269,9 +269,27 @@ impl StackConfig {
         Ok(carriers)
     }
 
-    fn frequencies_fit_center(center_hz: f64, sample_rate_hz: f64, freqs_hz: &[u32]) -> bool {
-        let half_bw = sample_rate_hz / 2.0;
-        freqs_hz.iter().all(|freq| ((*freq as f64) - center_hz).abs() <= half_bw)
+    /// RX is tuned below the configured centre to keep DC off the carrier.
+    pub const SOAPY_RX_OFFSET_HZ: f64 = 20_000.0;
+    pub const CARRIER_HALF_WIDTH_HZ: f64 = 12_500.0;
+
+    /// The analysis and synthesis banks use 500 Hz bins and a quarter-block overlap.
+    pub fn soapy_fft_size(fs: f64) -> Result<usize, &'static str> {
+        if !fs.is_finite() || fs < 100_000.0 {
+            return Err("soapysdr.sample_rate must be finite and at least 100000 Hz");
+        }
+        let size = (fs / 500.0).round() as usize;
+        if !size.is_multiple_of(4) {
+            return Err("soapysdr.sample_rate gives an FFT size incompatible with quarter-block overlap");
+        }
+        Ok(size)
+    }
+
+    /// Inputs are the actual LO and the channelizer's ppm-corrected frequencies.
+    /// A carrier at the edge would straddle Nyquist and wrap into the opposite edge.
+    pub fn carriers_fit(center_hz: f64, fs: f64, frequencies: &[f64]) -> bool {
+        let limit = fs / 2.0 - Self::CARRIER_HALF_WIDTH_HZ;
+        fs.is_finite() && frequencies.iter().all(|freq| (*freq - center_hz).abs() <= limit)
     }
 
     /// Number of cells (SDRs) this station runs: the primary plus enabled `[[cells]]`.
@@ -567,28 +585,24 @@ impl StackConfig {
             return Err("PhyIo UlFrequency does not match computed FreqInfo");
         };
 
-        if carriers.len() > 1 {
-            // A secondary carrier is in use: the SDR center + sample rate MUST be proven to cover
-            // both carriers. A missing sample rate fails closed — we cannot prove the passband
-            // fits, and silently skipping the check let an out-of-passband secondary carrier
-            // through (defeating the dashboard toggle's pre-restart validation).
-            let Some(sample_rate_hz) = soapy_cfg.fs else {
-                return Err(
-                    "dual carrier requires phy_io.soapysdr.sample_rate to be set so the secondary carrier can be proven to fit the SDR passband",
-                );
-            };
-            let dl_freqs: Vec<u32> = carriers.iter().map(|(_, dl, _)| *dl).collect();
-            let ul_freqs: Vec<u32> = carriers.iter().map(|(_, _, ul)| *ul).collect();
-            let (tx_center_hz, _) = soapy_cfg.effective_tx_center_freq_corrected();
-            let (rx_center_hz, _) = soapy_cfg.effective_rx_center_freq_corrected();
-
-            if !Self::frequencies_fit_center(tx_center_hz, sample_rate_hz, &dl_freqs) {
+        let (tx_center_hz, _) = soapy_cfg.effective_tx_center_freq_corrected();
+        let (rx_center_hz, _) = soapy_cfg.effective_rx_center_freq_corrected();
+        if !tx_center_hz.is_finite() || !rx_center_hz.is_finite() {
+            return Err("soapysdr centre frequencies and ppm correction must be finite");
+        }
+        if let Some(sample_rate_hz) = soapy_cfg.fs {
+            Self::soapy_fft_size(sample_rate_hz)?;
+            let dl_freqs: Vec<_> = carriers.iter().map(|(_, dl, _)| soapy_cfg.correct_frequency(*dl as f64).0).collect();
+            let ul_freqs: Vec<_> = carriers.iter().map(|(_, _, ul)| soapy_cfg.correct_frequency(*ul as f64).0).collect();
+            if !Self::carriers_fit(tx_center_hz, sample_rate_hz, &dl_freqs) {
                 return Err("configured TX center/sample-rate do not cover all BS downlink carriers");
             }
-            if !Self::frequencies_fit_center(rx_center_hz, sample_rate_hz, &ul_freqs) {
+            if !Self::carriers_fit(rx_center_hz - Self::SOAPY_RX_OFFSET_HZ, sample_rate_hz, &ul_freqs) {
                 return Err("configured RX center/sample-rate do not cover all BS uplink carriers");
             }
-        };
+        } else if carriers.len() > 1 {
+            return Err("dual carrier requires phy_io.soapysdr.sample_rate to be set so the secondary carrier can be proven to fit the SDR passband");
+        }
         Ok(())
     }
 
@@ -631,14 +645,14 @@ impl StackConfig {
                     ));
                 }
                 for (_, d, u) in Self::cell_phase_mod_carriers(cell).map_err(|e| format!("{id}: {e}"))? {
-                    dl.push(d);
-                    ul.push(u);
+                    dl.push(first.correct_frequency(d as f64).0);
+                    ul.push(first.correct_frequency(u as f64).0);
                 }
             }
-            if !Self::frequencies_fit_center(tx_c, fs, &dl) {
+            if !Self::carriers_fit(tx_c, fs, &dl) {
                 return Err(format!("cells sharing SDR '{device}': TX center/sample-rate do not cover all downlink carriers"));
             }
-            if !Self::frequencies_fit_center(rx_c, fs, &ul) {
+            if !Self::carriers_fit(rx_c - Self::SOAPY_RX_OFFSET_HZ, fs, &ul) {
                 return Err(format!("cells sharing SDR '{device}': RX center/sample-rate do not cover all uplink carriers"));
             }
         }

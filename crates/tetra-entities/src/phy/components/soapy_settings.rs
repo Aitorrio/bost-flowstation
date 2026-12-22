@@ -80,6 +80,8 @@ pub struct SdrSettings {
     /// current hardware time. This is used in case get_hardware_time
     /// is unacceptably slow or not supported.
     pub use_get_hardware_time: bool,
+    /// The device needs TX to start before it can return an RX timestamp.
+    pub prime_tx_before_rx: bool,
     /// Receive and transmit sample rate.
     pub fs: f64,
     /// Receive channel number
@@ -203,6 +205,7 @@ impl SdrSettings {
             },
 
             use_get_hardware_time: true,
+            prime_tx_before_rx: false,
             rx_ant: None,
             tx_ant: None,
             rx_gain: vec![],
@@ -329,6 +332,7 @@ impl SdrSettings {
             name: "Pluto".to_string(),
             // get_hardware_time is apparently not implemented for pluto.
             use_get_hardware_time: false,
+            prime_tx_before_rx: true,
 
             // TODO: check if sample rate could be increased to 1024e3.
             // That would allow a power-of-two FFT size for lower CPU use.
@@ -358,4 +362,12 @@ pub fn block_size(fs: f64) -> usize {
     // It is a bit bug prone to have it here in case
     // FCFB parameters are changed, but it makes things simpler for now.
     (fs * 1.5e-3).round() as usize
+}
+
+#[test]
+fn only_direct_pluto_needs_tx_before_the_first_timestamp() {
+    let mut remote = SdrSettings::settings_sxceiver(StackMode::Bs, None);
+    remote.use_get_hardware_time = false;
+    assert!(!remote.prime_tx_before_rx);
+    assert!(SdrSettings::settings_pluto(StackMode::Bs).prime_tx_before_rx);
 }

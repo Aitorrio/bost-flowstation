@@ -290,8 +290,10 @@ impl CcBsSubentity {
     /// shared state so the SDS path can FACCH-steal to an MS engaged in a call instead of
     /// sending on the MCCH it is no longer monitoring (ETSI EN 300 392-2 §23.5). Rebuilt from
     /// the live call tables every tick, so it can never reference a stale/closed circuit.
-    pub fn publish_active_call_ts(&self) {
+    pub fn publish_active_call_ts(&mut self) {
         use std::collections::HashMap;
+        // Protect individual calls during setup as well as connected speech.
+        self.station_calls.publish(self.active_calls.len() + self.individual_calls.len());
         let mut map: HashMap<u32, (u16, u8, u8)> = HashMap::new();
         // Group calls: the group address and the current/last speaker ISSI are both on the
         // group's assigned traffic slot.

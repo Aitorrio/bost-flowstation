@@ -6,6 +6,10 @@ English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
 ## Sin publicar — Publicación de versiones desde un fork
 
+- **Fleet Control** conserva el canal automático o manual al guardar otros ajustes de Infraestructura. Si falla la validación o la escritura, se conserva la autorización anterior. La estación deja de mostrar la oferta del canal de control al desconectarse y comprueba las llamadas de todas las células aunque no haya panel local.
+- **Brew y estaciones multicélula.** Las células enlazadas reciben los cambios de acceso a grupos. Un cambio de servidor se aplica aunque el anterior siga sin responder. Los reintentos respetan el plazo de pérdida de red. Los textos SDS pendientes no se reenvían a una cuenta o un servidor distintos. Las renovaciones de una alarma de estado se comparten entre las células de la misma red.
+- **Radio.** La estación comprueba la banda útil del SDR y el tamaño de la FFT antes de arrancar. La resintonización conserva el reloj de recepción y trata los fallos del dispositivo. Se corrigen la referencia RSSI tras ajustar la ganancia, el paso por la última hipertrama y el arranque en modo directo de Pluto.
+- **Panel y pruebas.** Los cambios se guardan antes de aplicarse y se muestran los errores de escritura. Se completan las etiquetas en francés y se corrigen los límites I/Q. Se mejora la compatibilidad con macOS y la verificación de los envíos de telemetría.
 - **Pluto SDR (modo directo)** ahora arranca de forma fiable. La estación podía quedarse bloqueada al arrancar con un Pluto: esperaba una marca de tiempo de recepción antes de transmitir, pero el Pluto solo transmite muestras de recepción mientras está transmitiendo, por lo que nunca arrancaba. Ahora se prepara el transmisor al arrancar para romper ese bloqueo. Los SDR que informan la hora del hardware (B210 y otros) no se ven afectados.
 
 - Con **Fleet Control** activado y un servidor compatible, la estación envía las métricas cada 5 segundos. Para reducir el trabajo del equipo, lee solo el inicio de la tabla de CPU y busca el sensor de temperatura como máximo una vez por minuto. El ping de telemetría mantiene su intervalo de 2 segundos.

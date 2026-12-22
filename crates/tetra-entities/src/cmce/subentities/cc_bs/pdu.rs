@@ -10,6 +10,7 @@ impl CcBsSubentity {
             cached_setups: HashMap::new(),
             circuits: CircuitMgr::new(),
             active_calls: HashMap::new(),
+            station_calls: CellCalls { total: &CALLS, count: 0 },
             individual_calls: HashMap::new(),
             subscriber_groups: HashMap::new(),
             group_listeners: HashMap::new(),

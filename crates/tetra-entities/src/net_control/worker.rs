@@ -317,6 +317,7 @@ impl<T: NetworkTransport> ControlWorker<T> {
     /// Record the control link for the dashboard (sidebar field, Server features list).
     fn set_fleet_link(&mut self, connected: bool) {
         if !connected {
+            self.fleet_offered = false;
             self.hello_announced = None;
             self.last_progress = None;
             self.next_metrics = None;
@@ -324,9 +325,7 @@ impl<T: NetworkTransport> ControlWorker<T> {
         if let Some(shared) = &self.shared {
             let mut state = shared.state_write();
             state.fleet_control.connected = connected;
-            if connected {
-                state.fleet_control.offered = self.fleet_offered;
-            }
+            state.fleet_control.offered = connected && self.fleet_offered;
         }
     }
 
@@ -649,6 +648,21 @@ mod tests {
         assert!(worker.transport.sent_payloads().is_empty());
         let fc = shared.state_read().fleet_control.clone();
         assert!(fc.connected && !fc.offered && fc.enabled);
+    }
+
+    #[test]
+    fn disconnect_clears_the_control_offer_but_preserves_consent() {
+        let shared = station(true);
+        let mut worker = ControlWorker::new(HashMap::new(), MockTransport::new().with_brew_extensions(&[fleet::EXT_FLEET_CONTROL])).with_shared(shared.clone());
+        worker.try_connect();
+        assert!(shared.state_read().fleet_control.offered);
+        worker.transport.disconnect();
+        worker.connected = false;
+        worker.set_fleet_link(false);
+        let state = shared.state_read();
+        assert!(!state.fleet_control.connected);
+        assert!(!state.fleet_control.offered);
+        assert!(state.fleet_control.enabled);
     }
 
     #[test]
