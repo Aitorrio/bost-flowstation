@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod aie;
+pub mod auto_link;
 pub mod live_link;
 pub mod config_reload;
 pub mod network_swap;

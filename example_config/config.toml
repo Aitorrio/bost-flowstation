@@ -821,6 +821,15 @@ voice_service = true
 # If you include it, both `host` and `port` are REQUIRED (no default) — an empty
 # [telemetry] header will fail to parse. Uncomment and fill in your collector.
 #
+# Or let the Brew server say where the collector is (the installer sets this on a new
+# station, the setup wizard's "Brew server" step and the Infrastructure page set it too):
+# the address comes with the Brew login and is used with the Brew login. Nothing is built
+# in, and nothing connects without a [brew] login over TLS and a server that names an
+# address for it.
+#
+# [telemetry]
+# automatic = true
+#
 # [telemetry]
 # host = "telemetry.example.com"     # collector hostname or IP (required)
 # port = 443                          # collector port (required)
@@ -851,6 +860,12 @@ voice_service = true
 # section to disable it (off by default).
 #
 # host and port are REQUIRED if the section is present.
+#
+# Or let the Brew server say where the control server is, as for [telemetry] above (set by
+# the installer on a new station; Fleet Control stays off until it is switched on):
+#
+# [command]
+# automatic = true
 #
 # [command]
 # host = "control.example.com"        # control server address (required when present)

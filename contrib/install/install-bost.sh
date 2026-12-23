@@ -307,6 +307,12 @@ dash = (
 )
 if not has_live_dashboard:
     text = text.rstrip() + "\n" + dash
+# A new station follows its Brew server for telemetry and control: the addresses come with the
+# Brew login (automatic = true). Nothing connects without a Brew login over TLS and a server
+# that names an address for it, and Fleet Control stays off.
+for link in ("telemetry", "command"):
+    if not re.search(r'(?m)^\[%s\]\s*$' % link, text):
+        text = text.rstrip() + "\n\n[%s]\nautomatic = true\n" % link
 open(path, "w", encoding="utf-8").write(text)
 PY
   else
@@ -347,6 +353,13 @@ username = "admin"
 password = "1234"
 source_dir = "/opt/bost-flowstation"
 ota_channel = "${OTA_CHANNEL}"
+
+# Telemetry and control follow the Brew server (the addresses come with the Brew login).
+[telemetry]
+automatic = true
+
+[command]
+automatic = true
 EOF
   fi
   cp "$CFG_PATH" "${CFG_PATH}.fallback"

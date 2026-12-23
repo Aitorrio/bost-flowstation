@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-use tetra_entities::live_link::LiveLink;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_entities::net_control::channel::build_all_control_links;
 use tetra_entities::net_control::{
     CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT, CONTROL_PROTOCOL_VERSION, CommandDispatcher, ControlWorker,
 };
 
-use tetra_config::bluestation::{SharedConfig, StackConfig, parsing};
+use tetra_config::bluestation::{AutoLink, SharedConfig, StackConfig, parsing};
+use tetra_entities::auto_link::{self, LinkTarget};
 use tetra_core::{CellId, TdmaTime, debug};
 use tetra_entities::{MessageRouter, TetraEntityTrait};
 #[cfg(feature = "asterisk")]
@@ -134,56 +134,42 @@ fn ca_certs_or_none(link: &str, path: &str) -> Vec<rustls::pki_types::Certificat
     }
 }
 
-/// Transport settings for a `[telemetry]` / `[control]` link, `None` when the section is absent.
-fn link_transport(link: &str, section: Option<(&str, u16, bool, Option<(String, String)>, Option<&str>)>, protocol: &str, heartbeat: (Duration, Duration)) -> Option<WebSocketTransport> {
-    let (host, port, use_tls, credentials, ca_cert) = section?;
-    Some(WebSocketTransport::new(WebSocketTransportConfig {
-        host: host.to_string(),
-        port,
-        use_tls,
+/// Transport for a `[telemetry]` / `[control]` link to `target` (see [`auto_link::target`]):
+/// the receiver from the configuration, or in automatic mode the address the Brew server gave.
+fn link_transport(link: &str, target: LinkTarget, protocol: &str, heartbeat: (Duration, Duration)) -> WebSocketTransport {
+    WebSocketTransport::new(WebSocketTransportConfig {
+        host: target.host,
+        port: target.port,
+        use_tls: target.use_tls,
         digest_auth_credentials: None,
-        basic_auth_credentials: credentials,
+        basic_auth_credentials: target.credentials,
         endpoint_path: "/".to_string(),
         subprotocol: Some(protocol.to_string()),
         user_agent: format!("BlueStation/{}", tetra_core::STACK_VERSION),
         heartbeat_interval: heartbeat.0,
         heartbeat_timeout: heartbeat.1,
-        custom_root_certs: ca_cert.map(|path| ca_certs_or_none(link, path)),
-    }))
+        custom_root_certs: target.ca_cert.as_deref().map(|path| ca_certs_or_none(link, path)),
+    })
 }
 
-fn telemetry_transport(c: &StackConfig) -> Option<(WebSocketTransport, TelemetryOptions)> {
+fn telemetry_transport(c: &StackConfig, target: LinkTarget) -> Option<(WebSocketTransport, TelemetryOptions)> {
     let t = c.telemetry.as_ref()?;
-    let credentials = t.credentials.as_ref().map(|(user, password)| (user.clone(), password.val.clone()));
     let interval = if t.report_link_latency {
         Duration::from_secs(2)
     } else {
         TELEMETRY_HEARTBEAT_INTERVAL
     };
-    let transport = link_transport(
-        "telemetry",
-        Some((t.host.as_str(), t.port, t.use_tls, credentials, t.ca_cert.as_deref())),
-        TELEMETRY_PROTOCOL_VERSION,
-        (interval, TELEMETRY_HEARTBEAT_TIMEOUT),
-    )?;
+    let transport = link_transport("telemetry", target, TELEMETRY_PROTOCOL_VERSION, (interval, TELEMETRY_HEARTBEAT_TIMEOUT));
     let options = TelemetryOptions {
         report_link_latency: t.report_link_latency,
-        automatic_hamtetra: t.automatic_hamtetra,
         radio_state_snapshot: t.radio_state_snapshot,
         report_system_resources: t.report_system_resources,
     };
     Some((transport, options))
 }
 
-fn control_transport(c: &StackConfig) -> Option<WebSocketTransport> {
-    let t = c.control.as_ref()?;
-    let credentials = t.credentials.as_ref().map(|(user, password)| (user.clone(), password.val.clone()));
-    link_transport(
-        "control",
-        Some((t.host.as_str(), t.port, t.use_tls, credentials, t.ca_cert.as_deref())),
-        CONTROL_PROTOCOL_VERSION,
-        (CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT),
-    )
+fn control_transport(_: &StackConfig, target: LinkTarget) -> Option<WebSocketTransport> {
+    Some(link_transport("control", target, CONTROL_PROTOCOL_VERSION, (CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT)))
 }
 
 /// A transport that is never connected, for a link that is not configured yet (the worker idles
@@ -205,20 +191,21 @@ fn idle_transport() -> WebSocketTransport {
 }
 
 fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) -> thread::JoinHandle<()> {
-    let (live, first) =
-        LiveLink::with_initial(cfg, |c| tetra_config::bluestation::debug_with_secrets(&c.telemetry), Box::new(telemetry_transport));
+    // Off, or automatic without an address from the Brew server (yet): no transport, the worker idles.
+    let (live, first) = auto_link::live_link(&cfg, AutoLink::Telemetry, telemetry_transport);
     let enabled = first.is_some();
     thread::spawn(move || {
         let (transport, options) = first.unwrap_or_else(|| (idle_transport(), TelemetryOptions::default()));
         let mut worker = TelemetryWorker::new(telemetry_source, transport)
             .with_options(options)
+            .with_shared(cfg)
             .with_live(live, enabled);
         worker.run();
     })
 }
 
 fn start_control_worker(cfg: SharedConfig, command_dispatchers: HashMap<TetraEntity, CommandDispatcher>) -> thread::JoinHandle<()> {
-    let (live, first) = LiveLink::with_initial(cfg.clone(), |c| tetra_config::bluestation::debug_with_secrets(&c.control), Box::new(control_transport));
+    let (live, first) = auto_link::live_link(&cfg, AutoLink::Control, control_transport);
     let enabled = first.is_some();
     thread::spawn(move || {
         let transport = first.unwrap_or_else(idle_transport);
@@ -929,10 +916,6 @@ fn main() {
     if fallback_info.is_some() && stack_cfg.control.as_ref().is_some_and(|c| c.automatic) {
         stack_cfg.control = None;
     }
-    // A recovery file may predate the operator's opt-out.
-    if fallback_info.is_some() && stack_cfg.telemetry.as_ref().is_some_and(|t| t.automatic_hamtetra) {
-        stack_cfg.telemetry = None;
-    }
     // Multi-cell: every cell advertises its siblings as neighbours for reselection.
     stack_cfg.add_sibling_neighbours();
 
@@ -1368,7 +1351,12 @@ fn main() {
     // so a missing radio never blocks the setup wizard.
     // Cells that name the same SDR share one device; open each of those once, here.
     let mut shared_sdrs = open_shared_sdrs(&cfg, &extra_cell_cfgs, phy_tsink.clone(), cell_tsink.as_ref());
-    try_attach_phy(&mut router, &cfg, phy_tsink, shared_sdrs.remove(&CellId::PRIMARY));
+    if !try_attach_phy(&mut router, &cfg, phy_tsink, shared_sdrs.remove(&CellId::PRIMARY)) {
+        // Setup mode, or the SDR did not open: the dashboard and the network links stay up, and
+        // the loop keeps the timeslot rate by itself instead of spinning a CPU core.
+        router.pace_without_phy();
+        tracing::warn!("no radio on the primary cell: the stack runs without RF until the next start");
+    }
 
     // Multi-cell: one thread per additional cell; a live reload may add or remove cells.
     let cell_manager = Arc::new(CellManager::new(site_handle, cell_tsink, emergencies));

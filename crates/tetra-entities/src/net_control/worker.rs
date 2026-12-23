@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use tetra_config::bluestation::SharedConfig;
+use tetra_config::bluestation::{AutoLink, AutoLinkState, SharedConfig};
 use tetra_core::tetra_entities::TetraEntity;
 
 use crate::{
@@ -68,10 +68,16 @@ pub struct ControlWorker<T: NetworkTransport> {
     next_metrics: Option<Instant>,
     /// Source of the reports (replaced in tests).
     metrics_source: fn(&mut metrics::CpuSampler) -> ControlResponse,
+    /// Seconds between two metrics reports on this connection: a minute, until the server asks
+    /// for another interval (`metrics-interval-v1`).
+    metrics_interval: Duration,
     /// Follows the `[control]` section at run time (see [`LiveLink`]).
     live: Option<crate::live_link::LiveLink<T>>,
     /// False while no `[control]` section is configured: the worker idles.
     enabled: bool,
+    /// Automatic mode: the Brew login (its count in `LinkAnnounce`) whose control address
+    /// refused the login with HTTP 401. Not tried again until the next Brew login.
+    refused_at: Option<u64>,
 }
 
 impl<T: NetworkTransport> ControlWorker<T> {
@@ -97,8 +103,10 @@ impl<T: NetworkTransport> ControlWorker<T> {
             cpu: metrics::CpuSampler::default(),
             next_metrics: None,
             metrics_source: metrics::collect,
+            metrics_interval: metrics::METRICS_INTERVAL,
             live: None,
             enabled: true,
+            refused_at: None,
         }
     }
 
@@ -118,16 +126,17 @@ impl<T: NetworkTransport> ControlWorker<T> {
             self.transport.disconnect();
         }
         // A rejected login also belongs to the old profile, even without an open socket.
+        self.set_refused(None);
         self.set_fleet_link(ControlLink::Disconnected);
         self.last_connect_attempt = None;
         match change {
             Some(transport) => {
-                tracing::info!("Control: configuration changed, reconnecting");
+                tracing::info!("Control: settings or address changed, reconnecting");
                 self.transport = transport;
                 self.enabled = true;
             }
             None => {
-                tracing::info!("Control: removed from the configuration, link closed");
+                tracing::info!("Control: switched off or no address to connect to, link closed");
                 self.enabled = false;
             }
         }
@@ -147,6 +156,7 @@ impl<T: NetworkTransport> ControlWorker<T> {
 
         loop {
             self.apply_live();
+            self.forget_old_refusal();
             if !self.enabled || !self.control_allowed() {
                 if self.connected {
                     self.transport.disconnect();
@@ -218,6 +228,13 @@ impl<T: NetworkTransport> ControlWorker<T> {
         // the stack as before (independent of the switch).
         if let Some(response) = fleet::answer(&command, self.fleet_enabled()) {
             self.send_response(&response);
+            return;
+        }
+        if let Some((response, interval)) = fleet::metrics_interval_command(&command, self.fleet_enabled()) {
+            self.send_response(&response);
+            if let Some(interval) = interval {
+                self.set_metrics_interval(interval, Instant::now());
+            }
             return;
         }
         let updating = crate::net_dashboard::ota_remote::progress().is_some_and(|p| p.running);
@@ -322,19 +339,24 @@ impl<T: NetworkTransport> ControlWorker<T> {
     fn set_fleet_link(&mut self, link: ControlLink<'_>) {
         let connected = matches!(link, ControlLink::Connected);
         // A handshake can finish after a live reload or a change of the active Brew peer.
-        let auth_failed = matches!(link, ControlLink::Failed(NetworkError::WebSocketUnauthorized)) && self.control_allowed();
+        // An automatic link that was refused keeps saying so until the next Brew login.
+        let auth_failed =
+            !connected && (self.refused_at.is_some() || (matches!(link, ControlLink::Failed(NetworkError::WebSocketUnauthorized)) && self.control_allowed()));
         self.connected = connected;
         if !connected {
             self.fleet_offered = false;
             self.hello_announced = None;
             self.last_progress = None;
             self.next_metrics = None;
+            // The interval the server asked for held for that connection only.
+            self.metrics_interval = metrics::METRICS_INTERVAL;
         }
         if let Some(shared) = &self.shared {
             let mut state = shared.state_write();
             state.fleet_control.connected = connected;
             state.fleet_control.offered = connected && self.fleet_offered;
             state.fleet_control.auth_failed = auth_failed;
+            state.control_link.connected = connected;
         }
     }
 
@@ -399,7 +421,8 @@ impl<T: NetworkTransport> ControlWorker<T> {
         }
     }
 
-    /// Send metrics every five seconds while Fleet Control is offered and enabled (`metrics-v1`).
+    /// Send the metrics report every minute to a server offering Fleet Control while the switch is
+    /// on (`metrics-v1`). The first one comes a few seconds after the connect or the switch-on.
     /// A delayed worker sends one current report and schedules the next from now.
     fn report_metrics(&mut self, now: Instant) {
         if !self.connected || !self.fleet_offered || !self.fleet_enabled() {
@@ -415,9 +438,24 @@ impl<T: NetworkTransport> ControlWorker<T> {
         if now < due {
             return;
         }
-        self.next_metrics = Some(now + metrics::METRICS_INTERVAL);
-        let report = (self.metrics_source)(&mut self.cpu);
+        self.next_metrics = Some(now + self.metrics_interval);
+        let mut report = (self.metrics_source)(&mut self.cpu);
+        if let ControlResponse::FleetMetrics { interval_secs, .. } = &mut report {
+            *interval_secs = self.metrics_interval.as_secs() as u32;
+        }
         self.send_response(&report);
+    }
+
+    /// The server set the report interval for this connection. A report that was due later than
+    /// the new interval allows is pulled forward; one that is due sooner stays where it is.
+    fn set_metrics_interval(&mut self, interval: Duration, now: Instant) {
+        if interval != self.metrics_interval {
+            tracing::info!("Fleet Control: the server set the report interval to {} s", interval.as_secs());
+        }
+        self.metrics_interval = interval;
+        if let Some(due) = self.next_metrics {
+            self.next_metrics = Some(due.min(now + interval));
+        }
     }
 
     /// Report the OTA progress to a server offering Fleet Control while the switch is on.
@@ -434,17 +472,51 @@ impl<T: NetworkTransport> ControlWorker<T> {
         self.send_response(&fleet::update_progress(&p));
     }
 
-    /// Only send a Brew login after this particular Core offered Fleet Control over TLS.
-    /// During a live network change Brew may still be finishing a call on the previous Core.
+    /// The Brew login count an automatic link goes by, `None` in manual mode.
+    fn automatic_generation(&self) -> Option<u64> {
+        let shared = self.shared.as_ref()?;
+        shared.config().control.as_ref().filter(|c| c.automatic)?;
+        Some(shared.state_read().link_announce.generation)
+    }
+
+    /// Remember (or forget) that the address the Brew server gave refused the login, and tell
+    /// the dashboard.
+    fn set_refused(&mut self, at: Option<u64>) {
+        self.refused_at = at;
+        if let Some(shared) = &self.shared {
+            let mut state = shared.state_write();
+            state.control_link.refused = at.is_some();
+            if at.is_none() {
+                state.fleet_control.auth_failed = false;
+            }
+        }
+    }
+
+    /// A new Brew login lets a refused automatic link try once more.
+    fn forget_old_refusal(&mut self) {
+        if self.refused_at.is_some() && self.automatic_generation() != self.refused_at {
+            self.set_refused(None);
+        }
+    }
+
+    /// Manual mode: always. Automatic mode: only to the address the Brew server gave the
+    /// current Brew login (`link-announce`), and not again after that address refused the login,
+    /// until the next Brew login. The link stays up while Brew is down.
+    /// During a live network change Brew may still be finishing a call on the previous Core:
+    /// its answer does not count for the new profile.
     fn control_allowed(&self) -> bool {
         if self.live.as_ref().is_some_and(|link| !link.is_current()) {
             return false;
         }
         let Some(shared) = &self.shared else { return true };
         let cfg = shared.config();
-        let Some(c) = cfg.control.as_ref().filter(|c| c.automatic) else { return true };
+        if !cfg.control.as_ref().is_some_and(|c| c.automatic) {
+            return true;
+        }
         let state = shared.state_read();
-        state.brew_link_up && c.matches_brew_peer(state.brew_fleet_peer.as_ref())
+        let announce = &state.link_announce;
+        self.refused_at != Some(announce.generation)
+            && matches!(crate::auto_link::auto_state(&cfg, announce, AutoLink::Control), Some(AutoLinkState::Address { .. }))
     }
 
     fn try_connect(&mut self) {
@@ -452,15 +524,16 @@ impl<T: NetworkTransport> ControlWorker<T> {
             return;
         }
         self.last_connect_attempt = Some(Instant::now());
+        // The Brew login this attempt belongs to, read before the handshake.
+        let generation = self.automatic_generation();
         match self.transport.connect() {
             Ok(()) => {
                 tracing::info!("Control transport connected");
                 self.fleet_offered = fleet::offered(self.transport.server_brew_extensions());
-                let automatic = self.shared.as_ref().is_some_and(|s| s.config().control.as_ref().is_some_and(|c| c.automatic));
-                if !self.control_allowed() || (automatic && !self.fleet_offered) {
+                if !self.control_allowed() {
                     self.transport.disconnect();
                     self.set_fleet_link(ControlLink::Disconnected);
-                    tracing::warn!("Control suspended: the link changed or the selected Core does not offer Fleet Control");
+                    tracing::warn!("Control suspended: the link changed during the connect");
                     return;
                 }
                 self.dgna_offered = dgna_report::offered(self.transport.server_brew_extensions());
@@ -474,6 +547,17 @@ impl<T: NetworkTransport> ControlWorker<T> {
                 self.set_fleet_link(ControlLink::Connected);
             }
             Err(e) => {
+                if let (Some(generation), NetworkError::WebSocketUnauthorized) = (generation, &e)
+                    && self.control_allowed()
+                {
+                    // The server gave this address but does not take the Brew login there: the
+                    // login is not released for control. Asking again every few seconds helps
+                    // nobody; the next Brew login says whether that changed.
+                    tracing::warn!("Control: the address given by the Brew server refused the Brew login (HTTP 401), not trying again until the next Brew login");
+                    self.set_refused(Some(generation));
+                    self.set_fleet_link(ControlLink::Failed(&e));
+                    return;
+                }
                 tracing::warn!("Control transport connection failed: {}, will retry in {:?}", e, RECONNECT_DELAY);
                 self.set_fleet_link(ControlLink::Failed(&e));
             }
@@ -663,27 +747,219 @@ mod tests {
         assert!(!shared.state_read().fleet_control.auth_failed, "a late response from the old profile is ignored");
     }
 
-    #[test]
-    fn automatic_control_requires_matching_brew_and_control_offers() {
+    /// A station whose control link is automatic (Brew login 1000001 on one.example:8443), and
+    /// its worker. The mock transport of a target carries the target's host as an "extension",
+    /// so a test can see where the worker would connect.
+    fn automatic_station() -> (SharedConfig, ControlWorker<MockTransport>) {
         let base = include_str!("../../../../example_config/config.toml");
         let text = format!("{base}\n[brew]\nhost = \"one.example\"\nport = 8443\ntls = true\nusername = 1000001\npassword = \"test\"\n[command]\nautomatic = true\nfleet_control = true\n");
-        let cfg = tetra_config::bluestation::from_toml_str(&text).unwrap();
-        let shared = SharedConfig::from_parts(cfg, None);
-        let mut worker = ControlWorker::new(HashMap::new(), MockTransport::new().with_brew_extensions(&[fleet::EXT_FLEET_CONTROL])).with_shared(shared.clone());
+        let shared = SharedConfig::from_parts(tetra_config::bluestation::from_toml_str(&text).unwrap(), None);
+        let (live, first) = crate::auto_link::live_link(&shared, AutoLink::Control, |_, target| {
+            assert!(target.use_tls && target.ca_cert.is_none());
+            assert_eq!(target.credentials, Some(("1000001".to_string(), "test".to_string())), "the Brew login, nothing else");
+            Some(MockTransport::new().with_brew_extensions(&[fleet::EXT_FLEET_CONTROL, &format!("{}:{}", target.host, target.port)]))
+        });
+        assert!(first.is_none(), "nothing is built in: no answer from the Brew server, no transport");
+        let worker = ControlWorker::new(HashMap::new(), MockTransport::new()).with_shared(shared.clone()).with_live(live, false);
+        (shared, worker)
+    }
+
+    /// What the Brew server answered to the login `(host, port, user)`.
+    fn brew_answer(shared: &SharedConfig, login: (&str, u16, &str), control: Option<&str>) {
+        shared.state_write().link_announce.replace(Some((login.0.into(), login.1, login.2.into())), true, None, control);
+    }
+
+    /// One turn of the worker's loop, without the sleeping.
+    fn turn(worker: &mut ControlWorker<MockTransport>) {
+        worker.apply_live();
+        worker.forget_old_refusal();
+        if worker.enabled && worker.control_allowed() && !worker.connected {
+            worker.try_connect();
+        }
+    }
+
+    fn target_of(worker: &ControlWorker<MockTransport>) -> Option<&str> {
+        worker.transport.server_brew_extensions().get(1).map(String::as_str)
+    }
+
+    #[test]
+    fn automatic_control_connects_only_where_the_brew_login_was_told() {
+        const ME: (&str, u16, &str) = ("one.example", 8443, "1000001");
+        let (shared, mut worker) = automatic_station();
+        // No Brew login yet: nowhere to connect to, and certainly not the Brew server itself.
+        turn(&mut worker);
         worker.try_connect();
-        assert!(!worker.connected);
-        shared.state_write().brew_link_up = true;
-        shared.state_write().brew_fleet_peer = Some(("previous.example".into(), 8443, "1000001".into()));
-        worker.try_connect();
-        assert!(!worker.connected);
-        shared.state_write().brew_fleet_peer = Some(("one.example".into(), 8443, "1000001".into()));
-        let mut incompatible = ControlWorker::new(HashMap::new(), MockTransport::new()).with_shared(shared.clone());
-        incompatible.try_connect();
-        assert!(!incompatible.connected);
-        worker.try_connect();
+        assert!(!worker.enabled && !worker.connected && worker.transport.connects() == 0);
+        // The answer to another login (the profile was changed, the old link still ends a call).
+        brew_answer(&shared, ("previous.example", 8443, "1000001"), Some("wss://ctl.previous.example:9001/"));
+        turn(&mut worker);
+        assert!(!worker.enabled && !worker.connected);
+        // A server that does not release this login for control, or says nothing about it.
+        for answer in [Some("denied"), None] {
+            brew_answer(&shared, ME, answer);
+            turn(&mut worker);
+            assert!(!worker.enabled && !worker.connected && worker.transport.connects() == 0, "{answer:?}");
+        }
+        // The address for this login.
+        brew_answer(&shared, ME, Some("wss://ctl.one.example:9001/"));
+        turn(&mut worker);
         assert!(worker.connected && worker.fleet_enabled());
-        shared.state_write().brew_fleet_peer = None;
-        assert!(!worker.control_allowed());
+        assert_eq!(target_of(&worker), Some("ctl.one.example:9001"));
+        assert!(shared.state_read().control_link.connected && shared.state_read().fleet_control.offered);
+        // Brew goes down: the control link stays (it is its own connection). And the next Brew
+        // login gives the same address: the connection is left alone.
+        shared.state_write().brew_link_up = false;
+        turn(&mut worker);
+        brew_answer(&shared, ME, Some("wss://ctl.one.example:9001/"));
+        turn(&mut worker);
+        assert!(worker.connected && worker.transport.connects() == 1, "same address: no reconnect");
+        // Another address: the link moves.
+        brew_answer(&shared, ME, Some("wss://ctl2.one.example/"));
+        turn(&mut worker);
+        assert!(worker.connected);
+        assert_eq!(target_of(&worker), Some("ctl2.one.example:443"));
+        // The release was taken away: the next Brew login says so, the link closes and stays quiet.
+        brew_answer(&shared, ME, Some("denied"));
+        turn(&mut worker);
+        turn(&mut worker);
+        assert!(!worker.enabled && !worker.connected && !shared.state_read().control_link.connected);
+    }
+
+    #[test]
+    fn a_refused_automatic_login_waits_for_the_next_brew_login() {
+        const ME: (&str, u16, &str) = ("one.example", 8443, "1000001");
+        let (shared, mut worker) = automatic_station();
+        brew_answer(&shared, ME, Some("wss://ctl.one.example:9001/"));
+        worker.apply_live();
+        worker.transport.fail_next_connect(NetworkError::WebSocketUnauthorized);
+        turn(&mut worker);
+        assert!(!worker.connected && worker.transport.connects() == 1);
+        {
+            let state = shared.state_read();
+            assert!(state.control_link.refused && state.fleet_control.auth_failed && !state.fleet_control.connected);
+        }
+        // However long it waits: no second knock at that address.
+        for _ in 0..5 {
+            worker.last_connect_attempt = None;
+            turn(&mut worker);
+            worker.try_connect();
+        }
+        assert!(!worker.connected && worker.transport.connects() == 1, "not asked again");
+        assert!(shared.state_read().fleet_control.auth_failed, "the dashboard keeps saying why");
+        // The next Brew login (a station restart, or Brew reconnected) lets it ask once more.
+        brew_answer(&shared, ME, Some("wss://ctl.one.example:9001/"));
+        turn(&mut worker);
+        assert!(worker.connected && worker.transport.connects() == 2);
+        {
+            let state = shared.state_read();
+            assert!(!state.control_link.refused && !state.fleet_control.auth_failed && state.control_link.connected);
+        }
+
+        // Any other failure is retried as before (the worker's loop waits RECONNECT_DELAY).
+        worker.transport.disconnect();
+        worker.set_fleet_link(ControlLink::Disconnected);
+        worker.transport.fail_next_connect(NetworkError::ConnectionFailed("down".into()));
+        turn(&mut worker);
+        assert!(!worker.connected && !shared.state_read().control_link.refused);
+        turn(&mut worker);
+        assert!(worker.connected && worker.transport.connects() == 4);
+    }
+
+    #[test]
+    fn a_refused_manual_login_is_retried_as_before() {
+        let base = include_str!("../../../../example_config/config.toml");
+        let text = format!("{base}\n[command]\nhost = \"one.example\"\nport = 443\nuse_tls = true\nfleet_control = true\n");
+        let shared = SharedConfig::from_parts(tetra_config::bluestation::from_toml_str(&text).unwrap(), None);
+        // Whatever a Brew server said: a manual link does not listen to it.
+        brew_answer(&shared, ("one.example", 443, "1000001"), Some("denied"));
+        let (live, first) = crate::auto_link::live_link(&shared, AutoLink::Control, |_, target| {
+            Some(MockTransport::new().with_brew_extensions(&[fleet::EXT_FLEET_CONTROL, &format!("{}:{}", target.host, target.port)]))
+        });
+        let mut worker = ControlWorker::new(HashMap::new(), first.expect("manual: a transport at once")).with_shared(shared.clone()).with_live(live, true);
+        assert_eq!(target_of(&worker), Some("one.example:443"));
+        for n in 1..=3 {
+            worker.transport.fail_next_connect(NetworkError::WebSocketUnauthorized);
+            turn(&mut worker);
+            assert!(!worker.connected && worker.transport.connects() == n);
+            assert!(shared.state_read().fleet_control.auth_failed && !shared.state_read().control_link.refused);
+        }
+        turn(&mut worker);
+        assert!(worker.connected && !shared.state_read().fleet_control.auth_failed);
+    }
+
+    #[test]
+    fn the_server_sets_the_report_interval_for_one_connection() {
+        let shared = station(true);
+        let mut worker = ControlWorker::new(HashMap::new(), MockTransport::new().with_brew_extensions(&[fleet::EXT_FLEET_CONTROL])).with_shared(shared.clone());
+        worker.metrics_source = fake_metrics;
+        worker.try_connect();
+        let results = |worker: &ControlWorker<MockTransport>| -> Vec<(u32, bool, String)> {
+            sent(worker).into_iter().filter_map(|r| match r {
+                ControlResponse::CommandResult { handle, ok, code, .. } => Some((handle, ok, code)),
+                _ => None,
+            }).collect()
+        };
+        let intervals = |worker: &ControlWorker<MockTransport>| -> Vec<u32> {
+            sent(worker).into_iter().filter_map(|r| match r {
+                ControlResponse::FleetMetrics { interval_secs, .. } => Some(interval_secs),
+                _ => None,
+            }).collect()
+        };
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        // Never told: a minute, as always.
+        for s in [0, 5, 30, 64, 65] {
+            worker.report_metrics(at(s));
+        }
+        assert_eq!(intervals(&worker), vec![60, 60]);
+        // Out of range: refused, nothing changes.
+        for (handle, secs) in [(1, 4), (2, 61), (3, 0), (4, 3600)] {
+            worker.dispatch_command(ControlCommand::SetMetricsInterval { handle, secs });
+        }
+        assert_eq!(results(&worker), (1..=4).map(|h| (h, false, "bad_value".to_string())).collect::<Vec<_>>());
+        assert_eq!(worker.metrics_interval, Duration::from_secs(60));
+        // The command as the server sends it. The report that was due at 125 s comes earlier.
+        worker.transport.push_inbound(br#"{"SetMetricsInterval":{"handle":5,"secs":10}}"#.to_vec());
+        worker.poll_commands();
+        assert_eq!(results(&worker).last(), Some(&(5, true, "ok".to_string())));
+        let told = Instant::now();
+        let after = |s| told + Duration::from_secs(s);
+        worker.report_metrics(after(9));
+        assert_eq!(intervals(&worker).len(), 2, "not before the interval is over");
+        for s in [10, 15, 20, 30, 31, 40] {
+            worker.report_metrics(after(s));
+        }
+        assert_eq!(intervals(&worker), vec![60, 60, 10, 10, 10, 10], "every 10 s, and the report says so");
+        // Each of the seven values the server's setting offers, and back to a minute.
+        for secs in [5, 10, 15, 20, 30, 45, 60] {
+            worker.dispatch_command(ControlCommand::SetMetricsInterval { handle: 9, secs });
+            assert_eq!(worker.metrics_interval, Duration::from_secs(u64::from(secs)));
+            let before = intervals(&worker).len();
+            let now = Instant::now() + Duration::from_secs(1000);
+            worker.next_metrics = Some(now);
+            worker.report_metrics(now);
+            worker.report_metrics(now + Duration::from_secs(u64::from(secs) - 1));
+            worker.report_metrics(now + Duration::from_secs(u64::from(secs)));
+            assert_eq!(intervals(&worker)[before..], [secs, secs], "{secs} s");
+        }
+        // The switch is off: refused, and the interval stays.
+        worker.dispatch_command(ControlCommand::SetMetricsInterval { handle: 10, secs: 5 });
+        shared.state_write().fleet_control.enabled = false;
+        worker.dispatch_command(ControlCommand::SetMetricsInterval { handle: 11, secs: 30 });
+        assert_eq!(results(&worker).last(), Some(&(11, false, "fleet_control_off".to_string())));
+        assert_eq!(worker.metrics_interval, Duration::from_secs(5));
+        // A new connection starts at a minute again: only a server that asks gets it faster.
+        shared.state_write().fleet_control.enabled = true;
+        worker.transport.disconnect();
+        worker.set_fleet_link(ControlLink::Disconnected);
+        worker.try_connect();
+        assert_eq!(worker.metrics_interval, Duration::from_secs(60));
+        let before = intervals(&worker).len();
+        let again = Instant::now() + Duration::from_secs(5000);
+        for s in [0, 5, 30, 64, 65] {
+            worker.report_metrics(again + Duration::from_secs(s));
+        }
+        assert_eq!(intervals(&worker)[before..], [60, 60]);
     }
 
     #[test]
@@ -736,7 +1012,7 @@ mod tests {
                 other => panic!("expected a hello, got {other:?}"),
             })
             .collect();
-        assert_eq!(hellos, vec![(false, vec![]), (true, vec!["fleet-v1".to_string(), "maintenance-v1".to_string(), "restart-v1".to_string(), "rf-standby-v1".to_string(), "metrics-v1".to_string()]), (false, vec![])]);
+        assert_eq!(hellos, vec![(false, vec![]), (true, vec!["fleet-v1".to_string(), "maintenance-v1".to_string(), "restart-v1".to_string(), "rf-standby-v1".to_string(), "metrics-v1".to_string(), "metrics-interval-v1".to_string()]), (false, vec![])]);
     }
 
     #[test]
@@ -792,7 +1068,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_every_five_seconds_only_with_the_switch_and_a_fleet_server() {
+    fn metrics_every_minute_only_with_the_switch_and_a_fleet_server() {
         // A server without Fleet Control never gets metrics.
         let mut old = ControlWorker::new(HashMap::new(), MockTransport::new().with_brew_extensions(&["bts-info"])).with_shared(station(true));
         old.metrics_source = fake_metrics;
@@ -817,12 +1093,14 @@ mod tests {
         assert_eq!(metrics_sent(&worker), 0);
         worker.report_metrics(t0 + Duration::from_secs(25)); // first report 5 s after the switch-on
         assert_eq!(metrics_sent(&worker), 1);
-        worker.report_metrics(t0 + Duration::from_secs(29));
+        worker.report_metrics(t0 + Duration::from_secs(60));
         assert_eq!(metrics_sent(&worker), 1);
-        worker.report_metrics(t0 + Duration::from_secs(30));
+        worker.report_metrics(t0 + Duration::from_secs(84));
+        assert_eq!(metrics_sent(&worker), 1);
+        worker.report_metrics(t0 + Duration::from_secs(85)); // then every 60 s
         assert_eq!(metrics_sent(&worker), 2);
         let last = sent(&worker).into_iter().rev().find(|r| matches!(r, ControlResponse::FleetMetrics { .. })).unwrap();
-        assert!(matches!(last, ControlResponse::FleetMetrics { interval_secs: 5, radios: 2, .. }));
+        assert!(matches!(last, ControlResponse::FleetMetrics { interval_secs: 60, radios: 2, .. }));
         shared.state_write().fleet_control.enabled = false;
         worker.report_metrics(t0 + Duration::from_secs(200));
         assert_eq!(metrics_sent(&worker), 2, "switch off again: no more metrics");

@@ -4252,6 +4252,13 @@ fn handle_connection(
             }
             Err(e) => http_response(inner, 400, &e),
         }
+    } else if req_line.contains("GET /api/setup/brew") {
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        http_json_response(s, 200, &crate::net_dashboard::setup::brew_step_json(&config_path).to_string());
+    } else if req_line.contains("POST /api/setup/brew") {
+        let (inner, body_str) = read_post_body(stream);
+        serve_setup_brew(inner, &config_path, &shared_config, &body_str);
     } else if req_line.contains("POST /api/setup/language") {
         let (inner, body_str) = read_post_body(stream);
         let lang = serde_json::from_str::<serde_json::Value>(&body_str)
@@ -6421,6 +6428,24 @@ fn serve_fleet_control(stream: PrefixedConn, config_path: &str, shared: Option<&
             }
             http_json_response(stream, 200, &serde_json::json!({"ok": true, "enabled": enabled, "restart": restart}).to_string());
         }
+        Err(e) => http_response(stream, 400, &e),
+    }
+}
+
+/// POST /api/setup/brew — the wizard's "Brew server" step (see `setup::station_brew_config`):
+/// writes the Brew login and the automatic telemetry and control links, applied live where
+/// possible, else the station restarts.
+fn serve_setup_brew(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
+    let req: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return http_response(stream, 400, &format!("invalid JSON: {e}")),
+    };
+    let original = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
+    };
+    match crate::net_dashboard::setup::station_brew_config(&original, &req) {
+        Ok(text) => apply_cells_config(stream, config_path, shared, &text, "Setup: Brew server saved".to_string()),
         Err(e) => http_response(stream, 400, &e),
     }
 }

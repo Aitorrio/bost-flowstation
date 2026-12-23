@@ -481,6 +481,71 @@ pub fn set_station_frequency(config_path: &str, v: &JsonValue) -> Result<(), Str
     crate::net_dashboard::profiles::validate_and_write_toml(config_path, &rendered)
 }
 
+/// Setup wizard "Brew server" step: the config with the Brew login (`[brew]`: host, port, tls,
+/// username, password) and, with `"automatic_links": true`, the telemetry and the control link
+/// set to follow the addresses this Brew server gives at the Brew login (`automatic = true`,
+/// see `link-announce`). Body: `{"brew": {"host", "port", "tls", "username", "password"},
+/// "automatic_links": bool}`. An empty password keeps the saved one of the same login. Fleet
+/// Control is not switched here: the wizard switches it on afterwards, once Brew, telemetry and
+/// control are connected. A station with several networks sets its Brew servers on the
+/// Infrastructure page. The result is validated; nothing is written.
+pub fn station_brew_config(current: &str, v: &JsonValue) -> Result<String, String> {
+    use crate::net_dashboard::roaming;
+    let mut table: toml::Table = toml::from_str(current).map_err(|e| format!("parse config: {e}"))?;
+    roaming::collapse_single_network(&mut table);
+    if roaming::core_links_in_networks(&table) {
+        return Err("this station has several networks: set their Brew servers on the Infrastructure page".into());
+    }
+    let brew = v.get("brew").ok_or_else(|| "brew: the Brew login is missing".to_string())?;
+    roaming::apply_brew_link(&mut table, brew, "brew")?;
+    // Brew and LST Dispatch exclude each other, as when a Brew profile is applied.
+    table.remove("lst_dispatch");
+    let automatic = match v.get("automatic_links") {
+        None | Some(JsonValue::Null) => false,
+        Some(x) => x.as_bool().ok_or_else(|| "automatic_links must be true or false".to_string())?,
+    };
+    if automatic {
+        for key in ["telemetry", "command"] {
+            roaming::apply_link_section(&mut table, key, &serde_json::json!({"enabled": true, "automatic": true}))?;
+        }
+    }
+    let rendered = crate::net_dashboard::profiles::render_keeping_comments(current, &table)?;
+    let cfg = tetra_config::bluestation::parsing::from_toml_str(&rendered).map_err(|e| format!("resulting config does not parse: {e}"))?;
+    if automatic && tetra_config::bluestation::primary_brew_login(&cfg).is_none() {
+        return Err("automatic telemetry and control need a Brew login with TLS, a user and a password".into());
+    }
+    Ok(rendered)
+}
+
+/// GET /api/setup/brew: what the wizard's "Brew server" step starts from. `brew` is the saved
+/// Brew login without its password (`password_set` says whether one is saved), `null` when the
+/// station has none. `networks`: several networks, the step does not apply. `automatic_links`:
+/// the telemetry and the control link both follow the Brew server already.
+pub fn brew_step_json(config_path: &str) -> JsonValue {
+    use crate::net_dashboard::roaming;
+    let mut table: toml::Table = fs::read_to_string(config_path).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+    roaming::collapse_single_network(&mut table);
+    let brew = table.get("brew").and_then(|v| v.as_table()).map(|b| {
+        serde_json::json!({
+            "host": b.get("host").and_then(|v| v.as_str()),
+            "port": b.get("port").and_then(|v| v.as_integer()),
+            "tls": b.get("tls").and_then(|v| v.as_bool()).unwrap_or(false),
+            "username": b.get("username").and_then(|v| v.as_integer()),
+            "password_set": b.get("password").and_then(|v| v.as_str()).is_some_and(|p| !p.is_empty()),
+        })
+    });
+    let automatic = |key: &str| {
+        table.get(key).and_then(|v| v.as_table()).is_some_and(|t| {
+            t.get("automatic").and_then(|v| v.as_bool()) == Some(true) && t.get("enabled").and_then(|v| v.as_bool()) != Some(false)
+        })
+    };
+    serde_json::json!({
+        "brew": brew,
+        "networks": roaming::core_links_in_networks(&table),
+        "automatic_links": automatic("telemetry") && automatic("command"),
+    })
+}
+
 pub fn status_payload(config_path: &str) -> JsonValue {
     let setup = read_setup_state(config_path);
     let rf = crate::rf_status::get();
@@ -568,6 +633,86 @@ location_area = 1
         let p = std::env::temp_dir().join(format!("fs-lang-test-{n}.toml"));
         fs::write(&p, text).unwrap();
         p
+    }
+
+    /// The wizard's "Brew server" step: one Brew login, and with the switch the telemetry and
+    /// the control link follow what that server says at the login. No receiver is written.
+    #[test]
+    fn wizard_brew_step_writes_the_login_and_the_automatic_links() {
+        let login = |password: &str| serde_json::json!({"host": "brew.example.org", "port": 443, "tls": true, "username": 2321001, "password": password});
+        let text = station_brew_config(CONFIG, &serde_json::json!({"brew": login("secret"), "automatic_links": true})).unwrap();
+        let raw: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(raw["brew"]["host"].as_str(), Some("brew.example.org"));
+        assert_eq!(raw["brew"]["username"].as_integer(), Some(2321001));
+        for key in ["telemetry", "command"] {
+            let section = raw[key].as_table().unwrap();
+            assert_eq!(section.get("automatic").and_then(|v| v.as_bool()), Some(true), "{key}");
+            assert!(!section.contains_key("host") && !section.contains_key("password"), "{key}: no receiver of its own");
+        }
+        assert!(raw["command"].get("fleet_control").is_none(), "Fleet Control is switched on later, by hand or once all three are connected");
+        let cfg = tetra_config::bluestation::from_toml_str(&text).unwrap();
+        assert!(cfg.telemetry.as_ref().is_some_and(|t| t.automatic) && cfg.control.as_ref().is_some_and(|c| c.automatic));
+
+        // What the step shows when it is opened again: the login without its password.
+        let p = temp_config(&text);
+        let shown = brew_step_json(p.to_str().unwrap());
+        assert_eq!(shown["brew"]["host"], "brew.example.org");
+        assert_eq!(shown["brew"]["username"], 2321001);
+        assert_eq!(shown["brew"]["password_set"], true);
+        assert!(!shown.to_string().contains("secret"));
+        assert_eq!((shown["automatic_links"].as_bool(), shown["networks"].as_bool()), (Some(true), Some(false)));
+        let _ = fs::remove_file(&p);
+        let p = temp_config(CONFIG);
+        let shown = brew_step_json(p.to_str().unwrap());
+        assert!(shown["brew"].is_null() && shown["automatic_links"] == false);
+        let _ = fs::remove_file(&p);
+
+        // Without the switch only the Brew login is written.
+        let text = station_brew_config(CONFIG, &serde_json::json!({"brew": login("secret"), "automatic_links": false})).unwrap();
+        let raw: toml::Table = toml::from_str(&text).unwrap();
+        assert!(raw.contains_key("brew") && !raw.contains_key("telemetry") && !raw.contains_key("command"));
+
+        // Saved manual links stay on file; the same login again needs no password, another one does.
+        let manual = format!("{text}\n[telemetry]\nhost = \"tm.example.org\"\nport = 9001\nuse_tls = true\n");
+        let again = station_brew_config(&manual, &serde_json::json!({"brew": login(""), "automatic_links": true})).unwrap();
+        let raw: toml::Table = toml::from_str(&again).unwrap();
+        assert_eq!(raw["brew"]["password"].as_str(), Some("secret"));
+        assert_eq!(raw["telemetry"]["host"].as_str(), Some("tm.example.org"));
+        assert_eq!(raw["telemetry"]["automatic"].as_bool(), Some(true));
+        let mut other = login("");
+        other["host"] = "other.example.org".into();
+        assert!(station_brew_config(&manual, &serde_json::json!({"brew": other, "automatic_links": true})).is_err());
+
+        // The automatic links exist only over TLS, and only for a classic single-network station.
+        let mut clear = login("secret");
+        clear["tls"] = false.into();
+        let err = station_brew_config(CONFIG, &serde_json::json!({"brew": clear, "automatic_links": true})).unwrap_err();
+        assert!(err.contains("TLS"), "{err}");
+        assert!(station_brew_config(CONFIG, &serde_json::json!({"brew": clear, "automatic_links": false})).is_ok());
+        assert!(station_brew_config(CONFIG, &serde_json::json!({"automatic_links": true})).is_err());
+        let several = format!("network = \"home\"\n{CONFIG}\n[networks.home]\n[networks.tp]\nmcc = 901\nmnc = 1638\nvia = \"home\"\n");
+        let err = station_brew_config(&several, &serde_json::json!({"brew": login("secret"), "automatic_links": true})).unwrap_err();
+        assert!(err.contains("Infrastructure"), "{err}");
+    }
+
+    /// A new station starts with telemetry and control on Automatic: the installer adds both
+    /// sections to the first config. On their own they connect nowhere and switch nothing on.
+    #[test]
+    fn a_new_station_starts_with_automatic_links_that_connect_nowhere_by_themselves() {
+        let installer = include_str!("../../../../contrib/install/install-bost.sh");
+        assert!(installer.contains(r#"for link in ("telemetry", "command"):"#));
+        assert!(installer.contains(r#"text = text.rstrip() + "\n\n[%s]\nautomatic = true\n" % link"#));
+        assert_eq!(installer.matches("[telemetry]\nautomatic = true\n\n[command]\nautomatic = true\n").count(), 1, "the fallback config too");
+        let example = include_str!("../../../../example_config/config.toml");
+        let first = format!("{example}\n\n[telemetry]\nautomatic = true\n\n[command]\nautomatic = true\n");
+        let cfg = tetra_config::bluestation::from_toml_str(&first).unwrap();
+        assert!(cfg.telemetry.is_none() && cfg.control.is_none(), "no Brew login: no link");
+        // With the wizard's Brew login both follow that server; Fleet Control is still off.
+        let login = serde_json::json!({"host": "brew.example.org", "port": 443, "tls": true, "username": 2321001, "password": "secret"});
+        let text = station_brew_config(&first, &serde_json::json!({"brew": login, "automatic_links": false})).unwrap();
+        let cfg = tetra_config::bluestation::from_toml_str(&text).unwrap();
+        assert!(cfg.telemetry.as_ref().is_some_and(|t| t.automatic && !t.has_receiver()));
+        assert!(cfg.control.as_ref().is_some_and(|c| c.automatic && !c.fleet_control));
     }
 
     #[test]

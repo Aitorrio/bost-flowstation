@@ -29,7 +29,11 @@ fn command_state(table: &Table) -> &'static str {
 /// `/api/roaming`). `offered`: the Brew link or the control channel offers it; the switch is shown
 /// only then. `enabled`: the switch as the running station has it. `command`: `on`, `off`
 /// (`enabled = false`) or `missing`. `brew_login` pre-fills the user field of the dialog (the
-/// manual server address comes only from saved manual settings). The automatic preview contains no secrets.
+/// manual server address comes only from saved manual settings). `links`: the automatic mode of
+/// the telemetry and the control link (see [`crate::auto_link::status_json`]); `automatic_target`
+/// is the Brew login the automatic control link belongs to, `null` when the station has none
+/// (`available`: the Brew server gave this login a control address and it was not refused). No
+/// secrets in either.
 pub fn status_json(table: &Table, cfg: &StackConfig, shared: Option<&SharedConfig>) -> JsonValue {
     let (fc, brew_offered) = match shared {
         Some(s) => {
@@ -39,12 +43,9 @@ pub fn status_json(table: &Table, cfg: &StackConfig, shared: Option<&SharedConfi
         None => (Default::default(), false),
     };
     let configured = table.get("command").and_then(|v| v.as_table()).and_then(|t| t.get("fleet_control")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let links = crate::auto_link::status_json(table, cfg, shared);
     let target = CfgControl::from_primary_brew(cfg, false).map(|c| {
-        let available = shared.is_some_and(|s| {
-            let st = s.state_read();
-            st.brew_link_up && c.matches_brew_peer(st.brew_fleet_peer.as_ref())
-        });
-        json!({"host": c.host, "port": c.port, "use_tls": true, "available": available})
+        json!({"host": c.host, "port": c.port, "use_tls": true, "available": links["control"]["state"] == "address", "url": links["control"]["url"]})
     });
     let automatic = table.get("command").and_then(|t| t.get("automatic")).and_then(|v| v.as_bool()).unwrap_or(false);
     // Both connections must offer fleet-control. A successful Brew connection alone
@@ -60,6 +61,7 @@ pub fn status_json(table: &Table, cfg: &StackConfig, shared: Option<&SharedConfi
         "connected": fc.connected,
         "command": command_state(table),
         "automatic_target": target,
+        "links": links,
         "brew_login": cfg.brew.as_ref().and_then(|b| b.username.clone()),
         "maintenance": banner_maintenance(fc.enabled && shared.is_some(), crate::net_control::fleet::maintenance(), std::time::Instant::now()),
         "live_update": crate::net_dashboard::ota_remote::live_running().map(|p| json!({"stage": p.stage.as_str(), "percent": p.percent})),
@@ -106,7 +108,8 @@ pub enum FleetChange {
 
 /// POST /api/fleet-control: `command: {automatic: true}` selects the primary Brew peer.
 /// For manual setup: `{"enabled": bool, "command": {host, port, use_tls, username,
-/// password}?}`. An empty password may use Brew only for the same TLS login.
+/// password}?}`. An empty password there takes the Brew password (never sent to the browser),
+/// as Brew and control logins are kept the same.
 pub fn apply(original: &str, body: &JsonValue) -> Result<FleetChange, String> {
     let obj = body.as_object().ok_or_else(|| "body must be a JSON object".to_string())?;
     let enabled = obj.get("enabled").and_then(|v| v.as_bool()).ok_or_else(|| "enabled must be true or false".to_string())?;
@@ -137,18 +140,10 @@ pub fn apply(original: &str, body: &JsonValue) -> Result<FleetChange, String> {
                 .is_some_and(|p| !p.is_empty());
             let user = cmd.get("username").and_then(|v| v.as_str()).is_some_and(|u| !u.trim().is_empty());
             if user && !typed && !stored {
-                // Resolve the password and its destination from the same configuration snapshot.
-                // Never send a Brew password to another address, a custom trust root or plain WS.
+                // The password of the primary Brew login, from the same configuration snapshot.
                 let cfg = parsing::from_toml_str(original).map_err(|e| format!("config does not parse: {e}"))?;
-                let login = CfgControl::from_primary_brew(&cfg, false).filter(|c| {
-                    cmd.get("host").and_then(|v| v.as_str()) == Some(c.host.as_str())
-                        && cmd.get("port").and_then(|v| v.as_u64()) == Some(u64::from(c.port))
-                        && cmd.get("use_tls").and_then(|v| v.as_bool()) == Some(true)
-                        && !cmd.contains_key("ca_cert")
-                        && table.get("command").and_then(|t| t.get("ca_cert")).is_none()
-                }).and_then(|c| c.credentials);
-                let (_, password) = login.filter(|(u, _)| cmd.get("username").and_then(|v| v.as_str()) == Some(u.as_str()))
-                    .ok_or("command.password: enter a password for this manual destination")?;
+                let password = cfg.brew.as_ref().and_then(|b| b.password.as_ref()).filter(|p| !p.as_ref().is_empty())
+                    .ok_or("command.password: no Brew password to take over, please type one")?;
                 cmd.insert("password".into(), json!(password.as_ref()));
             }
             crate::net_dashboard::roaming::apply_link_section(&mut table, "command", &JsonValue::Object(cmd))?;
@@ -212,8 +207,9 @@ mod tests {
     }
 
     #[test]
-    fn dialog_reuses_brew_password_only_for_the_same_tls_login() {
-        let base = format!("{BASE}\n[brew]\nhost = \"fleet.example.org\"\nport = 443\ntls = true\nusername = 1000001\npassword = \"brewpw\"\n");
+    fn dialog_writes_the_channel_and_takes_the_brew_password() {
+        let base = format!("{BASE}\n[brew]\nhost = \"brew.example.org\"\nport = 9000\ntls = false\nusername = 1000001\npassword = \"brewpw\"\n");
+        // The control server is typed by hand: its address need not be the Brew server's.
         let body = json!({"enabled": true, "command": {"host": "fleet.example.org", "port": 443, "use_tls": true, "username": "1000001", "password": ""}});
         let (t, enabled, restart) = written(apply(&base, &body).unwrap());
         assert!(enabled && restart);
@@ -225,6 +221,7 @@ mod tests {
         assert_eq!(c["password"].as_str(), Some("brewpw"));
         assert_eq!(c["fleet_control"].as_bool(), Some(true));
         assert!(c.get("enabled").is_none(), "the channel is switched on");
+        assert!(c.get("automatic").is_none(), "a typed server is a manual channel");
         // A typed password wins; no Brew password and none typed is refused.
         let mut typed = body.clone();
         typed["command"]["password"] = json!("own");
@@ -232,15 +229,16 @@ mod tests {
         assert_eq!(t["command"]["password"].as_str(), Some("own"));
         assert!(apply(BASE, &body).is_err());
         assert!(apply(&base, &json!({"enabled":false, "command":body["command"]})).is_err());
+        // A saved password stays with its destination: it is kept for the same one and has to
+        // be typed again for another one.
         let saved = toml::to_string(&t).unwrap();
-        for (key, value) in [("host", json!("other.example")), ("port", json!(8443)), ("use_tls", json!(false)), ("username", json!("other")), ("ca_cert", json!("/other.der"))] {
-            let mut other = body.clone();
-            other["command"][key] = value;
-            assert!(apply(&base, &other).is_err());
-            assert!(apply(&saved, &other).is_err());
-        }
         let (kept, ..) = written(apply(&saved, &body).unwrap());
         assert_eq!(kept["command"]["password"].as_str(), Some("own"));
+        for (key, value) in [("host", json!("other.example")), ("port", json!(8443)), ("use_tls", json!(false)), ("username", json!("other"))] {
+            let mut other = body.clone();
+            other["command"][key] = value;
+            assert!(apply(&saved, &other).is_err(), "{key}");
+        }
         // The server address is required.
         let mut nohost = body.clone();
         nohost["command"]["host"] = json!("");
@@ -262,11 +260,10 @@ mod tests {
         assert_eq!(s["automatic_target"]["port"], 8443);
         assert!(!s.to_string().contains("secret"));
         let live = SharedConfig::from_parts(cfg, None);
-        {
-            let mut st = live.state_write();
-            st.brew_link_up = true;
-            st.brew_fleet_peer = Some(("one.example".into(), 8443, "1000001".into()));
-        }
+        // Nothing from the Brew server yet: the switch is on, the link waits.
+        let s = status_json(&table, &live.config(), Some(&live));
+        assert_eq!((&s["automatic_target"]["available"], &s["suspended"], &s["links"]["control"]["state"]), (&json!(false), &json!(true), &json!("waiting")));
+        live.state_write().link_announce.replace(Some(("one.example".into(), 8443, "1000001".into())), true, None, Some("wss://ctl.one.example:9001/"));
         for (connected, offered, suspended) in [(false, true, true), (true, false, true), (true, true, false)] {
             {
                 let mut st = live.state_write();
@@ -275,6 +272,7 @@ mod tests {
             }
             let s = status_json(&table, &live.config(), Some(&live));
             assert_eq!(s["automatic_target"]["available"], true);
+            assert_eq!(s["automatic_target"]["url"], "wss://ctl.one.example:9001/");
             assert_eq!(s["suspended"], suspended);
         }
         let suspended = text.replace("tls = true", "tls = false");

@@ -728,6 +728,14 @@ pub struct FleetControlState {
     pub auth_failed: bool,
 }
 
+/// What a link worker reports about its connection, for the dashboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoLinkReport {
+    pub connected: bool,
+    /// The address the Brew server gave answered the Brew login with HTTP 401.
+    pub refused: bool,
+}
+
 /// Mutable, stack-editable state (mutex-protected).
 #[derive(Debug, Clone)]
 pub struct StackState {
@@ -739,10 +747,16 @@ pub struct StackState {
     /// Brew extensions (`X-Brew-Extensions`) the server offered on the last connect, for the
     /// dashboard's Roaming page.
     pub brew_server_extensions: Vec<String>,
-    /// Address and login of the live TLS Brew peer offering Fleet Control. No password.
-    pub brew_fleet_peer: Option<(String, u16, String)>,
     /// Fleet Control: the local switch and what the control channel reports.
     pub fleet_control: FleetControlState,
+    /// What the Brew server said at the last login about the telemetry and the control link
+    /// (`link-announce`). Kept while Brew is down: the links follow the next login.
+    pub link_announce: super::LinkAnnounce,
+    /// The automatic telemetry link: connected now, and refused (HTTP 401) by the address the
+    /// Brew server gave. For the dashboard.
+    pub telemetry_link: AutoLinkReport,
+    /// The same for the control link.
+    pub control_link: AutoLinkReport,
     /// The Brew server's cell directory as last received (`None` until one arrives on this
     /// connection, or when the server does not offer `cell-directory`).
     pub brew_cell_directory: Option<Vec<BrewDirectoryCell>>,
@@ -1014,8 +1028,10 @@ impl Default for StackState {
             network_connected: false,
             brew_link_up: false,
             brew_server_extensions: Vec::new(),
-            brew_fleet_peer: None,
             fleet_control: FleetControlState::default(),
+            link_announce: Default::default(),
+            telemetry_link: Default::default(),
+            control_link: Default::default(),
             brew_cell_directory: None,
             brew_group_access: BTreeMap::new(),
             brew_managed_groups: None,

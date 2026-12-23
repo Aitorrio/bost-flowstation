@@ -55,6 +55,9 @@ pub use sec_telemetry::*;
 pub mod sec_control;
 pub use sec_control::*;
 
+pub mod link_announce;
+pub use link_announce::*;
+
 pub mod sec_security;
 pub use sec_security::*;
 

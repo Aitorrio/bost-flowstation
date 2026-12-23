@@ -1,5 +1,5 @@
-//! Fleet Control (`metrics-v1`): the station reports its load and temperatures every five seconds
-//! for the server's graphs and alarms (Fleet Control phase 7).
+//! Fleet Control (`metrics-v1`): the station reports its load and temperatures to the server once a
+//! minute, for the server's graphs and alarms (Fleet Control phase 7).
 //!
 //! [`ControlResponse::FleetMetrics`] carries the CPU load averaged over the last interval, the CPU
 //! temperature, per cell the RF state and the SDR temperature, the registered radios, the calls in
@@ -17,10 +17,19 @@ use super::commands::{CellMetrics, ControlResponse};
 /// Capability: the station sends [`ControlResponse::FleetMetrics`].
 pub const CAP_METRICS: &str = "metrics-v1";
 
-/// How often the station sends its metrics.
-pub const METRICS_INTERVAL: Duration = Duration::from_secs(5);
+/// Capability: the server may set how often the station reports
+/// ([`super::commands::ControlCommand::SetMetricsInterval`]).
+pub const CAP_METRICS_INTERVAL: &str = "metrics-interval-v1";
 
-/// Keep sensor discovery at its original cadence, even on hosts without a sensor.
+/// How often the station sends its metrics unless the server asks for a shorter interval. Also
+/// the longest interval the server may ask for.
+pub const METRICS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The shortest interval the server may ask for.
+pub const MIN_METRICS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The temperature sensor is looked up at most this often, even on hosts without one; between
+/// two lookups a report reads the cached path.
 const SENSOR_DISCOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The first report after a connect or after the switch went on comes this much later (it needs a
@@ -306,7 +315,7 @@ mod tests {
             "ok",
         );
         let json = serde_json::to_value(&r).unwrap();
-        assert_eq!(json["FleetMetrics"]["interval_secs"], 5);
+        assert_eq!(json["FleetMetrics"]["interval_secs"], 60);
         assert_eq!(json["FleetMetrics"]["cpu_pct"], 12.5);
         assert_eq!(json["FleetMetrics"]["cells"][0]["sdr_temp_c"], 41.0);
         assert_eq!(json["FleetMetrics"]["radios"], 3);

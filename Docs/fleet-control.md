@@ -52,14 +52,30 @@ to close the channel and revoke Fleet Control.
 
 ### Automatic
 
-Select **Automatic · Brew Core** to follow the primary network, including
-changes to the selection. This mode uses the host, port and login from
-`[brew]` or the primary `[networks.<name>.brew]`. It requires TLS, system
-trust and a valid Brew login. The station waits for that peer to advertise
-`fleet-control` over Brew before opening a second WebSocket to the same
-endpoint. It closes the channel if Brew disconnects or either connection
-lacks that extension. A new compatible primary Core inherits the same Fleet
-Control permission. Revoke it before selecting a Core you do not trust.
+Select **Automatic · Brew server** to let the primary Brew server say where
+the control channel is. A Brew server that offers `link-announce` answers the
+station's Brew login with the address of its control channel (and of its
+telemetry channel, see [`native-telemetry.md`](native-telemetry.md)); the
+station connects there with the same Brew login. Only the Brew server is
+entered on the station, and no address is built in.
+
+- It needs a primary Brew login (`[brew]` or the primary
+  `[networks.<name>.brew]`) over TLS with a user and a password. The announced
+  address is always `wss://`, checked against the system's certificates.
+- The station follows only what the server said at its **current** Brew login
+  (same host, port and user). Every Brew login replaces it; a change of the
+  primary network or of its login starts again from nothing.
+- **Not released**: the server answered that this login may not use the
+  channel. The station does not connect and asks again at the next Brew login
+  (a reconnect or a restart). The same holds when the announced address
+  refuses the login with HTTP 401.
+- **No address**: the server said nothing about the channel (an older server,
+  TetraPack, Brandmeister). Nothing connects; choose Manual and enter the
+  server.
+- An established control channel stays up while the Brew link is down.
+
+The Infrastructure page shows the announced address, the Brew user and which
+of these cases applies. Fleet Control stays a separate switch.
 
 ```toml
 [command]
@@ -69,12 +85,19 @@ fleet_control = true
 
 No Brew credentials are copied to this section or returned to the dashboard.
 Saved manual values stay in the file and are ignored while automatic mode is
-selected. An unavailable Core suspends the channel until it becomes available.
+selected.
+
+A new installation starts with `automatic = true` for `[command]` and
+`[telemetry]` (written by the installer) and Fleet Control off. The setup
+wizard's step "Brew server: simple set-up" takes the Brew login, sets both
+links to automatic and shows what connected; with its Fleet Control switch set
+it turns Fleet Control on once Brew, telemetry and control are all connected.
+Existing stations keep their settings.
 
 Selecting a saved Brew profile uses that profile's own login. When editing a
 profile or a network, re-enter its password if the host, port, TLS setting
 or username changes. This also applies before automatic mode is turned on,
-so a hidden password cannot be silently carried over to a different Core.
+so a hidden password cannot be silently carried over to a different server.
 
 ### Manual
 
@@ -101,7 +124,7 @@ Only on a control connection whose HTTP 101 names `fleet-control`:
 - `StationHello {protocol: 1, version, brew_login, mcc, mnc, fleet_control,
   capabilities}` right after connecting and whenever the switch changes (also
   to off, so the server can drop the station from its list and log it).
-  `capabilities` is e.g. `["fleet-v1", "maintenance-v1", "restart-v1", "rf-standby-v1", "metrics-v1", "config-v1", "update-v1", "update-live-v1"]` while the switch is on
+  `capabilities` is e.g. `["fleet-v1", "maintenance-v1", "restart-v1", "rf-standby-v1", "metrics-v1", "metrics-interval-v1", "config-v1", "update-v1", "update-live-v1"]` while the switch is on
   (`update-v1` only while the dashboard runs, because the OTA lives there),
   empty while off. A hello is sent again when `update-v1` appears later.
 - `CommandResult {handle, ok, code, message}` for every Fleet Control command.
@@ -297,12 +320,24 @@ server still requires a cell for every network.
 ## Metrics (`metrics-v1`, phase 7)
 
 While the server offers `fleet-control` and the operator has enabled it, the
-control worker sends a report every 5 s. The first report follows 5 s after
+control worker sends a report every 60 s. The first report follows 5 s after
 connection or activation. A delayed worker skips missed reports. Servers
-should use `interval_secs` because older stations report every 60 s.
+should read `interval_secs` from the report rather than assume a cadence.
+
+The server may set another interval (`metrics-interval-v1`):
 
 ```json
-{"FleetMetrics": {"interval_secs": 5, "cpu_pct": 17.4, "cpu_temp_c": 52.1,
+{"SetMetricsInterval": {"handle": 7, "secs": 15}}
+```
+
+`secs` is 5 to 60; the answer is a `CommandResult` (`ok`, `bad_value` for a
+value outside that range, `fleet_control_off`). The interval holds for this
+control connection only: after a reconnect the station reports every 60 s
+again until the server sets it anew. `interval_secs` in each report is the
+interval in use.
+
+```json
+{"FleetMetrics": {"interval_secs": 60, "cpu_pct": 17.4, "cpu_temp_c": 52.1,
   "cells": [{"cell": 0, "rf": "online", "sdr_temp_c": 44.3},
             {"cell": 1, "rf": "error", "sdr_temp_c": null, "detail": "SoapySDR: no device found"}],
   "radios": 3, "calls": 1, "health": "ok"}}
