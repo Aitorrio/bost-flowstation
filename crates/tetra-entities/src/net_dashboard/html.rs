@@ -1289,6 +1289,11 @@ input[type="radio"]{accent-color:var(--accent);}
 #page-packetdata .help-text{padding:12px 18px;margin:0;}
 @media(max-width:700px){#page-packetdata .stat-grid{grid-template-columns:1fr 1fr;}}
 #page-packetdata.one-cell .pd-cell{display:none;}
+#page-packetdata .sw-row{padding-left:18px;padding-right:18px;}
+#page-packetdata .pd-url{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;padding:12px 18px 0;}
+#page-packetdata .pd-url label{flex:0 1 252px;}
+#page-packetdata .pd-url input{flex:1 1 260px;min-width:0;}
+#page-packetdata #pd-page-msg:not(:empty){padding:0 18px 12px;}
 #page-asterisk .sw-row{padding-left:0;padding-right:0;}
 #page-asterisk .h-form.wide{gap:18px;}
 #page-asterisk .help-text{margin-top:6px;}
@@ -6672,6 +6677,25 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
         </div>
       </div>
       <div class="card">
+        <div class="card-head">
+          <div class="card-title" data-i18n="pd_page">Page on the radio</div>
+          <div class="card-actions"><button class="btn btn-primary" id="pd-page-save" onclick="pdSavePage()"><span class="btn-icon" data-icon="save"></span><span data-i18n="save">Save</span></button></div>
+        </div>
+        <div class="card-body">
+          <label class="sw-row">
+            <span class="sw-text"><span data-i18n="pd_custom">Show a web page of your choice instead of the status page</span></span>
+            <span class="sw"><input type="checkbox" id="pd-custom" onchange="pdPageEdited()"><i></i></span>
+          </label>
+          <div class="pd-url">
+            <label for="pd-url" data-i18n="pd_url">Address of the web page</label>
+            <input type="url" id="pd-url" class="form-input" maxlength="300" placeholder="https://example.org/" autocomplete="off" autocapitalize="off" spellcheck="false" oninput="pdPageEdited()">
+          </div>
+          <div class="help-text" data-i18n="pd_page_help"></div>
+          <div class="info-grid"><div class="info-row"><div class="info-key" data-i18n="pd_loaded">Last loaded</div><div class="info-val" id="pd-loaded">—</div></div></div>
+          <div class="config-msg" id="pd-page-msg" role="status"></div>
+        </div>
+      </div>
+      <div class="card">
         <div class="card-head"><div class="card-title" data-i18n="pd_radios">Radios with packet data</div></div>
         <div class="card-body">
           <div class="table-wrap">
@@ -8743,6 +8767,14 @@ const LANGS={
     active_calls:'Active Calls',circuits:'circuits in use',
     registered_terminals:'Registered Radios',
     packetdata:'WAP/Packet data',
+    pd_page:'Page on the radio',
+    pd_custom:'Show a web page of your choice instead of the status page',
+    pd_url:'Address of the web page',
+    pd_page_help:'The station loads the page over its own internet connection and passes on text and links, in small parts. The address in the radio stays the same. Radios reach only this web site, no pictures, scripts or logins. The status page stays available under /status.wml.',
+    pd_loaded:'Last loaded',
+    pd_url_bad:'This is not a usable web address. It begins with http:// or https:// and has no user name in it.',
+    pd_url_missing:'Enter the address of the web page.',
+    pd_page_saved:'Saved. It applies from the next request on.',
     pd_service:'WAP gateway',
     pd_channel:'Packet channel',
     pd_channel_sub:'Radios on timeslot {ts}',
@@ -9930,6 +9962,14 @@ const LANGS={
     rf_cal_bad_addr:'Eine Hex-Adresse eintragen (z. B. 0c).',
     rf_cal_bad_val:'Einen Hex-Wert eintragen (z. B. 3f).',
     packetdata:'WAP/Paketdaten',
+    pd_page:'Seite am Funkgerät',
+    pd_custom:'Eigene Webseite statt der Statusseite zeigen',
+    pd_url:'Adresse der Webseite',
+    pd_page_help:'Die Station holt die Seite über ihre eigene Internetverbindung und gibt Text und Links in kleinen Teilen weiter. Die Adresse im Funkgerät bleibt gleich. Erreichbar ist nur diese Website, ohne Bilder, Skripte und Anmeldungen. Die Statusseite bleibt unter /status.wml verfügbar.',
+    pd_loaded:'Zuletzt geladen',
+    pd_url_bad:'Das ist keine brauchbare Webadresse. Sie beginnt mit http:// oder https:// und enthält keinen Benutzernamen.',
+    pd_url_missing:'Bitte die Adresse der Webseite eintragen.',
+    pd_page_saved:'Gespeichert. Gilt ab der nächsten Anfrage.',
     pd_service:'WAP-Gateway',
     pd_channel:'Paketdatenkanal',
     pd_channel_sub:'Funkgeräte auf Zeitschlitz {ts}',
@@ -10776,6 +10816,14 @@ const LANGS={
     fleet_off_title:'¿Desactivar el control de flota?',fleet_off_body1:'Se desactiva el control de flota. La gestión remota de esta estación base desde el servidor Brew (actualizaciones, reinicio, mantenimiento, cambios de configuración) queda desactivada hasta que se vuelva a activar aquí.',fleet_off_body2:'¿Seguro? Se avisa al administrador del sistema y a los gestores de flota (entrada en el registro de cambios del servidor Brew).',fleet_off_understood:'Lo he entendido',fleet_off_yes:'Sí, desactivar',cmd_off_title:'¿Desactivar el comando / control remoto?',cmd_off_body1:'Al guardar se desactiva el canal de control hacia el servidor. Los comandos remotos (kick, DGNA, SDS, reinicio) y el control de flota, la gestión remota de esta estación base, dejan de funcionar hasta que se vuelva a activar aquí.',cmd_off_body2:'¿Seguro? Se avisa al administrador del sistema y a los gestores de flota: primero se desactiva el control de flota, y el servidor Brew lo anota en su registro de cambios.',roam_n_mm_hint:'Vacío = la red de esta celda ({mm})',
     "ui_language":"Idioma",
     packetdata:'WAP/Datos por paquetes',
+    pd_page:'Página en el terminal',
+    pd_custom:'Mostrar una página web propia en lugar de la página de estado',
+    pd_url:'Dirección de la página web',
+    pd_page_help:'La estación carga la página por su propia conexión a internet y entrega texto y enlaces en partes pequeñas. La dirección en el terminal no cambia. Solo se llega a este sitio web, sin imágenes, scripts ni inicios de sesión. La página de estado sigue disponible en /status.wml.',
+    pd_loaded:'Última carga',
+    pd_url_bad:'No es una dirección web válida. Empieza por http:// o https:// y no contiene nombre de usuario.',
+    pd_url_missing:'Introduzca la dirección de la página web.',
+    pd_page_saved:'Guardado. Vale desde la próxima petición.',
     pd_service:'Pasarela WAP',
     pd_channel:'Canal de paquetes',
     pd_channel_sub:'Radios en la ranura {ts}',
@@ -13049,6 +13097,14 @@ const LANGS={
     "rf_cal_bad_addr": "Introduza um endereço hexadecimal (por exemplo, 0c).",
     "rf_cal_bad_val": "Introduza um valor hexadecimal (por exemplo, 3f).",
     "packetdata": "WAP/Dados por pacotes",
+    "pd_page": "Página no terminal",
+    "pd_custom": "Mostrar uma página web própria em vez da página de estado",
+    "pd_url": "Endereço da página web",
+    "pd_page_help": "A estação carrega a página pela sua própria ligação à internet e entrega texto e ligações em partes pequenas. O endereço no terminal não muda. Só este site fica acessível, sem imagens, scripts nem inícios de sessão. A página de estado continua disponível em /status.wml.",
+    "pd_loaded": "Último carregamento",
+    "pd_url_bad": "Não é um endereço web válido. Começa por http:// ou https:// e não contém nome de utilizador.",
+    "pd_url_missing": "Introduza o endereço da página web.",
+    "pd_page_saved": "Guardado. Vale a partir do próximo pedido.",
     "pd_service": "Gateway WAP",
     "pd_channel": "Canal de pacotes",
     "pd_channel_sub": "Rádios no timeslot {ts}",
@@ -15004,6 +15060,14 @@ const LANGS={
     "rf_cal_bad_addr": "Saisissez une adresse hexadécimale (par exemple 0c).",
     "rf_cal_bad_val": "Saisissez une valeur hexadécimale (par exemple 3f).",
     "packetdata": "WAP/Données par paquets",
+    "pd_page": "Page sur le terminal",
+    "pd_custom": "Afficher une page web de votre choix au lieu de la page d’état",
+    "pd_url": "Adresse de la page web",
+    "pd_page_help": "La station charge la page par sa propre connexion internet et transmet le texte et les liens en petites parties. L’adresse dans le terminal ne change pas. Seul ce site est accessible, sans images, scripts ni connexions. La page d’état reste disponible sous /status.wml.",
+    "pd_loaded": "Dernier chargement",
+    "pd_url_bad": "Ce n’est pas une adresse web utilisable. Elle commence par http:// ou https:// et ne contient pas de nom d’utilisateur.",
+    "pd_url_missing": "Saisissez l’adresse de la page web.",
+    "pd_page_saved": "Enregistré. Valable dès la prochaine requête.",
     "pd_service": "Passerelle WAP",
     "pd_channel": "Canal de paquets",
     "pd_channel_sub": "Radios sur le timeslot {ts}",
@@ -23335,6 +23399,24 @@ async function loadPacketData(){
   clearTimeout(pdTimer);
   pdTimer=setTimeout(loadPacketData,3000);
 }
+// What is typed but not saved stays while the page refreshes itself
+let pdPageDirty=false;
+function pdPageEdited(){pdPageDirty=true;document.getElementById('pd-page-msg').textContent='';}
+async function pdSavePage(){
+  const el=id=>document.getElementById(id),msg=el('pd-page-msg'),btn=el('pd-page-save');
+  const custom=el('pd-custom').checked,url=el('pd-url').value.trim();
+  const say=(text,ok)=>{msg.textContent=text;msg.style.color=ok?'var(--accent)':'var(--danger)';};
+  if(custom&&!url){say(t('pd_url_missing'),false);return;}
+  btn.disabled=true;
+  try{
+    const r=await fetch('/api/wap-page',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({custom,url})});
+    if(!r.ok)throw new Error(r.status===400?t('pd_url_bad'):await r.text());
+    pdPageDirty=false;
+    say(t('pd_page_saved'),true);
+    await loadPacketData();
+  }catch(e){say(e.message||t('pd_failed'),false);}
+  btn.disabled=false;
+}
 function pdAgo(s){
   return t('pd_ago',{v:s<60?s+' s':s<3600?Math.floor(s/60)+' min':Math.floor(s/3600)+' h'});
 }
@@ -23368,6 +23450,12 @@ function renderPacketData(){
   set('messages',t('pd_messages_val',{rx:n.transfers_received,ok:n.transfers_confirmed,fail:n.transfers_failed}));
   set('segments',t('pd_segments_val',{rx:n.segments_received,rx2:n.segments_received_again,tx:n.segments_sent,tx2:n.segments_sent_again}));
   set('fcs',n.fcs_errors);
+  if(!pdPageDirty){
+    document.getElementById('pd-custom').checked=d.page.custom;
+    document.getElementById('pd-url').value=d.page.url;
+  }
+  const w=d.last_web_page;
+  set('loaded',w?(w.error||'OK')+', '+pdAgo(w.idle_secs):'—');
   set('help',on.length?t('pd_setup_help'):t('pd_off_help'));
   document.getElementById('pd-setup').style.display=on.length?'':'none';
   set('address',each(c=>c.address));
@@ -27786,10 +27874,11 @@ mod tests {
         let (_, page) = H.split_once(r#"<div class="page" id="page-packetdata">"#).unwrap();
         let (page, _) = page.split_once(r#"<div class="page" "#).unwrap();
         assert_eq!(page.matches(r#"class="stat-card"#).count(), 4);
-        assert!(!page.contains("<button"), "it shows, it does not test");
+        assert_eq!(page.matches("<button").count(), 1, "saves what the radio shows, no test buttons");
+        assert!(H.contains("if(!pdPageDirty){"), "the refresh leaves alone what is being typed");
         let (_, render) = H.split_once("function renderPacketData(){").unwrap();
         let (render, _) = render.split_once("async function loadSdrs(){").unwrap();
-        for id in ["service", "service-sub", "channel", "channel-sub", "links", "answers", "last", "messages", "segments", "fcs", "help", "address", "port", "home"] {
+        for id in ["service", "service-sub", "channel", "channel-sub", "links", "answers", "last", "messages", "segments", "fcs", "help", "address", "port", "home", "loaded"] {
             assert!(page.contains(&format!(r#"id="pd-{id}""#)) && render.contains(&format!("set('{id}'")), "{id}");
         }
         let en = lang_table("en");

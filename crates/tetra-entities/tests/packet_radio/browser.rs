@@ -28,6 +28,8 @@ pub struct Browser {
     /// WTP ACKs to send
     acks: Vec<u16>,
     pages_wanted: usize,
+    /// What it asks the gateway for
+    pub path: String,
     pub pages: Vec<Vec<u8>>,
     /// How often the user has read "Server not responding" and has tried again
     pub failures: u32,
@@ -43,6 +45,7 @@ impl Browser {
             repeats: 0,
             acks: Vec::new(),
             pages_wanted,
+            path: "/status.xhtml".to_string(),
             pages: Vec::new(),
             failures: 0,
         }
@@ -92,9 +95,8 @@ impl Browser {
             // WSP Connect: version 1.0, capabilities Client-SDU and Server-SDU of 1 400 octets
             Step::Connect => payload.extend([0x01, 0x10, 0x08, 0x00, 0x03, 0x80, 0x8a, 0x78, 0x03, 0x81, 0x8a, 0x78]),
             _ => {
-                let path = b"/status.xhtml";
-                payload.extend([0x40, path.len() as u8]);
-                payload.extend(path);
+                payload.extend([0x40, self.path.len() as u8]);
+                payload.extend(self.path.as_bytes());
             }
         }
         Some(self.datagram(&payload))

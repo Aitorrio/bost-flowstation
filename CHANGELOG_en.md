@@ -33,6 +33,8 @@ Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), whi
 - **Fix: messages that filled a block to the last bits lost their end at the radio,** because the station gave their length one octet too short. This also affected messages other than packet data.
 - **Fix: no more "empty PDU not passed to LLC" warnings** (log and Telegram) when a radio only asks for transmission slots.
 - Tested with simulated radios, not yet confirmed on air.
+- **WAP: a web page of your choice on the radio.** On the page "WAP/Packet data" you can switch from the station's status page to a web page and enter its address. The radio keeps calling the address of the WAP gateway; the station loads the page over its own internet connection and answers with text and links, in small parts with "<<" and ">>". It applies at once, without a restart. In the config: `custom_page` and `custom_url` in `[cell_info.wap_ip]`.
+- **Only that web site is reachable** from the radio, not the rest of the internet or your network. Pictures, scripts and logins do not work. If the page cannot be loaded, the radio shows why, with a link to try again. The status page stays available under `/status.wml`.
 
 ## v0.8.1 — Receive levels in dBm, ETSI TX measurement and settings that stay
 

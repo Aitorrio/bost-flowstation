@@ -1030,6 +1030,12 @@ impl SharedConfig {
         }
     }
 
+    /// What the WAP gateway shows: as set on the dashboard since the start, otherwise as in the config.
+    pub fn effective_wap_page(&self) -> crate::bluestation::CfgWapPage {
+        let changed = self.state_read().wap_page_override.clone();
+        changed.unwrap_or_else(|| self.config().cell.wap_page.clone())
+    }
+
     /// Effective APRS weather settings (`[aprs_wx]`): the dashboard runtime override if present,
     /// otherwise the config file values. Returns an owned [`CfgAprsWx`] so callers don't hold
     /// the state lock.

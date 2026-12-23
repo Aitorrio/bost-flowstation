@@ -4,13 +4,17 @@
 mod common;
 mod packet_radio;
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::ComponentTest;
 use packet_radio::{Browser, Burst, Habits, MCCH, Radio, Rng};
-use tetra_config::bluestation::{CfgWapIp, StackMode};
+use tetra_config::bluestation::{CfgWapIp, CfgWapPage, StackMode};
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BitBuffer, Direction, PhyBlockNum, Sap, TdmaTime, TimeslotOwner};
+use tetra_entities::sndcp::sndcp_bs::Sndcp;
 use tetra_entities::umac::umac_bs::UmacBs;
 use tetra_saps::control::call_control::{CallControl, Circuit, CircuitDlMediaSource};
 use tetra_saps::control::enums::circuit_mode_type::CircuitModeType;
@@ -114,6 +118,7 @@ impl Cell {
         }
 
         self.test.run_stack(Some(1));
+        self.wait_for_web();
         self.now = self.now.add_timeslots(1);
         self.packet_channel_in_use = self
             .test
@@ -157,6 +162,15 @@ impl Cell {
             dest: TetraEntity::Umac,
             msg: SapMsgInner::CmceCallControl(control),
         });
+    }
+
+    /// A web page is being loaded, which takes real time. 1 ms of it is one timeslot then.
+    fn wait_for_web(&mut self) {
+        let sndcp = self.test.router.get_entity(TetraEntity::Sndcp);
+        let sndcp = sndcp.and_then(|sndcp| sndcp.as_any_mut().downcast_mut::<Sndcp>());
+        if sndcp.expect("the station has an SNDCP").is_loading() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn all_pages_arrived(&self) -> bool {
@@ -381,4 +395,77 @@ fn radios_roam_between_ten_stations() {
             !cell.packet_channel_in_use() && cell.radios.iter().all(|radio| radio.timeslot() == MCCH)
         });
     }
+}
+
+/// A web site with two pages, which takes `delay` for an answer. Returns its address.
+fn web_site(delay: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 1024];
+            let length = stream.read(&mut head).unwrap();
+            std::thread::sleep(delay);
+            let body = if head[..length].starts_with(b"GET /wetter ") {
+                "<html><body><h1>Wetter</h1><p>Sonnig, 25 Grad</p></body></html>".to_string()
+            } else {
+                format!("<html><body><h1>Verein</h1><a href=wetter>Wetter</a><p>{}</p></body></html>", "Funk ".repeat(200))
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+/// A radio opens the page of the operator's choice and follows a link in it
+fn open_web_page(delay: Duration, seconds: u32) -> Cell {
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+        custom: true,
+        url: web_site(delay),
+    });
+    cell.radios[0].browser.path = "/".to_string();
+    cell.run_until(seconds, Cell::all_pages_arrived);
+    let page = String::from_utf8(cell.radios[0].browser.pages[0].clone()).unwrap();
+    assert!(page.starts_with("<html><body>Verein<br/><a href=\"/u/") && page.ends_with("</body></html>"), "{page}");
+    assert!(page.contains("1/3 ") && page.len() <= 541, "{page}");
+
+    let link = page.split('"').nth(1).unwrap().to_string();
+    cell.radios[0].browser.path = link;
+    cell.radios[0].browser.open(1);
+    cell.run_until(seconds, Cell::all_pages_arrived);
+    assert_eq!(
+        String::from_utf8_lossy(&cell.radios[0].browser.pages[1]),
+        "<html><body>Wetter<br/>Sonnig, 25 Grad<br/><a href=\"/\">Home</a></body></html>"
+    );
+    assert_eq!(cell.radios[0].browser.failures, 0);
+    cell
+}
+
+#[test]
+fn radio_opens_a_web_page_of_the_operator() {
+    Warnings::none_in(|| {
+        let mut cell = open_web_page(Duration::ZERO, 10);
+        assert_eq!(cell.radios[0].times_on_channel, 1);
+        // The status page is still there
+        cell.radios[0].browser.path = "/status.xhtml".to_string();
+        cell.radios[0].browser.open(1);
+        cell.run_until(10, Cell::all_pages_arrived);
+        assert!(String::from_utf8_lossy(&cell.radios[0].browser.pages[2]).contains("Welcome to FlowStation"));
+    });
+}
+
+/// The answer comes after the station has sent the radio back to common control. The radio gets it when
+/// it repeats its request.
+#[test]
+fn slow_web_page_arrives_with_the_repeated_request() {
+    Warnings::none_in(|| {
+        let cell = open_web_page(Duration::from_millis(1000), 60);
+        assert!(cell.radios[0].times_on_channel > 1);
+    });
 }

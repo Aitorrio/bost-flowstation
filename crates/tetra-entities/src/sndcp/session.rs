@@ -169,6 +169,11 @@ impl Sessions {
         self.by_issi.is_empty()
     }
 
+    /// Whether the MS can be sent data
+    pub fn is_ready(&self, issi: u32) -> bool {
+        self.by_issi.get(&issi).is_some_and(Session::is_ready)
+    }
+
     /// The MSs that have changed since the last call. `None`: now in IDLE state.
     pub fn take_changes(&mut self) -> Vec<(u32, Option<SessionView>)> {
         std::mem::take(&mut self.changed)

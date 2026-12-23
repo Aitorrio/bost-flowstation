@@ -1,4 +1,5 @@
 use super::session::Sessions;
+use super::web_gateway::{self, WebGateway};
 use super::{ip, wap_ip, wap_status};
 use crate::{MessageQueue, TetraEntityTrait, packet_data};
 use tetra_config::bluestation::SharedConfig;
@@ -94,10 +95,33 @@ impl From<&LtpdMleUnitdataInd> for Route {
     }
 }
 
+/// The way back to the browser that has asked for a web page
+struct WebRequest {
+    route: Route,
+    advanced_link: bool,
+    nsapi: u64,
+    /// Address, port and IP identification of the request
+    src: [u8; 4],
+    src_port: u16,
+    ip_id: u16,
+    /// WTP transaction
+    tid: u16,
+    uri: String,
+}
+
+struct Waiting {
+    request: WebRequest,
+    /// The operator's page when it was requested
+    start: reqwest::Url,
+    target: web_gateway::Target,
+}
+
 pub struct Sndcp {
     config: SharedConfig,
     dltime: TdmaTime,
     sessions: Sessions,
+    web: WebGateway,
+    waiting: Vec<Waiting>,
 }
 
 impl Sndcp {
@@ -106,7 +130,14 @@ impl Sndcp {
             config,
             dltime: TdmaTime::default(),
             sessions: Sessions::default(),
+            web: WebGateway::default(),
+            waiting: Vec::new(),
         }
+    }
+
+    /// A radio waits for a web page that is being loaded
+    pub fn is_loading(&self) -> bool {
+        !self.waiting.is_empty()
     }
 
     /// Reply to an SN-ACTIVATE PDP CONTEXT DEMAND with a spec-conformant SN-ACTIVATE PDP CONTEXT
@@ -260,20 +291,78 @@ impl Sndcp {
         packet_data::on_npdu_received(addr.ssi, npdu.len());
 
         let endpoint = self.wap_endpoint();
+        if let Some(start) = self.config.effective_wap_page().active_url().and_then(|url| reqwest::Url::parse(url).ok())
+            && let Some(request) = web_request(&endpoint, &npdu, ind, nsapi)
+        {
+            self.handle_web_request(queue, start, request);
+            return;
+        }
         let snapshot = self.build_snapshot();
         let Some(datagram) = build_wap_response(&endpoint, &npdu, &snapshot) else {
             return; // not UDP, not for the gateway port, a WTP control PDU, or unsupported
         };
-        packet_data::on_npdu_sent(addr.ssi, datagram.len());
+        self.send_datagram(queue, ind.into(), ind.advanced_link, nsapi, &datagram);
+    }
 
+    /// The operator's web page, or one that it links to
+    fn handle_web_request(&mut self, queue: &mut MessageQueue, start: reqwest::Url, request: WebRequest) {
+        let is_repeated = |waiting: &Waiting| {
+            let other = &waiting.request;
+            (other.route.addr.ssi, other.src_port, other.tid) == (request.route.addr.ssi, request.src_port, request.tid)
+        };
+        if self.waiting.iter().any(is_repeated) {
+            return;
+        }
+        match self.web.request(&start, &request.uri, WAP_WSP_STATUS_MAX_BYTES) {
+            web_gateway::Answer::Page(page) => self.send_web_page(queue, &request, &page),
+            web_gateway::Answer::Loading(target) => self.waiting.push(Waiting { request, start, target }),
+        }
+    }
+
+    fn send_web_page(&mut self, queue: &mut MessageQueue, request: &WebRequest, page: &[u8]) {
+        let endpoint = self.wap_endpoint();
+        let datagram = ip::build_ipv4_udp(
+            endpoint.address,
+            request.src,
+            endpoint.port,
+            request.src_port,
+            request.ip_id.wrapping_add(1),
+            endpoint.response_ttl,
+            &wap_ip::wtp_result(request.tid, &wap_ip::wsp_reply(wap_ip::WSP_CT_XHTML, page)),
+        );
+        self.send_datagram(queue, request.route, request.advanced_link, request.nsapi, &datagram);
+    }
+
+    /// Answers the radios whose web page has arrived
+    fn answer_waiting(&mut self, queue: &mut MessageQueue) {
+        self.web.collect();
+        for waiting in std::mem::take(&mut self.waiting) {
+            let Some(page) = self.web.page(&waiting.start, &waiting.target, WAP_WSP_STATUS_MAX_BYTES) else {
+                self.waiting.push(waiting);
+                continue;
+            };
+            let addr = waiting.request.route.addr;
+            if self.sessions.is_ready(addr.ssi) {
+                self.send_web_page(queue, &waiting.request, &page);
+            } else {
+                tracing::info!("SNDCP: {addr:?} has left the packet data channel before its web page was there");
+            }
+        }
+    }
+
+    /// Sends a datagram to the MS the way its request came: as SN-DATA over its advanced link, or as
+    /// SN-UNITDATA over the basic link
+    fn send_datagram(&mut self, queue: &mut MessageQueue, route: Route, advanced_link: bool, nsapi: u64, datagram: &[u8]) {
+        let addr = route.addr;
+        packet_data::on_npdu_sent(addr.ssi, datagram.len());
         tracing::info!(
             "SNDCP: -> WAP response to {:?}: NSAPI={} {} datagram bytes over the {} link",
             addr,
             nsapi,
             datagram.len(),
-            if ind.advanced_link { "advanced" } else { "basic" },
+            if advanced_link { "advanced" } else { "basic" },
         );
-        if ind.advanced_link {
+        if advanced_link {
             let receipt = TxReporter::new();
             self.sessions.sending(self.dltime, addr, Some(receipt.clone()));
             queue.push_back(SapMsg {
@@ -282,15 +371,15 @@ impl Sndcp {
                 dest: TetraEntity::Llc,
                 msg: SapMsgInner::TlaTlDataReqAl(TlaTlDataReqAl {
                     main_address: addr,
-                    tl_sdu: build_downlink_data_sdu(SN_PDU_DATA, nsapi, &datagram),
+                    tl_sdu: build_downlink_data_sdu(SN_PDU_DATA, nsapi, datagram),
                     air_interface_encryption: None,
                     tx_reporter: Some(receipt),
                 }),
             });
         } else {
             self.sessions.sending(self.dltime, addr, None);
-            let sdu = build_downlink_data_sdu(SN_PDU_UNITDATA, nsapi, &datagram);
-            self.send_sndcp_downlink(queue, ind.into(), sdu, None, None);
+            let sdu = build_downlink_data_sdu(SN_PDU_UNITDATA, nsapi, datagram);
+            self.send_sndcp_downlink(queue, route, sdu, None, None);
         }
     }
 
@@ -386,6 +475,25 @@ impl Sndcp {
             }),
         });
     }
+}
+
+/// The request of a browser for a page that is not the status page of the station
+fn web_request(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], ind: &LtpdMleUnitdataInd, nsapi: u64) -> Option<WebRequest> {
+    let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
+    let udp = ip::parse_udp(ipv4.payload).ok().filter(|udp| udp.dst_port == endpoint.port)?;
+    let wap_ip::WapRequest::WtpWspGet { tid, path, .. } = wap_ip::classify(udp.payload) else {
+        return None;
+    };
+    (!web_gateway::is_status_page(&path)).then(|| WebRequest {
+        route: ind.into(),
+        advanced_link: ind.advanced_link,
+        nsapi,
+        src: ipv4.src,
+        src_port: udp.src_port,
+        ip_id: ipv4.id,
+        tid,
+        uri: path,
+    })
 }
 
 /// The WAP gateway core: validate and parse an uplink N-PDU, classify the WAP request, render the
@@ -728,6 +836,9 @@ impl TetraEntityTrait for Sndcp {
 
     fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
         self.dltime = ts;
+        if self.is_loading() {
+            self.answer_waiting(queue);
+        }
         let ended = if self.sessions.is_empty() {
             Vec::new()
         } else {

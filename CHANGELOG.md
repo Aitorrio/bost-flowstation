@@ -36,6 +36,8 @@ English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 - **Corregido: los mensajes que llenaban un bloque hasta los últimos bits perdían el final en el terminal,** porque la estación indicaba su longitud con un octeto de menos. Afectaba también a mensajes que no son de datos por paquetes.
 - **Corregido: ya no aparecen avisos «empty PDU not passed to LLC»** (registro y Telegram) cuando un terminal solo pide ranuras para transmitir.
 - Probado con terminales simulados, aún sin confirmar en el aire.
+- **WAP: una página web propia en el terminal.** En la página «WAP/Datos por paquetes» se puede cambiar de la página de estado de la estación a una página web e introducir su dirección. El terminal sigue llamando a la dirección de la pasarela WAP; la estación carga la página por su propia conexión a internet y responde con texto y enlaces, en partes pequeñas con «<<» y «>>». Se aplica al momento, sin reiniciar. En la configuración: `custom_page` y `custom_url` en `[cell_info.wap_ip]`.
+- **Solo se llega a ese sitio web** desde el terminal, no al resto de internet ni a tu red. Imágenes, scripts e inicios de sesión no funcionan. Si la página no se puede cargar, el terminal muestra el motivo, con un enlace para reintentar. La página de estado sigue disponible en `/status.wml`.
 
 ## v0.8.1 — Nivel de recepción en dBm, medida TX ETSI y ajustes que no se pierden
 

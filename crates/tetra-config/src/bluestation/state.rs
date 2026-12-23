@@ -801,6 +801,8 @@ pub struct StackState {
     pub issi_whitelist_override: Option<Vec<u32>>,
     /// Runtime override for the WX/METAR service (dashboard toggle). See WxRuntimeOverride.
     pub wx_override: Option<WxRuntimeOverride>,
+    /// What the WAP gateway shows, as set on the dashboard.
+    pub wap_page_override: Option<super::CfgWapPage>,
     /// Runtime override for the APRS weather service. See AprsWxRuntimeOverride.
     pub aprs_wx_override: Option<AprsWxRuntimeOverride>,
     /// Runtime override for Telegram alerts (dashboard editing). See TelegramRuntimeOverride.
@@ -1047,6 +1049,7 @@ impl Default for StackState {
             next_live_sds_id: 1,
             issi_whitelist_override: None,
             wx_override: None,
+            wap_page_override: None,
             aprs_wx_override: None,
             telegram_override: None,
             dapnet_override: None,

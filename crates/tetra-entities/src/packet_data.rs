@@ -47,6 +47,12 @@ struct Transfer {
     at: Instant,
 }
 
+/// The last time a web page was loaded for a radio
+struct WebPage {
+    error: Option<String>,
+    at: Instant,
+}
+
 struct Registry {
     radios: BTreeMap<u32, Radio>,
     answers: u64,
@@ -59,6 +65,7 @@ struct Registry {
     transfers_failed: u64,
     fcs_errors: u64,
     last_transfer: Option<Transfer>,
+    last_web_page: Option<WebPage>,
 }
 
 static REGISTRY: RwLock<Registry> = RwLock::new(Registry::new());
@@ -89,6 +96,11 @@ pub fn on_npdu_sent(issi: u32, octets: usize) {
     });
 }
 
+/// A web page for the browser of a radio has been loaded, or could not be loaded
+pub fn on_web_page(error: Option<String>) {
+    write(|r| r.last_web_page = Some(WebPage { error, at: Instant::now() }));
+}
+
 /// `radios` with the most recently active first, `totals` and `last_transfer`
 pub fn snapshot() -> Value {
     REGISTRY.read().unwrap_or_else(|e| e.into_inner()).snapshot()
@@ -112,6 +124,8 @@ pub fn status_json(primary: &SharedConfig) -> Value {
     let mut status = snapshot();
     status["cells"] = cells.into();
     status["timeslot"] = packet_channel_timeslot().into();
+    let page = primary.effective_wap_page();
+    status["page"] = json!({ "custom": page.custom, "url": page.url });
     status
 }
 
@@ -129,6 +143,7 @@ impl Registry {
             transfers_failed: 0,
             fcs_errors: 0,
             last_transfer: None,
+            last_web_page: None,
         }
     }
 
@@ -252,6 +267,10 @@ impl Registry {
                 "octets": t.octets,
                 "ms": (t.timeslots as f64 * MS_PER_TIMESLOT).round() as u64,
                 "idle_secs": t.at.elapsed().as_secs(),
+            })),
+            "last_web_page": self.last_web_page.as_ref().map(|page| json!({
+                "error": page.error,
+                "idle_secs": page.at.elapsed().as_secs(),
             })),
         })
     }

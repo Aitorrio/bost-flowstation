@@ -1,0 +1,645 @@
+//! Turns a web page (HTML, XHTML or WML) into what the browser of a radio can show: its text and its
+//! links, cut into pages of a few hundred octets. No I/O, [`super::web_gateway`] loads the pages.
+
+use reqwest::Url;
+
+/// Elements whose content is not text to read
+const SKIPPED: [&str; 13] = [
+    "script", "style", "template", "svg", "math", "select", "textarea", "iframe", "object", "video", "audio", "canvas", "datalist",
+];
+/// Elements that begin and end a line
+const BLOCKS: [&str; 34] = [
+    "address", "article", "aside", "blockquote", "body", "card", "dd", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+    "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre", "section", "table", "tbody", "tr", "ul", "br",
+];
+/// Longest link text and longest word, in characters
+const LINK_TEXT_MAX: usize = 60;
+const WORD_MAX: usize = 60;
+/// A `<main>` element with less text than this is not taken for the content of the page
+const MAIN_MIN_CHARS: usize = 40;
+/// More pages than this nobody opens on a radio
+const MAX_PAGES: usize = 99;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    /// Words with single spaces between them, and at either end where the page has one
+    Text(String),
+    Link {
+        text: String,
+        target: Url,
+    },
+    Break,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Document {
+    pub pieces: Vec<Piece>,
+}
+
+struct OpenLink {
+    target: Option<Url>,
+    text: String,
+    /// Description of an image, for a link that has nothing else
+    alt: String,
+}
+
+struct Builder<'a> {
+    base: &'a Url,
+    pieces: Vec<Piece>,
+    link: Option<OpenLink>,
+}
+
+impl Builder<'_> {
+    fn text(&mut self, text: &str) {
+        let run = match (&mut self.link, self.pieces.last_mut()) {
+            (Some(link), _) => &mut link.text,
+            (None, Some(Piece::Text(run))) => run,
+            _ => {
+                self.pieces.push(Piece::Text(String::new()));
+                let Some(Piece::Text(run)) = self.pieces.last_mut() else { return };
+                run
+            }
+        };
+        for c in text.chars() {
+            if !c.is_whitespace() {
+                run.push(c);
+            } else if !run.ends_with(' ') {
+                run.push(' ');
+            }
+        }
+    }
+
+    fn line_break(&mut self) {
+        if self.link.is_some() {
+            self.text(" ");
+        } else if !matches!(self.pieces.last(), None | Some(Piece::Break)) {
+            self.pieces.push(Piece::Break);
+        }
+    }
+
+    fn open_link(&mut self, href: Option<&str>) {
+        self.close_link();
+        let target = href.and_then(|href| self.resolve(href));
+        self.link = Some(OpenLink {
+            target,
+            text: String::new(),
+            alt: String::new(),
+        });
+    }
+
+    /// Where a link goes, if that is another web page
+    fn resolve(&self, href: &str) -> Option<Url> {
+        let href = href.trim();
+        if href.is_empty() || href.starts_with('#') {
+            return None;
+        }
+        let mut target = self.base.join(href).ok()?;
+        target.set_fragment(None);
+        matches!(target.scheme(), "http" | "https").then_some(target)
+    }
+
+    fn close_link(&mut self) {
+        let Some(link) = self.link.take() else { return };
+        let text = if link.text.trim().is_empty() { &link.alt } else { &link.text };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match link.target {
+            Some(target) => {
+                if text.starts_with(' ') {
+                    self.text(" ");
+                }
+                self.pieces.push(Piece::Link {
+                    text: shorten(trimmed, LINK_TEXT_MAX),
+                    target,
+                });
+                if text.ends_with(' ') {
+                    self.text(" ");
+                }
+            }
+            None => self.text(&text.clone()),
+        }
+    }
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut short: String = text.chars().take(max - 3).collect();
+    short.truncate(short.trim_end().len());
+    short + "..."
+}
+
+impl Document {
+    /// `base` is the address of the page, for its relative links
+    pub fn parse(html: &str, base: &Url) -> Document {
+        let mut b = Builder {
+            base,
+            pieces: Vec::new(),
+            link: None,
+        };
+        let (mut main_start, mut main_end) = (None, None);
+        let mut rest = html;
+        while !rest.is_empty() {
+            let Some(at) = rest.find('<') else {
+                b.text(&decode_entities(rest));
+                break;
+            };
+            b.text(&decode_entities(&rest[..at]));
+            rest = &rest[at..];
+            if let Some(comment) = rest.strip_prefix("<!--") {
+                rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+                continue;
+            }
+            if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+                let end = cdata.find("]]>").unwrap_or(cdata.len());
+                b.text(&cdata[..end]);
+                rest = cdata.get(end + 3..).unwrap_or("");
+                continue;
+            }
+            if !rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')) {
+                b.text("<");
+                rest = &rest[1..];
+                continue;
+            }
+            let (tag, after) = Tag::read(rest);
+            rest = after;
+            let name = tag.name.as_str();
+            if tag.closing {
+                match name {
+                    "a" | "anchor" => b.close_link(),
+                    "main" => {
+                        b.line_break();
+                        main_end = main_end.or(Some(b.pieces.len()));
+                    }
+                    "td" | "th" => b.text(" "),
+                    _ if name == "li" || BLOCKS.contains(&name) => b.line_break(),
+                    _ => {}
+                }
+                continue;
+            }
+            match name {
+                "title" => rest = skip_element(rest, "title"),
+                "a" => b.open_link(tag.attribute("href").as_deref()),
+                "anchor" => b.open_link(None),
+                // WML: the target of the <anchor> it is in
+                "go" => {
+                    let target = tag.attribute("href").and_then(|href| b.resolve(&href));
+                    if let Some(link) = &mut b.link {
+                        link.target = link.target.take().or(target);
+                    }
+                }
+                "img" => {
+                    if let (Some(link), Some(alt)) = (&mut b.link, tag.attribute("alt")) {
+                        link.alt = alt;
+                    }
+                }
+                "li" => {
+                    b.line_break();
+                    b.text("- ");
+                }
+                _ if SKIPPED.contains(&name) && !tag.empty => rest = skip_element(rest, name),
+                _ if BLOCKS.contains(&name) => {
+                    b.line_break();
+                    if name == "main" {
+                        main_start = main_start.or(Some(b.pieces.len()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        b.close_link();
+
+        let mut pieces = b.pieces;
+        // Menus, header and footer of a large page would come before and after its content
+        if let Some(start) = main_start {
+            let main = &pieces[start..main_end.unwrap_or(pieces.len()).max(start)];
+            let chars: usize = main.iter().map(|piece| piece.text().chars().count()).sum();
+            if chars >= MAIN_MIN_CHARS {
+                pieces = main.to_vec();
+            }
+        }
+        Document { pieces: tidy(pieces) }
+    }
+
+    pub fn from_plain_text(text: &str) -> Document {
+        let pieces = text
+            .lines()
+            .flat_map(|line| [Piece::Text(line.split_whitespace().collect::<Vec<_>>().join(" ")), Piece::Break])
+            .collect();
+        Document { pieces: tidy(pieces) }
+    }
+
+    /// The document in parts of at most `max` octets of markup. `path_of` gives the path under which
+    /// the radio gets the target of a link, or `None` where the link is not offered.
+    pub fn paginate(&self, max: usize, mut path_of: impl FnMut(&Url) -> Option<String>) -> Vec<String> {
+        const BR: &str = "<br/>";
+        let mut pages = vec![String::new()];
+        let mut add = |markup: &str| {
+            let page = pages.last_mut().expect("there is always one");
+            if page.len() + markup.len() <= max {
+                if !(page.is_empty() && (markup == BR || markup == " ")) {
+                    page.push_str(markup);
+                }
+                return;
+            }
+            page.truncate(page.trim_end().trim_end_matches(BR).len());
+            pages.push(if markup == BR || markup == " " { String::new() } else { markup.trim_start().to_string() });
+        };
+        for piece in &self.pieces {
+            match piece {
+                Piece::Break => add(BR),
+                Piece::Text(text) => {
+                    for word in text.split_inclusive(' ') {
+                        let chars: Vec<char> = word.chars().collect();
+                        for part in chars.chunks(WORD_MAX) {
+                            add(&escape(&part.iter().collect::<String>()));
+                        }
+                    }
+                }
+                Piece::Link { text, target } => match path_of(target) {
+                    Some(path) => add(&format!("<a href=\"{path}\">{}</a>", escape(text))),
+                    None => add(&escape(text)),
+                },
+            }
+        }
+        pages.truncate(MAX_PAGES);
+        pages
+    }
+}
+
+impl Piece {
+    fn text(&self) -> &str {
+        match self {
+            Piece::Text(text) | Piece::Link { text, .. } => text,
+            Piece::Break => "",
+        }
+    }
+}
+
+/// Drops empty lines and the spaces at the ends of a line
+fn tidy(pieces: Vec<Piece>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    let end_line = |out: &mut Vec<Piece>| {
+        if let Some(Piece::Text(text)) = out.last_mut() {
+            text.truncate(text.trim_end().len());
+            // A list item without content
+            if text.is_empty() || (text == "-" && !matches!(out.iter().rev().nth(1), Some(Piece::Text(_) | Piece::Link { .. }))) {
+                out.pop();
+            }
+        }
+    };
+    for piece in pieces {
+        let at_start = matches!(out.last(), None | Some(Piece::Break));
+        match piece {
+            Piece::Text(text) => {
+                let text = if at_start { text.trim_start().to_string() } else { text };
+                if !text.is_empty() {
+                    out.push(Piece::Text(text));
+                }
+            }
+            Piece::Break => {
+                end_line(&mut out);
+                if !matches!(out.last(), None | Some(Piece::Break)) {
+                    out.push(Piece::Break);
+                }
+            }
+            link => out.push(link),
+        }
+    }
+    end_line(&mut out);
+    while out.last() == Some(&Piece::Break) {
+        out.pop();
+    }
+    out
+}
+
+struct Tag<'a> {
+    /// In lower case
+    name: String,
+    closing: bool,
+    /// Ends with `/>`
+    empty: bool,
+    attributes: &'a str,
+}
+
+impl<'a> Tag<'a> {
+    /// Reads the tag at the start of `text`, and gives what follows it
+    fn read(text: &'a str) -> (Tag<'a>, &'a str) {
+        let inner = &text[1..];
+        let mut quote = None;
+        let end = inner
+            .char_indices()
+            .find(|&(_, c)| match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                    false
+                }
+                None => {
+                    if matches!(c, '"' | '\'') {
+                        quote = Some(c);
+                    }
+                    c == '>'
+                }
+            })
+            .map(|(i, _)| i)
+            // A quote that is never closed
+            .or_else(|| inner.find('>'));
+        let (inner, after) = end.map_or((inner, ""), |end| (&inner[..end], &inner[end + 1..]));
+        let (closing, inner) = inner.strip_prefix('/').map_or((false, inner), |inner| (true, inner));
+        let name_end = inner.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(inner.len());
+        let tag = Tag {
+            name: inner[..name_end].to_ascii_lowercase(),
+            closing,
+            empty: inner.ends_with('/'),
+            attributes: &inner[name_end..],
+        };
+        (tag, after)
+    }
+
+    fn attribute(&self, wanted: &str) -> Option<String> {
+        let mut rest = self.attributes;
+        loop {
+            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+            if rest.is_empty() {
+                return None;
+            }
+            let name_end = rest
+                .char_indices()
+                .skip(1)
+                .find(|&(_, c)| c.is_whitespace() || matches!(c, '=' | '/'))
+                .map_or(rest.len(), |(i, _)| i);
+            let name = &rest[..name_end];
+            rest = rest[name.len()..].trim_start();
+            let mut value = "";
+            if let Some(after) = rest.strip_prefix('=') {
+                let after = after.trim_start();
+                let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''));
+                (value, rest) = match quote {
+                    Some(quote) => after[1..].split_once(quote).unwrap_or((&after[1..], "")),
+                    None => after.split_at(after.find(char::is_whitespace).unwrap_or(after.len())),
+                };
+            }
+            if name.eq_ignore_ascii_case(wanted) {
+                return Some(decode_entities(value));
+            }
+        }
+    }
+}
+
+/// What follows the end tag of the element `name`
+fn skip_element<'a>(text: &'a str, name: &str) -> &'a str {
+    let mut rest = text;
+    while let Some(at) = rest.find("</") {
+        rest = &rest[at + 2..];
+        if rest.get(..name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+            return rest.find('>').map_or("", |end| &rest[end + 1..]);
+        }
+    }
+    ""
+}
+
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let decoded = rest.char_indices().take(10).find(|&(_, c)| c == ';').and_then(|(end, _)| {
+            let c = decode_entity(&rest[..end])?;
+            Some((c, end))
+        });
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => out.push('&'),
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(name: &str) -> Option<char> {
+    if let Some(number) = name.strip_prefix('#') {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => number.parse().ok()?,
+        };
+        return char::from_u32(code);
+    }
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" | "ensp" | "emsp" | "thinsp" => ' ',
+        "shy" => '\u{ad}',
+        "auml" => 'ä',
+        "ouml" => 'ö',
+        "uuml" => 'ü',
+        "Auml" => 'Ä',
+        "Ouml" => 'Ö',
+        "Uuml" => 'Ü',
+        "szlig" => 'ß',
+        "aacute" => 'á',
+        "eacute" => 'é',
+        "iacute" => 'í',
+        "oacute" => 'ó',
+        "uacute" => 'ú',
+        "Eacute" => 'É',
+        "agrave" => 'à',
+        "egrave" => 'è',
+        "igrave" => 'ì',
+        "ograve" => 'ò',
+        "ugrave" => 'ù',
+        "acirc" => 'â',
+        "ecirc" => 'ê',
+        "icirc" => 'î',
+        "ocirc" => 'ô',
+        "ucirc" => 'û',
+        "atilde" => 'ã',
+        "otilde" => 'õ',
+        "ntilde" => 'ñ',
+        "Ntilde" => 'Ñ',
+        "ccedil" => 'ç',
+        "aring" => 'å',
+        "oslash" => 'ø',
+        "aelig" => 'æ',
+        "iexcl" => '¡',
+        "iquest" => '¿',
+        "copy" => '©',
+        "reg" => '®',
+        "deg" => '°',
+        "plusmn" => '±',
+        "micro" => 'µ',
+        "sect" => '§',
+        "middot" => '·',
+        "frac12" => '½',
+        "times" => '×',
+        "laquo" => '«',
+        "raquo" => '»',
+        "ndash" | "mdash" | "minus" => '-',
+        "hellip" => '…',
+        "bull" => '•',
+        "euro" => '€',
+        "lsquo" | "rsquo" | "sbquo" => '\'',
+        "ldquo" | "rdquo" | "bdquo" => '"',
+        _ => return None,
+    })
+}
+
+/// Text as markup in ASCII, so that it does not matter which character set the browser assumes
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            ' '..='~' => out.push(c),
+            '\u{a0}' | '\u{2002}'..='\u{200a}' | '\u{202f}' => out.push(' '),
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => out.push('-'),
+            '\u{2018}'..='\u{201b}' => out.push('\''),
+            '\u{201c}'..='\u{201f}' => out.push_str("&quot;"),
+            '…' => out.push_str("..."),
+            '•' => out.push('*'),
+            '€' => out.push_str("EUR"),
+            '\u{ad}' => {}
+            '\u{a1}'..='\u{ff}' => out.push_str(&format!("&#{};", c as u32)),
+            _ if c.is_alphanumeric() && (c as u32) <= 0xffff => out.push_str(&format!("&#{};", c as u32)),
+            // Symbols, pictures and control characters
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The text of a page that declares UTF-8, or another character set, or none
+pub fn decode_text(bytes: &[u8]) -> String {
+    /// Windows-1252 from 0x80 on, which is also what pages in ISO 8859-1 mean
+    const HIGH: [char; 32] = [
+        '€', ' ', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', ' ', 'Ž', ' ', ' ', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›',
+        'œ', ' ', 'ž', 'Ÿ',
+    ];
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        // Cut in the middle of a character
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| if (0x80..0xa0).contains(&b) { HIGH[b as usize - 0x80] } else { b as char })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Url {
+        Url::parse("https://example.org/news/index.html").unwrap()
+    }
+
+    /// The document as one line, links as `[text](address)`
+    fn flat(html: &str) -> String {
+        let pieces = Document::parse(html, &base()).pieces;
+        pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Text(text) => text.clone(),
+                Piece::Link { text, target } => format!("[{text}]({target})"),
+                Piece::Break => "|".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_and_links_remain() {
+        let html = "<!DOCTYPE html><html><head><title>News</title><style>p{color:red}</style>\
+                    <script>if(a<b){document.write('<p>no</p>')}</script></head><body><!-- <p>no</p> -->\
+                    <h1>Wetter\n  heute</h1><p>So<b>nn</b>ig, <i>25</i> Grad.</p><p></p><div><div>Wind</div></div>\
+                    <ul><li><a href=\"a.html\">Wien</a></li><li><a href='/b?x=1&amp;y=2#top'>Graz</a> neu</li><li></li></ul>\
+                    <img src=x alt=no><a href=big.html><img src=y alt=\"Karte\"></a></body></html>";
+        assert_eq!(
+            flat(html),
+            "Wetter heute|Sonnig, 25 Grad.|Wind|- [Wien](https://example.org/news/a.html)|\
+             - [Graz](https://example.org/b?x=1&y=2) neu|[Karte](https://example.org/news/big.html)"
+        );
+    }
+
+    #[test]
+    fn links_that_lead_to_no_page_are_text() {
+        assert_eq!(
+            flat("<a href=\"#x\">a</a> <a href=\"javascript:go()\">b</a> <a href='mailto:x@example.org'>c</a> <a>d</a>"),
+            "a b c d"
+        );
+    }
+
+    #[test]
+    fn wml_is_understood() {
+        let wml = "<?xml version=\"1.0\"?><!DOCTYPE wml PUBLIC \"-//WAPFORUM//DTD WML 1.1//EN\" \"x\"><wml><card id=\"a\" title=\"T\">\
+                   <p>Hallo<br/>Welt</p><p><anchor>Weiter<go href=\"2.wml\"/></anchor></p></card></wml>";
+        assert_eq!(flat(wml), "Hallo|Welt|[Weiter](https://example.org/news/2.wml)");
+    }
+
+    #[test]
+    fn main_content_is_preferred() {
+        let long = "This is what the reader has come for, and nothing else.";
+        assert_eq!(flat(&format!("<nav><a href=/x>Menu</a></nav><main><p>{long}</p></main><footer>Imprint</footer>")), long);
+        // Not when there is nothing in it
+        assert_eq!(flat("<p>Text</p><main></main>"), "Text");
+    }
+
+    #[test]
+    fn broken_pages_do_no_harm() {
+        for html in [
+            "<", "<a", "<a href", "<a href=", "<a href=\"", "</", "</a", "<!--", "<![CDATA[", "&", "&#", "&#x110000;", "&#0;", "<script>", "<p ä=ö>",
+            "<a ä>x</a>", "<a href=ä>x</a>", "1 < 2 & 3 > 2", "<ä>", "<a href='x>y</a>", "<title>", "</main>", "<main>",
+        ] {
+            let document = Document::parse(html, &base());
+            assert_eq!(document.paginate(100, |_| None).len(), 1, "{html}");
+        }
+        assert_eq!(flat("1 < 2 &amp; 3 &lt; 4 &unknown; &auml;&#8364;&#x41;"), "1 < 2 & 3 < 4 &unknown; ä€A");
+    }
+
+    #[test]
+    fn markup_is_ascii() {
+        let escaped = escape("Größe <5> & „gut“ – 3 € … Čačak 😀\u{200b}");
+        assert_eq!(escaped, "Gr&#246;&#223;e &lt;5&gt; &amp; &quot;gut&quot; - 3 EUR ... &#268;a&#269;ak ");
+        assert_eq!(decode_text("Größe".as_bytes()), "Größe");
+        assert_eq!(decode_text(b"Gr\xf6\xdfe \x80"), "Größe €");
+        assert_eq!(decode_text(&"Größe".as_bytes()[..3]), "Gr");
+    }
+
+    #[test]
+    fn pages_are_complete_and_within_the_limit() {
+        let words: Vec<String> = (0..300).map(|i| format!("wört{i}")).collect();
+        let html: String = words
+            .chunks(7)
+            .map(|chunk| format!("<p>{} <a href=\"/{}\">{}</a></p>", chunk[1..].join(" "), chunk[0], chunk[0]))
+            .collect();
+        let document = Document::parse(&html, &base());
+        let pages = document.paginate(200, |url| Some(url.path().to_string()));
+        assert!(pages.len() > 10);
+        for page in &pages {
+            assert!(page.len() <= 200 && !page.is_empty() && page.is_ascii());
+            assert_eq!(page.matches("<a ").count(), page.matches("</a>").count());
+            assert!(!page.starts_with("<br/>") && !page.ends_with("<br/>"));
+        }
+        for word in &words {
+            let word = escape(word);
+            let holds = |page: &&String| page.split(|c: char| c == ' ' || c == '<' || c == '>').any(|w| w == word);
+            assert_eq!(pages.iter().filter(holds).count(), 1, "{word}");
+        }
+        // A word that fills more than one page
+        let long = Document::from_plain_text(&"ö".repeat(200));
+        assert_eq!(long.paginate(200, |_| None).concat(), "&#246;".repeat(200).replace(' ', ""));
+    }
+}

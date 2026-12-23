@@ -522,6 +522,8 @@ address = "10.0.0.1"
 port = 9200
 response_ttl = 32
 max_request_payload_bytes = 1024
+custom_page = true
+custom_url = "https://example.org/wap/"
 
 [cell_info.cell_reselect]
 slow_threshold_db = 20
@@ -688,6 +690,7 @@ sds_queue_critical = 128
         assert_eq!(cfg.asterisk.service_numbers, vec!["600".to_string(), "601".to_string()]);
         assert!(cfg.dapnet.enabled);
         let wap = cfg.cell.wap_ip.expect("[cell_info.wap_ip] must parse when uncommented");
+        assert_eq!(cfg.cell.wap_page.active_url(), Some("https://example.org/wap/"));
         assert!(wap.enabled);
         assert_eq!(wap.address, [10, 0, 0, 1]);
         assert_eq!(wap.port, 9200);
@@ -853,6 +856,23 @@ main_carrier_number = 1586
         // A valid config still builds.
         let good = from_toml_str(&minimal_toml("")).expect("parses");
         assert!(SharedConfig::try_from_parts(good, None).is_ok());
+    }
+
+    #[test]
+    fn wap_page_is_the_status_page_until_a_web_page_is_switched_on() {
+        let page = |lines: &str| {
+            let cfg = from_toml_str(&minimal_toml(&format!("[cell_info.wap_ip]\nenabled = true\n{lines}"))).expect("parse");
+            cfg.cell.wap_page
+        };
+        assert_eq!(page("").active_url(), None);
+        let off = page("custom_url = \"http://example.org/\"");
+        assert_eq!((off.active_url(), off.url.as_str()), (None, "http://example.org/"));
+        assert_eq!(page("custom_page = true").active_url(), None);
+        assert_eq!(page("custom_page = true\ncustom_url = \"file:///etc/passwd\"").active_url(), None);
+        assert_eq!(
+            page("custom_page = true\ncustom_url = \" http://example.org/ \"").active_url(),
+            Some("http://example.org/")
+        );
     }
 
     #[test]

@@ -4590,6 +4590,15 @@ fn handle_connection(
             None => "{\"cells\":[]}".to_string(),
         };
         http_json_response(s, 200, &body);
+    } else if req_line.contains("POST /api/wap-page") {
+        let (inner, body_str) = read_post_body(stream);
+        match &shared_config {
+            Some(cfg) => match crate::net_dashboard::wap_page::save(cfg, &config_path, &body_str) {
+                Ok(()) => http_response(inner, 200, "OK"),
+                Err((status, error)) => http_response(inner, status, &error),
+            },
+            None => http_response(inner, 503, "the station is not running"),
+        }
     } else if req_line.contains("GET /api/packet-data") {
         let mut s = stream;
         drain_http_headers(&mut s);
