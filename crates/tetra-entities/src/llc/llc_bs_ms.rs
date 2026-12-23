@@ -3,14 +3,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::{MessageQueue, TetraEntityTrait};
 use tetra_config::bluestation::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Layer2Service, Sap, SsiType, TdmaTime, TetraAddress, TxReporter, TxState, unimplemented_log};
-use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
-use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
+use tetra_core::{BitBuffer, Layer2Service, Sap, SsiType, TdmaTime, TetraAddress, TxReporter, TxState};
 use tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq;
-use tetra_saps::tla::{TlaTlDataIndBl, TlaTlUnitdataIndBl};
+use tetra_saps::tla::{TlaTlDataIndAl, TlaTlDataIndBl, TlaTlReceiveInd, TlaTlUnitdataIndBl};
 use tetra_saps::tma::TmaUnitdataReq;
 use tetra_saps::{SapMsg, SapMsgInner};
 
+use crate::llc::advanced_link::{AdvancedLinks, AlOutput, AlPeer};
 use crate::llc::components::fcs;
 use tetra_core::frames;
 use tetra_pdus::llc::consts::consts::N252_BL_MAX_TLSDU_RETRANSMITS_ACKED;
@@ -88,6 +87,9 @@ pub struct Llc {
 
     /// Per-link send sequence variable per SSI. Alternates between 0 and 1.
     link_send_seq: HashMap<u32, u8>,
+
+    /// Everything above belongs to the basic link; packet data goes over these.
+    advanced_links: AdvancedLinks,
 }
 
 impl Llc {
@@ -99,6 +101,7 @@ impl Llc {
             outbound_messages: VecDeque::new(),
             outbound_udata_messages: VecDeque::new(),
             link_send_seq: HashMap::new(),
+            advanced_links: AdvancedLinks::default(),
         }
     }
 
@@ -491,6 +494,13 @@ impl Llc {
             SapMsgInner::TlaTlUnitdataReqBl(_) => {
                 self.rx_tla_tlunitdata_req_bl(queue, message);
             }
+            SapMsgInner::TlaTlDataReqAl(_) => {
+                self.rx_tla_tldata_req_al(queue, message);
+            }
+            SapMsgInner::TlaTlCancelReqAl(prim) => {
+                self.advanced_links.cancel(prim.main_address.ssi);
+                self.submit_advanced_link_output(queue);
+            }
             _ => {
                 tracing::warn!("unhandled match variant, ignoring");
             }
@@ -549,14 +559,112 @@ impl Llc {
             | LlcPduType::AlAckAlRnr
             | LlcPduType::AlReconnect
             | LlcPduType::AlDisc => {
-                unimplemented_log!("LlcPduType Advanced Link: {}", pdu_type);
+                self.rx_tma_unitdata_ind_al(queue, message);
             }
 
-            _ => {
-                tracing::error!("BUG: unexpected message or state -- routing error");
-                return;
+            LlcPduType::SuppLlcPdu | LlcPduType::L2SigPdu => {
+                // Extended links, data priority and the like: optional services this station does not offer
+                tracing::debug!("LLC: received {}, not supported, ignored", pdu_type);
             }
         }
+    }
+
+    fn rx_tma_unitdata_ind_al(&mut self, queue: &mut MessageQueue, message: SapMsg) {
+        let SapMsgInner::TmaUnitdataInd(prim) = message.msg else {
+            tracing::error!("BUG: unexpected message or state -- routing error");
+            return;
+        };
+        let Some(pdu) = prim.pdu else {
+            return;
+        };
+        let from = AlPeer {
+            addr: prim.main_address,
+            carrier_num: prim.carrier_num,
+            ts: self.dltime.add_timeslots(-2).t, // Msg on uplink was sent two timeslots ago.
+            encrypted: prim.air_interface_encryption != 0,
+        };
+        let enabled = self.config.config().cell.wap_enabled();
+        self.advanced_links.rx_pdu(self.dltime, from, pdu, enabled);
+        self.submit_advanced_link_output(queue);
+    }
+
+    /// See clause 22.3.3.2 for acknowledged data transmission on the advanced link
+    fn rx_tla_tldata_req_al(&mut self, queue: &mut MessageQueue, message: SapMsg) {
+        let SapMsgInner::TlaTlDataReqAl(prim) = message.msg else {
+            tracing::error!("BUG: unexpected message or state -- routing error");
+            return;
+        };
+        let encrypted = match prim.air_interface_encryption {
+            Some(mode) => mode != 0,
+            None => self.default_encrypted(prim.main_address),
+        };
+        self.advanced_links.send(prim.main_address, &prim.tl_sdu, encrypted, prim.tx_reporter);
+        self.submit_advanced_link_output(queue);
+    }
+
+    /// Timers of the advanced links, their acknowledgements and next segments
+    fn tick_advanced_links(&mut self, queue: &mut MessageQueue) -> bool {
+        if !self.advanced_links.is_empty() {
+            let state = self.config.state_read();
+            self.advanced_links.tick(self.dltime, |ssi| state.subscribers.is_registered(ssi));
+        }
+        self.submit_advanced_link_output(queue)
+    }
+
+    fn submit_advanced_link_output(&mut self, queue: &mut MessageQueue) -> bool {
+        let output = self.advanced_links.take_output();
+        let had_activity = !output.is_empty();
+        for item in output {
+            queue.push_back(match item {
+                AlOutput::Pdu { to, pdu, receipt } => SapMsg {
+                    sap: Sap::TmaSap,
+                    src: TetraEntity::Llc,
+                    dest: TetraEntity::Umac,
+                    msg: SapMsgInner::TmaUnitdataReq(TmaUnitdataReq {
+                        carrier_num: Some(to.carrier_num),
+                        req_handle: 0, // TODO FIXME
+                        pdu,
+                        main_address: to.addr,
+                        link_id: to.ts as u32,
+                        endpoint_id: 0, // todo fixme
+                        stealing_permission: false,
+                        subscriber_class: 0, // TODO FIXME
+                        air_interface_encryption: Some(to.encrypted as _),
+                        stealing_repeats_flag: None,
+                        data_category: None,
+                        chan_alloc: None,
+                        stealing_slot: None,
+                        tx_reporter: Some(receipt),
+                    }),
+                },
+                AlOutput::Data { from, sdu } => SapMsg {
+                    sap: Sap::TlaSap,
+                    src: TetraEntity::Llc,
+                    dest: TetraEntity::Mle,
+                    msg: SapMsgInner::TlaTlDataIndAl(TlaTlDataIndAl {
+                        main_address: from.addr,
+                        link_id: from.ts as u32,
+                        endpoint_id: 0,
+                        tl_sdu: sdu,
+                        air_interface_encryption: from.encrypted as _,
+                    }),
+                },
+                AlOutput::Receiving { from } => SapMsg {
+                    sap: Sap::TlaSap,
+                    src: TetraEntity::Llc,
+                    dest: TetraEntity::Mle,
+                    msg: SapMsgInner::TlaTlReceiveInd(TlaTlReceiveInd {
+                        main_address: from.addr,
+                        endpoint_id: 0,
+                    }),
+                },
+                AlOutput::Event { ssi, event } => {
+                    crate::packet_data::on_link_event(ssi, event);
+                    continue;
+                }
+            });
+        }
+        had_activity
     }
 
     fn rx_tma_unitdata_ind_bl(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
@@ -945,24 +1053,9 @@ impl Llc {
             pdu_buf.seek(0);
             tracing::debug!(ts=%self.dltime, "-> {:?} {}", pdu, pdu_buf.dump_bin());
 
-            // We're sending an ACK for a received uplink message, however, we don't have that message here
-            // Since DL is two slots ahead of UL, we will correct that. We now have the dltime for reception
-            // of the original message.
-            let chan_alloc = match steal {
-                true => {
-                    let mut timeslots = [false; 4];
-                    timeslots[(ack.ts - 1) as usize] = true;
-                    Some(CmceChanAllocReq {
-                        usage: None,
-                        timeslots,
-                        alloc_type: ChanAllocType::Replace,
-                        ul_dl_assigned: UlDlAssignment::Both,
-                        cell_change: false,
-                        carrier: Some(ack.carrier_num),
-                    })
-                }
-                false => None,
-            };
+            // The slot to steal from is named as such, not as a channel allocation: on a packet data
+            // channel there is no traffic to steal from, and the MS would be sent an allocation of
+            // the channel it is on together with the ACK.
             let sapmsg = SapMsg {
                 sap: Sap::TmaSap,
                 src: TetraEntity::Llc,
@@ -979,8 +1072,8 @@ impl Llc {
                     air_interface_encryption: Some(ack.encrypted as _),
                     stealing_repeats_flag: None,    // TODO FIXME
                     data_category: None,            // TODO FIXME
-                    chan_alloc,
-                    stealing_slot: None,
+                    chan_alloc: None,
+                    stealing_slot: steal.then_some((ack.carrier_num, ack.ts)),
                     tx_reporter: Some(ack.rx_ack.transmitted), // MM may wait for this ACK before changing DCK
                 }),
             };
@@ -1065,20 +1158,23 @@ impl TetraEntityTrait for Llc {
     fn tick_end(&mut self, queue: &mut MessageQueue, _ts: TdmaTime) -> bool {
         let mut had_activity = false;
 
-        // Step 1 / 4: Check if we have any transmitted messages that were not acked within the expected window
+        // Step 1 / 5: Check if we have any transmitted messages that were not acked within the expected window
         // Schedule a retransmission if appropriate.
         had_activity |= self.submit_retransmissions_to_umac(queue);
 
-        // Step 2 / 4: Check if there are any messages that were not yet sent down, that we can now send down the stack
+        // Step 2 / 5: Check if there are any messages that were not yet sent down, that we can now send down the stack
         // Messages may be kept since the target SSI has not yet acked them . If the link is now free, we can send the message down and register that we expect an ACK for it.
         had_activity |= self.submit_free_messages_to_umac(queue);
 
-        // Step 3 / 4: Check if any unsent ACKs are still here
+        // Step 3 / 5: Check if any unsent ACKs are still here
         // Take oldest element from scheduled_out_acks, and remove it from the list
         had_activity |= self.submit_ack_replies_to_umac(queue);
 
-        // Step 4 / 4: Send any U-DATA messages
+        // Step 4 / 5: Send any U-DATA messages
         had_activity |= self.submit_udata_msgs_to_umac(queue);
+
+        // Step 5 / 5: Whatever is due on the advanced links
+        had_activity |= self.tick_advanced_links(queue);
 
         had_activity
     }

@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod aie;
+pub mod auto_link;
 pub mod live_link;
 pub mod config_reload;
 pub mod network_swap;
@@ -12,6 +13,7 @@ pub mod lmac;
 pub mod messagerouter;
 pub mod mle;
 pub mod mm;
+pub mod packet_data;
 pub mod phy;
 pub mod sndcp;
 pub mod radio_directory;

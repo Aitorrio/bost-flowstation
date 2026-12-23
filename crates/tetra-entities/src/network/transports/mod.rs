@@ -94,6 +94,13 @@ pub trait NetworkTransport: Send {
     fn server_brew_extensions(&self) -> &[String] {
         &[]
     }
+
+    /// The telemetry and the control address the server gave in the last connect response
+    /// (`X-Brew-Telemetry`, `X-Brew-Control`; see `link-announce`), as sent. `None` without the
+    /// header. WebSocketTransport overrides this.
+    fn server_brew_links(&self) -> (Option<&str>, Option<&str>) {
+        (None, None)
+    }
 }
 
 /// Factory trait for creating transport instances

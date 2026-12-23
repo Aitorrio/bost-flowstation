@@ -6,33 +6,21 @@ Open **Infrastructure → Telemetry**. Changes take effect when you save.
 
 - **Off** stops the telemetry connection and keeps saved manual settings.
   An absent `[telemetry]` section also leaves the link off.
-- **Automatic** uses the station's active HamTetra Brew profile. The panel
-  shows the destination before you save. The station connects to
-  `wss://core.hamtetra.pt:443/` using the system trust store and its full
-  Brew login. The password stays in the Brew profile. The telemetry form
-  never receives a copy of it.
-- **Manual** uses a separate receiver and its own credentials. Existing
-  configurations with a host and port keep their previous behaviour.
+- **Manual** uses the receiver and the credentials entered on the page.
+  Existing configurations with a host and port keep their previous behaviour.
+- **Automatic · Brew server** uses the receiver the primary Brew server names
+  at the station's Brew login (`link-announce`), with the Brew login. It needs
+  a Brew login over TLS with a user and a password; the address is always
+  `wss://`. The site name and the position are still entered here.
 
-To select Automatic in a configuration file, use
-
-```toml
-[telemetry]
-automatic = true
-```
-
-The station must run in BS mode with Brew TLS enabled, a valid station ID
-and password, the exact HamTetra Core host and all cells on the same
-network. Changing to an incompatible profile suspends the link until the
-profile is eligible again. A recovery boot also suppresses automatic
-telemetry. Saved manual settings, including a custom CA, cannot override
-the automatic destination or affect its TLS verification.
-
-Automatic enables the three reports below and sends station and RF health,
-cell and radio status (including radio IDs), group membership and group
-activity. It excludes voice, SDS, position reports, individual call events,
-driver details and unrecognised sensor labels. Selecting Off sets
-`enabled = false`. Switching back to Manual uses the saved manual fields.
+No receiver is built into the station. In automatic mode (`automatic = true`
+in `[telemetry]`) the station connects only where its current Brew login was
+told to, and nowhere without that: a server that names no address leaves the
+link down ("choose Manual"), and a login that is not released, or refused by
+the named address with HTTP 401, is not tried again until the next Brew login.
+The manual values stay on file and are used again when Manual is selected.
+Selecting Off sets `enabled = false`. The control channel works the same way,
+see [`fleet-control.md`](fleet-control.md).
 
 ## Manual receiver
 

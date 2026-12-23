@@ -206,7 +206,7 @@ fn md5_hex(input: &str) -> String {
 }
 
 /// Parse a "Digest realm=..., nonce=..., ..." challenge into key-value pairs
-fn parse_digest_challenge(header: &str) -> HashMap<String, String> {
+pub(crate) fn parse_digest_challenge(header: &str) -> HashMap<String, String> {
     let mut params = HashMap::new();
     let s = header.strip_prefix("Digest ").unwrap_or(header);
     for part in s.split(',') {
@@ -308,7 +308,7 @@ fn read_http_response(stream: &mut AuthStream) -> Result<String, NetworkError> {
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
-fn build_digest_response(
+pub(crate) fn build_digest_response(
     username: &str,
     password: &str,
     realm: &str,
@@ -364,6 +364,8 @@ pub struct WebSocketTransport {
     server_brew_version: u8,
     /// Brew extensions offered by the server in the last WebSocket upgrade response
     server_brew_extensions: Vec<String>,
+    /// `X-Brew-Telemetry` and `X-Brew-Control` of the last WebSocket upgrade response
+    server_brew_links: (Option<String>, Option<String>),
 }
 
 impl WebSocketTransport {
@@ -380,6 +382,7 @@ impl WebSocketTransport {
             ping_seq: 0,
             server_brew_version: 0,
             server_brew_extensions: Vec::new(),
+            server_brew_links: (None, None),
         }
     }
 
@@ -634,6 +637,12 @@ impl NetworkTransport for WebSocketTransport {
             );
         }
 
+        // The addresses of the telemetry and the control listener, when the server gives them
+        // to this login (`link-announce`). Like the extensions they belong to this upgrade only.
+        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
+        self.server_brew_links =
+            (header(tetra_config::bluestation::X_BREW_TELEMETRY), header(tetra_config::bluestation::X_BREW_CONTROL));
+
         tracing::debug!("WebSocketTransport: WebSocket connected");
 
         // Set non-blocking for polling and TCP_NODELAY as recommended
@@ -833,6 +842,10 @@ impl NetworkTransport for WebSocketTransport {
 
     fn server_brew_extensions(&self) -> &[String] {
         &self.server_brew_extensions
+    }
+
+    fn server_brew_links(&self) -> (Option<&str>, Option<&str>) {
+        (self.server_brew_links.0.as_deref(), self.server_brew_links.1.as_deref())
     }
 }
 

@@ -8,6 +8,13 @@ pub struct TlCancelReq {
     pub handle: Todo,
 }
 
+/// Clause 20.3.5.1.1, advanced link
+/// TL-CANCEL request for every TL-SDU that waits for this MS or is on its way to it.
+#[derive(Debug, Clone)]
+pub struct TlaTlCancelReqAl {
+    pub main_address: TetraAddress,
+}
+
 /// advanced link
 #[derive(Debug, Clone)]
 pub struct TlConnectReq {
@@ -81,13 +88,33 @@ pub struct TlConnectConf {
     setup_report: Todo,
 }
 
-/// advanced link only
+/// Clause 20.3.5.1.3
+/// TL-DATA request for the advanced link: this primitive shall be used by the layer 2 service user to request
+/// transmission of a TL-SDU. An MS has at most one advanced link here (the original, acknowledged one), so its
+/// address is enough to name the link.
 #[derive(Debug, Clone)]
-pub struct TlDataReqAl;
+pub struct TlaTlDataReqAl {
+    pub main_address: TetraAddress,
+    pub tl_sdu: BitBuffer,
+    pub air_interface_encryption: Option<Todo>,
+
+    // Custom field for BS stack:
+    /// Tells what becomes of the TL-SDU, in place of TL-DATA confirm and TL-REPORT indication:
+    /// transmitted, then acknowledged or lost; discarded if the MS has not received it completely once.
+    pub tx_reporter: Option<TxReporter>,
+}
+
+/// Clause 20.3.5.1.3
+/// TL-DATA indication for the advanced link: this primitive shall be used by the layer 2 to deliver the received
+/// TL-SDU to the layer 2 service user.
 #[derive(Debug, Clone)]
-pub struct TlDataIndAl;
-#[derive(Debug, Clone)]
-pub struct TlDataConfAl;
+pub struct TlaTlDataIndAl {
+    pub main_address: TetraAddress,
+    pub link_id: LinkId,
+    pub endpoint_id: EndpointId,
+    pub tl_sdu: BitBuffer,
+    pub air_interface_encryption: Todo,
+}
 
 /// Clause 20.3.5.1.4
 /// TL-DATA request: this primitive shall be used by the layer 2 service user to request transmission of a TL-SDU. The
@@ -200,9 +227,14 @@ pub struct TlDisconnectInd;
 #[derive(Debug, Clone)]
 pub struct TlDisconnectConf;
 
-/// advanced link, BS only
+/// Clause 20.3.5.1.5a, advanced link, BS only
+/// TL-RECEIVE indication: this primitive shall be used by the layer 2 to report to the layer 2 service user that the
+/// reception of a TL-SDU has started or is ongoing on the layer 2.
 #[derive(Debug, Clone)]
-pub struct TlReceiveInd;
+pub struct TlaTlReceiveInd {
+    pub main_address: TetraAddress,
+    pub endpoint_id: EndpointId,
+}
 
 // advanced link
 #[derive(Debug, Clone)]

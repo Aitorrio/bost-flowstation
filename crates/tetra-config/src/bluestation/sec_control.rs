@@ -18,7 +18,9 @@ pub struct CfgControl {
     pub ca_cert: Option<String>,
     /// Optional (username, password) for HTTP Basic authentication
     pub credentials: Option<(String, SecretField)>,
-    /// Resolve the control channel from the selected primary Brew network.
+    /// Automatic mode: `host`, `port` and the login are those of the selected primary Brew
+    /// network. The control channel connects to the address that Brew server gives at the login
+    /// (`link-announce`, see [`super::LinkAnnounce`]), never to these values themselves.
     pub automatic: bool,
     /// Fleet Control: the server may manage this station (`fleet_control = true`). Off by
     /// default; switched on the Infrastructure page. See `Docs/fleet-control.md`.
@@ -61,39 +63,45 @@ fn default_enabled() -> bool {
     true
 }
 
+/// The login of the selected primary Brew network, when an automatic link may follow it: a
+/// base station, Brew over TLS, with a user and a password. Host, port, user, password.
+pub fn primary_brew_login(cfg: &StackConfig) -> Option<(String, u16, String, SecretField)> {
+    let b = cfg.brew.as_ref()?;
+    if cfg.stack_mode != StackMode::Bs
+        || !b.tls
+        || b.port == 0
+        || b.host.is_empty()
+        || b.host
+            .contains(|c: char| c.is_whitespace() || c.is_control() || "/@?#\\".contains(c))
+        || (b.host.contains(':') && b.host.parse::<std::net::Ipv6Addr>().is_err())
+    {
+        return None;
+    }
+    let user = b.username.as_ref().filter(|s| !s.is_empty() && *s != "0")?;
+    let password = b.password.as_ref().filter(|s| !s.as_ref().is_empty())?;
+    Some((b.host.clone(), b.port, user.clone(), password.clone()))
+}
+
 impl CfgControl {
     /// Network selection has already resolved [brew] or [networks.<primary>.brew].
     /// Never mix the selected login with a saved manual address, CA or TLS preference.
     pub fn from_primary_brew(cfg: &StackConfig, fleet_control: bool) -> Option<Self> {
-        let b = cfg.brew.as_ref()?;
-        if cfg.stack_mode != StackMode::Bs
-            || !b.tls
-            || b.port == 0
-            || b.host.is_empty()
-            || b.host
-                .contains(|c: char| c.is_whitespace() || c.is_control() || "/@?#\\".contains(c))
-            || (b.host.contains(':') && b.host.parse::<std::net::Ipv6Addr>().is_err())
-        {
-            return None;
-        }
-        let user = b.username.as_ref().filter(|s| !s.is_empty() && *s != "0")?;
-        let password = b.password.as_ref().filter(|s| !s.as_ref().is_empty())?;
+        let (host, port, user, password) = primary_brew_login(cfg)?;
         Some(Self {
             automatic: true,
-            host: b.host.clone(),
-            port: b.port,
+            host,
+            port,
             use_tls: true,
             ca_cert: None,
-            credentials: Some((user.clone(), password.clone())),
+            credentials: Some((user, password)),
             fleet_control,
         })
     }
 
-    /// The old Brew connection may remain up during calls while a profile change is pending.
-    pub fn matches_brew_peer(&self, peer: Option<&(String, u16, String)>) -> bool {
-        peer.is_some_and(|(host, port, user)| {
-            &self.host == host && self.port == *port && self.credentials.as_ref().is_some_and(|(u, _)| u == user)
-        })
+    /// The Brew login an automatic link belongs to: host, port and user.
+    pub fn brew_login(&self) -> Option<(&str, u16, &str)> {
+        self.automatic.then_some(())?;
+        Some((self.host.as_str(), self.port, self.credentials.as_ref()?.0.as_str()))
     }
 }
 

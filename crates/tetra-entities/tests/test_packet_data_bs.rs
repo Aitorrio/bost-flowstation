@@ -1,0 +1,534 @@
+//! Packet data over the air: radios open the WAP status page of a station that is made of the real
+//! UMAC, LLC, MLE and SNDCP. The radios are modelled in `packet_radio`.
+
+mod common;
+mod packet_radio;
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::ComponentTest;
+use packet_radio::{Browser, Burst, Habits, MCCH, Radio, Rng};
+use tetra_config::bluestation::sec_brew::{CfgBrewDto, apply_brew_patch};
+use tetra_config::bluestation::{CfgWapIp, CfgWapPage, StackMode};
+use tetra_core::tetra_entities::TetraEntity;
+use tetra_core::{BitBuffer, Direction, PhyBlockNum, Sap, TdmaTime, TimeslotOwner};
+use tetra_entities::sndcp::sndcp_bs::Sndcp;
+use tetra_entities::umac::umac_bs::UmacBs;
+use tetra_saps::control::call_control::{CallControl, Circuit, CircuitDlMediaSource};
+use tetra_saps::control::enums::circuit_mode_type::CircuitModeType;
+use tetra_saps::sapmsg::{SapMsg, SapMsgInner};
+use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
+use tetra_saps::tmv::{TmvUnitdataInd, TmvUnitdataReqSlot};
+
+const MAIN_CARRIER: u16 = 1521;
+const PDCH_TS: u8 = 4;
+/// In timeslots
+const SECOND: u32 = 71;
+
+/// A station with the WAP gateway switched on, and the air around it
+struct Cell {
+    test: ComponentTest,
+    /// Downlink time of the next tick
+    now: TdmaTime,
+    /// Downlink slots that are built but not yet over
+    on_air: Vec<TmvUnitdataReqSlot>,
+    rng: Rng,
+    /// Share of the slots that are lost on the way, in percent
+    loss: u32,
+    radios: Vec<Radio>,
+    packet_channel_in_use: bool,
+}
+
+impl Cell {
+    fn new(seed: u64, loss: u32, radios: Vec<Radio>) -> Self {
+        let mut config = ComponentTest::get_default_test_config(StackMode::Bs);
+        config.cell.wap_ip = Some(CfgWapIp {
+            enabled: true,
+            address: [10, 0, 0, 1],
+            port: 9200,
+            response_ttl: 32,
+            max_request_payload_bytes: 1024,
+        });
+        let now = TdmaTime { h: 0, m: 1, f: 1, t: 1 };
+        let mut test = ComponentTest::from_config(config, Some(now));
+        test.populate_entities(
+            vec![TetraEntity::Umac, TetraEntity::Llc, TetraEntity::Mle, TetraEntity::Sndcp],
+            vec![TetraEntity::Lmac, TetraEntity::Mm, TetraEntity::Cmce],
+        );
+        Cell {
+            test,
+            now,
+            on_air: Vec::new(),
+            rng: Rng::new(seed),
+            loss,
+            radios,
+            packet_channel_in_use: false,
+        }
+    }
+
+    fn tick(&mut self) {
+        // The uplink slot that arrives in this tick began two slots ago. Until then a radio has heard
+        // the downlink slots up to the one with the same number.
+        let uplink = self.now.add_timeslots(-2);
+        let (heard, on_air) = std::mem::take(&mut self.on_air)
+            .into_iter()
+            .partition(|slot| slot.ts.diff(uplink) <= 0);
+        self.on_air = on_air;
+        for slot in heard as Vec<TmvUnitdataReqSlot> {
+            for radio in &mut self.radios {
+                let lost = self.rng.percent(self.loss);
+                radio.downlink(slot.ts, (!lost).then_some(&slot));
+            }
+        }
+
+        let bursts: Vec<Burst> = self.radios.iter_mut().filter_map(|radio| radio.uplink(uplink)).collect();
+        for (i, burst) in bursts.iter().enumerate() {
+            let collides =
+                |other: &Burst| burst.block == other.block || burst.block == PhyBlockNum::Both || other.block == PhyBlockNum::Both;
+            let collision = bursts.iter().enumerate().any(|(j, other)| i != j && collides(other));
+            // On the packet channel a granted slot is marked as reserved
+            assert!(
+                !(collision && burst.reserved && uplink.t == PDCH_TS),
+                "somebody else sends in a granted slot at {uplink}"
+            );
+            // The lower MAC of the station keeps blocks with a wrong checksum to itself
+            if collision || self.rng.percent(self.loss) {
+                continue;
+            }
+            self.test.submit_message(SapMsg {
+                sap: Sap::TmvSap,
+                src: TetraEntity::Lmac,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TmvUnitdataInd(TmvUnitdataInd {
+                    carrier_num: MAIN_CARRIER,
+                    pdu: BitBuffer::from_bitstr(&burst.bits),
+                    block_num: burst.block,
+                    logical_channel: if burst.block == PhyBlockNum::Both {
+                        LogicalChannel::SchF
+                    } else {
+                        LogicalChannel::SchHu
+                    },
+                    crc_pass: true,
+                    scrambling_code: 864282631,
+                    rssi_dbfs: -40.0,
+                }),
+            });
+        }
+
+        self.test.run_stack(Some(1));
+        self.wait_for_web();
+        self.now = self.now.add_timeslots(1);
+        self.packet_channel_in_use = self
+            .test
+            .router
+            .get_entity(TetraEntity::Umac)
+            .and_then(|umac| umac.as_any_mut().downcast_mut::<UmacBs>())
+            .expect("the station has a UMAC")
+            .channel_scheduler
+            .is_pdch(PDCH_TS);
+        for msg in self.test.dump_sinks() {
+            match msg.msg {
+                SapMsgInner::TmvUnitdataReq(slot) => self.on_air.push(slot),
+                SapMsgInner::TmvUnitdataReqSlots(slots) => self.on_air.extend(slots.slots),
+                _ => {}
+            }
+        }
+    }
+
+    /// Runs until `done`, at most `seconds`
+    fn run_until(&mut self, seconds: u32, done: impl Fn(&Cell) -> bool) {
+        for _ in 0..seconds * SECOND {
+            if done(self) {
+                return;
+            }
+            self.tick();
+        }
+        let pages: Vec<_> = self.radios.iter().map(|radio| (radio.issi, radio.browser.pages.len())).collect();
+        panic!("not done after {seconds} s, pages: {pages:?}");
+    }
+
+    fn run_for(&mut self, timeslots: u32) {
+        for _ in 0..timeslots {
+            self.tick();
+        }
+    }
+
+    fn call_control(&mut self, control: CallControl) {
+        self.test.submit_message(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Cmce,
+            dest: TetraEntity::Umac,
+            msg: SapMsgInner::CmceCallControl(control),
+        });
+    }
+
+    /// A web page is being loaded, which takes real time. 1 ms of it is one timeslot then.
+    fn wait_for_web(&mut self) {
+        let sndcp = self.test.router.get_entity(TetraEntity::Sndcp);
+        let sndcp = sndcp.and_then(|sndcp| sndcp.as_any_mut().downcast_mut::<Sndcp>());
+        if sndcp.expect("the station has an SNDCP").is_loading() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn all_pages_arrived(&self) -> bool {
+        self.radios.iter().all(|radio| radio.browser.is_done())
+    }
+
+    /// The station marks the timeslot as an assigned control channel
+    fn packet_channel_in_use(&self) -> bool {
+        self.packet_channel_in_use
+    }
+}
+
+fn check_pages(browser: &Browser, wanted: usize) {
+    assert_eq!(browser.pages.len(), wanted);
+    for page in &browser.pages {
+        let page = std::str::from_utf8(page).expect("a page is text");
+        assert!(
+            page.contains("FlowStation") && page.trim_end().ends_with('>'),
+            "the whole page: {page}"
+        );
+    }
+}
+
+/// Collects the warnings of the station, which go to its operator as messages
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl Warnings {
+    /// Runs `test` and checks that the station has not warned of anything
+    fn none_in(test: impl FnOnce()) {
+        let warnings = Warnings::default();
+        tracing::subscriber::with_default(warnings.clone(), test);
+        assert_eq!(*warnings.0.lock().unwrap(), Vec::<String>::new());
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{field}: {value:?} ");
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0.lock().unwrap().push(text.0);
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn radio_as_in_the_field_log_opens_the_status_page() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        cell.run_until(5, Cell::all_pages_arrived);
+        check_pages(&cell.radios[0].browser, 1);
+        assert_eq!(cell.radios[0].timeslot(), PDCH_TS);
+
+        // About 8 s later the station sends it back to common control and gives the channel up
+        cell.run_until(10, |cell| cell.radios[0].timeslot() == MCCH);
+        assert_eq!(cell.radios[0].times_lost, 0, "it stays as long as the station wants");
+        cell.run_until(1, |cell| !cell.packet_channel_in_use());
+
+        // The next page needs a new channel, but no new PDP context
+        cell.radios[0].browser.open(1);
+        cell.run_until(5, Cell::all_pages_arrived);
+        check_pages(&cell.radios[0].browser, 2);
+        assert_eq!(cell.radios[0].times_on_channel, 2);
+        assert_eq!(cell.radios[0].browser.failures, 0);
+    });
+}
+
+#[test]
+fn pages_arrive_on_a_bad_channel() {
+    for seed in 0..12 {
+        let mut rng = Rng::new(seed);
+        let radios = (0..2)
+            .map(|i| Radio::new(2320972 + i, Habits::random(&mut rng), 2, seed * 10 + i as u64))
+            .collect();
+        let mut cell = Cell::new(seed, 20, radios);
+        cell.run_until(300, Cell::all_pages_arrived);
+        for radio in &cell.radios {
+            check_pages(&radio.browser, 2);
+        }
+        cell.run_until(60, |cell| {
+            !cell.packet_channel_in_use() && cell.radios.iter().all(|radio| radio.timeslot() == MCCH)
+        });
+    }
+}
+
+#[test]
+fn radios_share_the_packet_channel() {
+    let mut rng = Rng::new(3);
+    let radios = (0..6)
+        .map(|i| Radio::new(2320972 + i, Habits::random(&mut rng), 2, i as u64).later(rng.below(90)))
+        .collect();
+    let mut cell = Cell::new(3, 2, radios);
+    cell.run_until(60, Cell::all_pages_arrived);
+    for radio in &cell.radios {
+        check_pages(&radio.browser, 2);
+        assert_eq!(radio.browser.failures, 0);
+    }
+}
+
+#[test]
+fn call_takes_the_packet_channel_during_a_transfer() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(5, 0, vec![Radio::new(2320972, Habits::field(), 1, 5)]);
+        cell.run_until(5, |cell| cell.radios[0].timeslot() == PDCH_TS);
+        // The segments of the page are on their way now
+        cell.run_for(SECOND);
+        assert!(!cell.all_pages_arrived());
+
+        // CMCE reserves the timeslot and opens the circuit
+        cell.test
+            .config
+            .state_write()
+            .timeslot_alloc
+            .reserve(TimeslotOwner::Cmce, PDCH_TS)
+            .unwrap();
+        cell.call_control(CallControl::Open(Circuit {
+            direction: Direction::Both,
+            carrier_num: MAIN_CARRIER,
+            ts: PDCH_TS,
+            peer_carrier_num: None,
+            peer_ts: None,
+            usage: 4,
+            circuit_mode: CircuitModeType::TchS,
+            speech_service: Some(0),
+            etee_encrypted: false,
+            dl_media_source: CircuitDlMediaSource::SwMI,
+        }));
+        cell.run_until(1, |cell| cell.radios[0].timeslot() == MCCH);
+        // It asks for the packet channel again and is not sent into the call
+        for _ in 0..5 * SECOND {
+            cell.tick();
+            assert!(cell.radios[0].timeslot() == MCCH && !cell.packet_channel_in_use());
+        }
+        assert!(cell.radios[0].rejections > 0);
+
+        cell.test
+            .config
+            .state_write()
+            .timeslot_alloc
+            .release(TimeslotOwner::Cmce, PDCH_TS)
+            .unwrap();
+        cell.call_control(CallControl::CloseSlot {
+            direction: Direction::Both,
+            carrier_num: MAIN_CARRIER,
+            ts: PDCH_TS,
+        });
+        cell.run_until(30, Cell::all_pages_arrived);
+        check_pages(&cell.radios[0].browser, 1);
+    });
+}
+
+#[test]
+fn radio_that_disappears_does_not_keep_the_packet_channel() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(6, 0, vec![Radio::new(2320972, Habits::field(), 1, 6)]);
+        cell.run_until(5, |cell| cell.radios[0].timeslot() == PDCH_TS);
+        cell.run_for(SECOND);
+        assert!(!cell.all_pages_arrived());
+
+        cell.radios.clear();
+        assert!(cell.packet_channel_in_use());
+        cell.run_until(30, |cell| !cell.packet_channel_in_use());
+    });
+}
+
+/// 25 radios open three pages each and keep going from one station to another meanwhile, without a word
+/// to the one they leave
+#[test]
+fn radios_roam_between_ten_stations() {
+    const PAGES: usize = 3;
+    let mut rng = Rng::new(8);
+    let mut cells: Vec<Cell> = (0..10).map(|seed| Cell::new(seed, 3, Vec::new())).collect();
+    for i in 0..25 {
+        let radio = Radio::new(2320972 + i, Habits::random(&mut rng), PAGES, i as u64).later(rng.below(360));
+        cells[rng.below(10) as usize].radios.push(radio);
+    }
+
+    let mut seconds = 0;
+    let mut moves = 0;
+    while !cells.iter().all(Cell::all_pages_arrived) {
+        assert!(seconds < 600, "not done after 10 minutes");
+        seconds += 1;
+        let (from, to) = (rng.below(10) as usize, rng.below(10) as usize);
+        if from != to && !cells[from].radios.is_empty() {
+            let i = rng.below(cells[from].radios.len() as u32) as usize;
+            let mut radio = cells[from].radios.remove(i);
+            radio.change_cell(cells[from].now, 18 + rng.below(36));
+            cells[to].radios.push(radio);
+            moves += 1;
+        }
+        for cell in &mut cells {
+            cell.run_for(SECOND);
+        }
+    }
+    assert!(moves >= 25);
+    let radios: Vec<_> = cells.iter().flat_map(|cell| &cell.radios).collect();
+    assert_eq!(radios.len(), 25);
+    for radio in radios {
+        check_pages(&radio.browser, PAGES);
+    }
+
+    // In the end every station has its timeslot back
+    for cell in &mut cells {
+        cell.run_until(60, |cell| {
+            !cell.packet_channel_in_use() && cell.radios.iter().all(|radio| radio.timeslot() == MCCH)
+        });
+    }
+}
+
+/// A web site with two pages, which takes `delay` for an answer. Returns its address.
+fn web_site(delay: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 1024];
+            let length = stream.read(&mut head).unwrap();
+            std::thread::sleep(delay);
+            let body = if head[..length].starts_with(b"GET /wetter ") {
+                "<html><body><h1>Wetter</h1><p>Sonnig, 25 Grad</p></body></html>".to_string()
+            } else {
+                format!("<html><body><h1>Verein</h1><a href=wetter>Wetter</a><p>{}</p></body></html>", "Funk ".repeat(200))
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+/// A radio opens the page of the operator's choice and follows a link in it
+fn open_web_page(delay: Duration, seconds: u32) -> Cell {
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+        brew: false,
+        custom: true,
+        url: web_site(delay),
+    });
+    cell.radios[0].browser.path = "/".to_string();
+    cell.run_until(seconds, Cell::all_pages_arrived);
+    let page = String::from_utf8(cell.radios[0].browser.pages[0].clone()).unwrap();
+    assert!(page.starts_with("<html><body>Verein<br/><a href=\"/u/") && page.ends_with("</body></html>"), "{page}");
+    assert!(page.contains("1/3 ") && page.len() <= 541, "{page}");
+
+    let link = page.split('"').nth(1).unwrap().to_string();
+    cell.radios[0].browser.path = link;
+    cell.radios[0].browser.open(1);
+    cell.run_until(seconds, Cell::all_pages_arrived);
+    assert_eq!(
+        String::from_utf8_lossy(&cell.radios[0].browser.pages[1]),
+        "<html><body>Wetter<br/>Sonnig, 25 Grad<br/><a href=\"/\">Home</a></body></html>"
+    );
+    assert_eq!(cell.radios[0].browser.failures, 0);
+    cell
+}
+
+#[test]
+fn radio_opens_a_web_page_of_the_operator() {
+    Warnings::none_in(|| {
+        let mut cell = open_web_page(Duration::ZERO, 10);
+        assert_eq!(cell.radios[0].times_on_channel, 1);
+        // The status page is still there
+        cell.radios[0].browser.path = "/status.xhtml".to_string();
+        cell.radios[0].browser.open(1);
+        cell.run_until(10, Cell::all_pages_arrived);
+        assert!(String::from_utf8_lossy(&cell.radios[0].browser.pages[2]).contains("Welcome to FlowStation"));
+    });
+}
+
+/// The answer comes after the station has sent the radio back to common control. The radio gets it when
+/// it repeats its request.
+#[test]
+fn slow_web_page_arrives_with_the_repeated_request() {
+    Warnings::none_in(|| {
+        let cell = open_web_page(Duration::from_millis(1000), 60);
+        assert!(cell.radios[0].times_on_channel > 1);
+    });
+}
+
+/// A Brew server whose start page names the radio that asks. Returns its port.
+fn brew_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 2048];
+            let length = stream.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
+            assert!(head.starts_with("get /brew/wap http"), "{head}");
+            let issi = head.lines().find_map(|line| line.strip_prefix("x-brew-issi: "));
+            let (status, body) = match issi {
+                Some(issi) if head.contains("authorization: digest username=\"100001\"") => ("200 OK", format!("<p>Radio {issi}</p>")),
+                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", String::new()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+fn show_brew_server(cell: &mut Cell, port: u16, username: u32, password: &str) {
+    let mut config = (*cell.test.config.config()).clone();
+    config.brew = Some(apply_brew_patch(CfgBrewDto {
+        host: "127.0.0.1".to_string(),
+        port,
+        username,
+        password: password.to_string(),
+        ..Default::default()
+    }));
+    config.cell.wap_page = CfgWapPage {
+        brew: true,
+        custom: false,
+        url: String::new(),
+    };
+    cell.test.config.replace_config(config).unwrap();
+}
+
+#[test]
+fn radios_open_the_pages_of_the_brew_server() {
+    let issis = [2320972, 2320973, 2320974];
+    let mut cell = Cell::new(1, 0, (1..).zip(issis).map(|(seed, issi)| Radio::new(issi, Habits::field(), 1, seed)).collect());
+    show_brew_server(&mut cell, brew_server(), 100001, "secret");
+    for radio in &mut cell.radios {
+        radio.browser.path = "/".to_string();
+    }
+    cell.run_until(30, Cell::all_pages_arrived);
+    for (radio, issi) in cell.radios.iter().zip(issis) {
+        assert_eq!(
+            String::from_utf8_lossy(&radio.browser.pages[0]),
+            format!("<html><body>Radio {issi}</body></html>")
+        );
+    }
+}

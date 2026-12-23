@@ -927,15 +927,9 @@ impl<T: NetworkTransport> BrewWorker<T> {
                     }
                     tracing::info!("BrewWorker: transport connected");
                     let server_version = self.transport.server_brew_version();
+                    self.note_login_answer();
                     {
                         let mut state = self.config.state_write();
-                        state.brew_server_extensions = self.transport.server_brew_extensions().to_vec();
-                        let b = &self.brew_config;
-                        state.brew_fleet_peer = if b.tls && crate::net_control::fleet::offered(&state.brew_server_extensions) {
-                            b.username.as_ref().map(|u| (b.host.clone(), b.port, u.clone()))
-                        } else {
-                            None
-                        };
                         // A new list comes after the announcement, if the server offers one.
                         state.brew_cell_directory = None;
                         // Likewise the group rules (a server without `group-access`: all open).
@@ -962,7 +956,6 @@ impl<T: NetworkTransport> BrewWorker<T> {
 
             // Run the message loop until error or clean shutdown
             let result = self.message_loop();
-            self.config.state_write().brew_fleet_peer = None;
             match result {
                 Ok(()) => {
                     tracing::info!("BrewWorker: connection closed normally");
@@ -978,6 +971,28 @@ impl<T: NetworkTransport> BrewWorker<T> {
                     delay = self.brew_config.reconnect_delay;
                 }
             }
+        }
+    }
+
+    /// The Brew login was answered: keep what the server offers and what it told this login
+    /// about the telemetry and the control link (`link-announce`). Only an answer to a login
+    /// over TLS with a user and a password is taken: the automatic links send that login to
+    /// the address given here. Every login replaces what the one before was told.
+    fn note_login_answer(&self) {
+        let mut state = self.config.state_write();
+        state.brew_server_extensions = self.transport.server_brew_extensions().to_vec();
+        let b = &self.brew_config;
+        let offered = state.brew_server_extensions.iter().any(|e| e == tetra_config::bluestation::LINK_ANNOUNCE_EXT);
+        let peer = (b.tls && b.password.as_ref().is_some_and(|p| !p.as_ref().is_empty()))
+            .then(|| b.username.as_ref().filter(|u| !u.is_empty() && *u != "0").map(|u| (b.host.clone(), b.port, u.clone())))
+            .flatten();
+        let (telemetry, control) = self.transport.server_brew_links();
+        state.link_announce.replace(peer, offered, telemetry, control);
+        if offered {
+            tracing::info!(
+                "BrewWorker: server gave the telemetry address {:?} and the control address {:?} for this login",
+                state.link_announce.telemetry, state.link_announce.control
+            );
         }
     }
 
@@ -2779,6 +2794,51 @@ password = "x"
         let (event_tx, _event_rx) = bounded(16);
         let (_command_tx, command_rx) = bounded(16);
         BrewWorker::new(config(""), event_tx, command_rx, transport)
+    }
+
+    /// `link-announce`: the answer to the Brew login says where the telemetry and the control
+    /// link of this login are. It is kept for the automatic links, taken only from a login
+    /// over TLS with a user and a password, and replaced by every later login.
+    #[test]
+    fn the_brew_login_answer_is_kept_for_the_automatic_links() {
+        use tetra_config::bluestation::{AnnouncedLink, AutoLink, AutoLinkState};
+        let tls = |text: &str| -> SharedConfig {
+            let cfg = tetra_config::bluestation::parsing::from_toml_str(&CONFIG.replace("tls = false", text)).expect("test config parses");
+            SharedConfig::from_parts(cfg, None)
+        };
+        let login = |cfg: SharedConfig, transport: MockTransport| {
+            let (event_tx, _event_rx) = bounded(16);
+            let (_command_tx, command_rx) = bounded(16);
+            let mut w = BrewWorker::new(cfg, event_tx, command_rx, transport);
+            w.transport.connect().unwrap();
+            w.note_login_answer();
+            w
+        };
+        let answer = || MockTransport::new().with_brew_extensions(&["bts-info", "link-announce"]).with_brew_links(Some("wss://tm.example:9001/"), Some("denied"));
+        let peer = ("brew.example", 3000u16, "1");
+
+        let cfg = tls("tls = true");
+        login(cfg.clone(), answer());
+        let first = cfg.state_read().link_announce.clone();
+        assert_eq!(first.peer, Some(("brew.example".to_string(), 3000, "1".to_string())));
+        assert_eq!(first.state(peer, AutoLink::Telemetry), AutoLinkState::Address { host: "tm.example".into(), port: 9001 });
+        assert_eq!(first.state(peer, AutoLink::Control), AutoLinkState::Denied);
+        assert_eq!(first.state(("other.example", 3000, "1"), AutoLink::Telemetry), AutoLinkState::Waiting, "said to another login");
+
+        // The next login replaces it, also with nothing: an older server, or the release taken back.
+        login(cfg.clone(), MockTransport::new().with_brew_extensions(&["bts-info"]).with_brew_links(Some("wss://tm.example:9001/"), None));
+        let second = cfg.state_read().link_announce.clone();
+        assert_eq!(second.generation, first.generation.wrapping_add(1));
+        assert_eq!((second.telemetry.clone(), second.control.clone()), (AnnouncedLink::None, AnnouncedLink::None), "headers without the extension say nothing");
+        assert_eq!(second.state(peer, AutoLink::Telemetry), AutoLinkState::NotOffered);
+
+        // A login without TLS is never followed: its password would go to the address in clear.
+        let clear = tls("tls = false");
+        login(clear.clone(), answer());
+        let state = clear.state_read().link_announce.clone();
+        assert!(state.peer.is_none() && state.telemetry == AnnouncedLink::None && state.control == AnnouncedLink::None);
+        assert_eq!(state.state(peer, AutoLink::Telemetry), AutoLinkState::Waiting);
+        assert!(clear.state_read().brew_server_extensions.iter().any(|e| e == "link-announce"), "the list of server features is kept as sent");
     }
 
     #[test]

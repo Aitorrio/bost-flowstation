@@ -43,11 +43,17 @@ async function exercise(reload) {
     }
     return elements.get(id);
   }
-  const core = {host: 'core.example.test', port: 443, available: true};
-  let active = false, fault = {};
+  // What the Brew server told this login: where the control link connects (or why not).
+  const core = {host: 'core.example.test', port: 443, available: true, url: 'wss://ctl.example.test:9001/'};
+  let active = false, fault = {}, told = 'address', telemetry = null;
   const fleet = () => ({
     enabled: active, connected: active, control_offered: active, ...fault, command: active ? 'on' : 'missing',
     automatic_target: core, offered: true, suspended: false, brew_login: '1000001',
+    links: {
+      possible: true, login: '1000001',
+      control: {selected: active, state: told, url: told === 'address' || told === 'refused' ? core.url : null, connected: active},
+      telemetry: {selected: false, state: 'address', url: 'wss://tel.example.test:9002/', connected: false},
+    },
   });
   const reply = data => ({ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data)});
   async function fetch(url, opts) {
@@ -59,7 +65,7 @@ async function exercise(reload) {
         return reply({
           command: active ? {enabled: true, automatic: true} : null, fleet_control: fleet(),
           cells: [{id: 0, primary: true, neighbours: [], location_area: 2}],
-          networks: [{name: 'home', mode: 'core'}], telemetry: null, presence_check_secs: 0,
+          networks: [{name: 'home', mode: 'core'}], telemetry, presence_check_secs: 0,
           reselect: {fast_threshold_db: 6, slow_threshold_db: 4, fast_hysteresis_db: 4, slow_hysteresis_db: 2},
         });
       case 'POST /api/fleet-control':
@@ -80,9 +86,10 @@ async function exercise(reload) {
     renderMaintBanner: skip,
     roamRenderCells: () => { element('rm-la-0').value = ctx.roamData.cells[0].location_area; },
     document: {
-      getElementById: element, querySelectorAll: () => [], createTextNode: x => x, createElement: () => ({}),
+      getElementById: element, querySelector: () => ({}), querySelectorAll: () => [], createTextNode: x => x, createElement: () => ({}),
     },
     confirm: text => { confirms.push(text); return true; },
+    alert: text => { messages.set('alert', text); },
     openSvcConfirm: async () => { confirms.push('revoke management'); return true; },
   });
   vm.runInContext(dashboard, ctx, {timeout: 1000});
@@ -117,6 +124,18 @@ async function exercise(reload) {
     assert.equal(element('fleet-badge-label').textContent, reason === 'fleet_desc' ? 'fleet_on' : 'offline');
     assert.ok(ctx.fleetRow().includes(' checked'), 'Connection status must not revoke permission');
   }
+  // An automatic channel says why it is down: the Brew server decides where it connects.
+  for (const [state, reason] of [['denied', 'link_denied'], ['not_offered', 'link_not_offered'], ['refused', 'link_refused']]) {
+    told = state;
+    fault = {connected: false, control_offered: false, suspended: true, auth_failed: state === 'refused'};
+    await ctx.refreshFleetControl();
+    assert.ok(ctx.fleetRow().includes(reason), reason);
+    assert.equal(element('fleet-badge-label').textContent, 'offline');
+    assert.ok(ctx.fleetRow().includes(' checked'), 'Connection status must not revoke permission');
+  }
+  told = 'address';
+  fault = {};
+  await ctx.refreshFleetControl();
   if (reload) await ctx.loadRoaming();
   assert.equal(element('rm-cmd-on').checked, true);
   assert.equal(await ctx.roamSave(), true);
@@ -142,6 +161,44 @@ async function exercise(reload) {
   assert.equal(await ctx.roamSave(), true);
   assert.equal(ctx.roamData.command.enabled, false);
   assert.deepEqual(requests.slice(before).map(r => r.route), ['POST /api/roaming', 'POST /api/roaming']);
+
+  // Telemetry on Automatic: only the mode and what the station says about itself are sent,
+  // never a receiver or a login (those come from the Brew server and the Brew login).
+  assert.equal(element('rm-tel-mode').value, 'disabled');
+  assert.ok(!Object.hasOwn(requests.at(-1).body, 'telemetry'), 'An unchanged Off is not sent');
+  element('rm-tel-mode').value = 'auto';
+  element('rm-tel-host').value = 'unsaved.example.test';
+  element('rm-tel-site').value = ' Site ';
+  ctx.roamTelemetryState();
+  assert.equal(messages.get('rm-tel-state'), 'fc_auto · roam_link_down');
+  assert.equal(await ctx.roamSave(), true);
+  assert.deepEqual(requests.at(-1).body.telemetry, {enabled: true, automatic: true, site_name: 'Site', latitude: null, longitude: null});
+  assert.equal(ctx.roamData.telemetry.automatic, true);
+  // An unrelated save leaves the automatic link alone; a changed site name is sent.
+  assert.equal(await ctx.roamSave(), true);
+  assert.ok(!Object.hasOwn(requests.at(-1).body, 'telemetry'));
+  element('rm-tel-site').value = 'Other';
+  assert.equal(await ctx.roamSave(), true);
+  assert.deepEqual(requests.at(-1).body.telemetry, {enabled: true, automatic: true, site_name: 'Other', latitude: null, longitude: null});
+  // Half a position is refused before anything is sent.
+  const sent = requests.length;
+  element('rm-tel-lat').value = '48.2';
+  assert.equal(await ctx.roamSave(), false);
+  assert.equal(requests.length, sent);
+  assert.equal(messages.get('alert'), 'roam_tel_need_pos');
+  element('rm-tel-lat').value = '';
+  // Off keeps the mode on file: only the switch is sent.
+  element('rm-tel-mode').value = 'disabled';
+  assert.equal(await ctx.roamSave(), true);
+  assert.deepEqual(requests.at(-1).body.telemetry, {enabled: false});
+  assert.equal(ctx.roamData.telemetry.automatic, true);
+  // Manual sends the receiver as before.
+  element('rm-tel-mode').value = 'manual';
+  element('rm-tel-host').value = 'manual.example.test';
+  element('rm-tel-port').value = '9443';
+  assert.equal(await ctx.roamSave(), true);
+  const manual = requests.at(-1).body.telemetry;
+  assert.deepEqual([manual.enabled, manual.automatic, manual.host, manual.port], [true, false, 'manual.example.test', 9443]);
 }
 
 async function sdsSave(ok) {

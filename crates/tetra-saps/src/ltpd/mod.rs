@@ -141,11 +141,11 @@ pub struct LtpdMleOpenInd {
     pub mnc: Todo, // Current network
 }
 
+/// MLE-RECEIVE indication: the reception of data from the peer entity on the LLC has started or is ongoing. SwMI only.
 #[derive(Debug, Clone)]
 pub struct LtpdMleReceiveInd {
     pub endpoint_id: EndpointId,
-    pub received_tetra_address: Todo, // ITSI/GSSI
-    pub received_address_type: Todo,
+    pub received_tetra_address: TetraAddress, // ITSI/GSSI
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +221,8 @@ pub struct LtpdMleUnitdataInd {
     pub sdu: BitBuffer,
     pub endpoint_id: EndpointId,
     pub link_id: LinkId,
+    /// Received on the advanced link of this MS, not on the basic link
+    pub advanced_link: bool,
     pub received_tetra_address: TetraAddress, // ITSI/GSSI
     pub chan_change_resp_req: bool,
     pub chan_change_handle: Option<Todo>,
