@@ -125,7 +125,12 @@ pub fn status_json(primary: &SharedConfig) -> Value {
     status["cells"] = cells.into();
     status["timeslot"] = packet_channel_timeslot().into();
     let page = primary.effective_wap_page();
-    status["page"] = json!({ "custom": page.custom, "url": page.url });
+    status["page"] = json!({
+        "brew": page.brew,
+        "custom": page.custom,
+        "url": page.url,
+        "brew_host": primary.config().brew.as_ref().filter(|b| b.username.is_some()).map(|b| b.host.clone()),
+    });
     status
 }
 

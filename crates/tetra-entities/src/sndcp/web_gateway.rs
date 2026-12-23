@@ -1,29 +1,38 @@
-//! The page of the operator's choice for the browser of a radio. The radio only ever talks to the WAP
-//! gateway of the station. This loads the page over the internet connection of the station, and hands it
-//! out in parts under paths of its own, together with the pages it links to on the same web site.
+//! The page of the operator's choice, or the pages of the Brew server, for the browser of a radio. The
+//! radio only ever talks to the WAP gateway of the station. This loads the page over the internet
+//! connection of the station, and hands it out in parts under paths of its own, together with the pages
+//! it links to on the same web site.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use reqwest::Url;
-use reqwest::blocking::{Client, Response};
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::blocking::{Client, ClientBuilder, RequestBuilder, Response};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
+use reqwest::{Certificate, StatusCode, Url};
+use tetra_config::bluestation::{CfgBrew, SecretField};
 
 use super::web_page::{Document, decode_text, escape};
+use crate::network::transports::websocket::{build_digest_response, parse_digest_challenge};
 use crate::packet_data;
 
 /// Shorter than the READY timer of the station, so that the radio is still on the packet data channel
 /// when its answer is there
 const LOAD_TIMEOUT: Duration = Duration::from_secs(6);
+/// The pages of the Brew server, on the address of its login
+const BREW_PATH: &str = "/brew/wap";
+const ISSI_HEADER: &str = "X-Brew-Issi";
 /// What is read of a web page
 const MAX_OCTETS: u64 = 512 * 1024;
 const MAX_LOADS: usize = 4;
 const MAX_REDIRECTS: usize = 5;
 /// For the next part of a page and for repeated requests
 const KEEP: Duration = Duration::from_secs(120);
+/// Pages of the Brew server, which show what is going on right now
+const KEEP_BREW: Duration = Duration::from_secs(30);
 const KEEP_FAILURE: Duration = Duration::from_secs(5);
 const MAX_DOCUMENTS: usize = 20;
 const MAX_LINKS: usize = 4000;
@@ -38,6 +47,10 @@ pub enum LoadError {
     /// The site sends the station on to this host
     OtherSite(String),
     NotText,
+    /// The Brew server has no WAP pages, or they are switched off
+    NoPages,
+    /// The address belongs to a private network
+    Private,
     Busy,
 }
 
@@ -49,16 +62,70 @@ impl fmt::Display for LoadError {
             LoadError::Status(status) => write!(f, "HTTP {status}"),
             LoadError::OtherSite(host) => write!(f, "Redirect to {host}"),
             LoadError::NotText => write!(f, "Not a text page"),
+            LoadError::NoPages => write!(f, "No WAP pages on the Brew server"),
+            LoadError::Private => write!(f, "Address not allowed"),
             LoadError::Busy => write!(f, "Too many requests"),
         }
+    }
+}
+
+/// The login of the station at its Brew server, and the radio that asks
+#[derive(Debug, Clone)]
+struct Login {
+    username: String,
+    password: SecretField,
+    issi: u32,
+}
+
+/// Where the pages for a radio come from
+#[derive(Debug, Clone)]
+pub struct Source {
+    start: Url,
+    login: Option<Login>,
+}
+
+impl Source {
+    /// The operator's page
+    pub fn web(start: Url) -> Source {
+        Source { start, login: None }
+    }
+
+    /// The pages of the Brew server for the radio `issi`. `None` without a login there.
+    pub fn brew(brew: &CfgBrew, issi: u32) -> Option<Source> {
+        let scheme = if brew.tls { "https" } else { "http" };
+        // An IPv6 address needs brackets
+        let host = if brew.host.contains(':') { format!("[{}]", brew.host) } else { brew.host.clone() };
+        Some(Source {
+            start: Url::parse(&format!("{scheme}://{host}:{}{BREW_PATH}", brew.port)).ok()?,
+            login: Some(Login {
+                username: brew.username.clone()?,
+                password: brew.password.clone()?,
+                issi,
+            }),
+        })
+    }
+
+    /// Whether `url` is one of the pages of the Brew server. Only these get to see its login.
+    fn is_brew_page(&self, url: &Url) -> bool {
+        let below = url.path().strip_prefix(BREW_PATH).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        self.login.is_some() && below && url.origin() == self.start.origin()
     }
 }
 
 /// A part of a web page
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    url: Url,
+    key: Key,
+    /// First page of the web site it belongs to
+    site: Url,
     page: usize,
+}
+
+/// What a loaded page is kept under: the pages of the Brew server differ from radio to radio
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    url: Url,
+    issi: Option<u32>,
 }
 
 pub enum Answer {
@@ -76,8 +143,8 @@ struct Kept {
 
 #[derive(Default)]
 pub struct WebGateway {
-    documents: BTreeMap<Url, Kept>,
-    loading: BTreeMap<Url, Receiver<Loaded>>,
+    documents: BTreeMap<Key, Kept>,
+    loading: BTreeMap<Key, Receiver<Loaded>>,
     links: Links,
 }
 
@@ -85,15 +152,28 @@ pub struct WebGateway {
 /// when the station has been restarted and has seen the link again.
 #[derive(Default)]
 struct Links {
-    by_key: BTreeMap<u32, Url>,
+    by_key: BTreeMap<u32, Link>,
     order: VecDeque<u32>,
 }
 
+struct Link {
+    url: Url,
+    /// First page of the web site it belongs to
+    site: Url,
+    /// The page set for the station when the link was shown
+    start: Url,
+}
+
 impl Links {
-    fn path(&mut self, url: &Url) -> String {
+    fn path(&mut self, url: &Url, site: &Url, start: &Url) -> String {
         // FNV-1a
         let key = url.as_str().bytes().fold(0x811c_9dc5u32, |hash, b| (hash ^ b as u32).wrapping_mul(0x0100_0193));
-        if self.by_key.insert(key, url.clone()).is_none() {
+        let link = Link {
+            url: url.clone(),
+            site: site.clone(),
+            start: start.clone(),
+        };
+        if self.by_key.insert(key, link).is_none() {
             self.order.push_back(key);
             if self.order.len() > MAX_LINKS
                 && let Some(oldest) = self.order.pop_front()
@@ -105,12 +185,12 @@ impl Links {
     }
 
     /// `/u/<key>` or `/u/<key>/<page>`
-    fn find(&self, path: &str) -> Option<(Url, usize)> {
+    fn find(&self, path: &str) -> Option<(&Link, usize)> {
         let (key, page) = path.strip_prefix("/u/")?.split_once('/').map_or((path.strip_prefix("/u/")?, 0), |(key, page)| {
             (key, page.parse().unwrap_or(0))
         });
-        let url = self.by_key.get(&u32::from_str_radix(key, 16).ok()?)?;
-        Some((url.clone(), page))
+        let link = self.by_key.get(&u32::from_str_radix(key, 16).ok()?)?;
+        Some((link, page))
     }
 }
 
@@ -138,33 +218,67 @@ fn same_site(start: &Url, url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") && below && start.port() == url.port()
 }
 
+/// Whether `ip` is an address of the internet, not of a private network or this machine
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            let shared = a == 100 && b & 0xC0 == 64;
+            let special = a == 0 || a >= 240 || (a == 192 && b == 0 && c == 0) || (a == 198 && b & 0xFE == 18);
+            let private = ip.is_private() || ip.is_loopback() || ip.is_link_local();
+            !(shared || special || private || ip.is_multicast() || ip.is_documentation())
+        }
+        IpAddr::V6(ip) => match ip.segments() {
+            // An IPv4 address behind NAT64 or 6to4
+            [0x64, 0xFF9B, 0, 0, 0, 0, high, low] | [0x2002, high, low, ..] => {
+                is_public(Ipv4Addr::from((high as u32) << 16 | low as u32).into())
+            }
+            [0x2001, second, ..] => second >= 0x200 && second != 0x0DB8,
+            [first, ..] => first & 0xE000 == 0x2000,
+        },
+    }
+}
+
 impl WebGateway {
-    /// Answers the request for `uri` of a radio, with `start` as the operator's page and at most `max`
-    /// octets
-    pub fn request(&mut self, start: &Url, uri: &str, max: usize) -> Answer {
+    /// Answers the request for `uri` of a radio with at most `max` octets
+    pub fn request(&mut self, source: &Source, uri: &str, max: usize) -> Answer {
         self.collect();
-        let (url, page) = self
+        let start = &source.start;
+        let (url, site, page) = self
             .links
             .find(path_only(uri))
-            .filter(|(url, _)| same_site(start, url))
-            .unwrap_or_else(|| (start.clone(), 0));
-        let target = Target { url, page };
-        if let Some(page) = self.page(start, &target, max) {
+            .filter(|(link, _)| link.start == *start && (source.is_brew_page(&link.url) || same_site(&link.site, &link.url)))
+            .map_or_else(|| (start.clone(), start.clone(), 0), |(link, page)| (link.url.clone(), link.site.clone(), page));
+        let login = source.login.as_ref().filter(|_| source.is_brew_page(&url)).cloned();
+        let issi = login.as_ref().map(|login| login.issi);
+        let target = Target {
+            key: Key { url, issi },
+            site,
+            page,
+        };
+        if let Some(page) = self.page(source, &target, max) {
             return Answer::Page(page);
         }
-        if !self.loading.contains_key(&target.url) {
+        if !self.loading.contains_key(&target.key) {
             if self.loading.len() >= MAX_LOADS {
-                return Answer::Page(self.failure(&target.url, &LoadError::Busy));
+                return Answer::Page(self.failure(source, &target, &LoadError::Busy));
             }
             let (tx, rx) = channel();
-            let (start, url) = (start.clone(), target.url.clone());
+            let (site, url) = (target.site.clone(), target.key.url.clone());
+            // The operator of the station has chosen the address of the web page. A link comes from
+            // whoever writes the pages of the Brew server.
+            let is_linked = source.login.is_some();
             let spawned = std::thread::Builder::new().name("wap-page".into()).spawn(move || {
-                let _ = tx.send(load(&start, &url));
+                let _ = tx.send(match login {
+                    Some(login) => load_brew_page(&url, &login),
+                    None if is_linked => load_linked(&site, url),
+                    None => load(&site, &url),
+                });
             });
             if spawned.is_err() {
-                return Answer::Page(self.failure(&target.url, &LoadError::Busy));
+                return Answer::Page(self.failure(source, &target, &LoadError::Busy));
             }
-            self.loading.insert(target.url.clone(), rx);
+            self.loading.insert(target.key.clone(), rx);
         }
         Answer::Loading(target)
     }
@@ -172,19 +286,19 @@ impl WebGateway {
     /// Takes over what has been loaded meanwhile
     pub fn collect(&mut self) {
         let documents = &mut self.documents;
-        self.loading.retain(|url, rx| {
+        self.loading.retain(|key, rx| {
             let document = match rx.try_recv() {
                 Ok(document) => document,
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => Err(LoadError::NoConnection),
             };
             match &document {
-                Ok(_) => tracing::info!("WAP: loaded {url}"),
-                Err(e) => tracing::info!("WAP: {url} not available: {e}"),
+                Ok(_) => tracing::info!("WAP: loaded {}", key.url),
+                Err(e) => tracing::info!("WAP: {} not available: {e}", key.url),
             }
             packet_data::on_web_page(document.as_ref().err().map(ToString::to_string));
             documents.insert(
-                url.clone(),
+                key.clone(),
                 Kept {
                     since: Instant::now(),
                     document,
@@ -192,9 +306,16 @@ impl WebGateway {
             );
             false
         });
-        documents.retain(|_, kept| kept.since.elapsed() < if kept.document.is_ok() { KEEP } else { KEEP_FAILURE });
+        documents.retain(|key, kept| {
+            kept.since.elapsed()
+                < match (&kept.document, key.issi) {
+                    (Err(_), _) => KEEP_FAILURE,
+                    (Ok(_), Some(_)) => KEEP_BREW,
+                    (Ok(_), None) => KEEP,
+                }
+        });
         while documents.len() > MAX_DOCUMENTS {
-            let Some(oldest) = documents.iter().min_by_key(|(_, kept)| kept.since).map(|(url, _)| url.clone()) else {
+            let Some(oldest) = documents.iter().min_by_key(|(_, kept)| kept.since).map(|(key, _)| key.clone()) else {
                 break;
             };
             documents.remove(&oldest);
@@ -202,18 +323,29 @@ impl WebGateway {
     }
 
     /// `None` as long as it is being loaded
-    pub fn page(&mut self, start: &Url, target: &Target, max: usize) -> Option<Vec<u8>> {
-        let document = match &self.documents.get(&target.url)?.document {
+    pub fn page(&mut self, source: &Source, target: &Target, max: usize) -> Option<Vec<u8>> {
+        let document = match &self.documents.get(&target.key)?.document {
             Ok(document) => document,
             Err(e) => {
                 let e = e.clone();
-                return Some(self.failure(&target.url, &e));
+                return Some(self.failure(source, target, &e));
             }
         };
         let links = &mut self.links;
-        let pages = document.paginate(max.saturating_sub(FRAME_OCTETS), |url| same_site(start, url).then(|| links.path(url)));
+        let (start, site) = (&source.start, &target.site);
+        let is_brew_page = target.key.issi.is_some();
+        let pages = document.paginate(max.saturating_sub(FRAME_OCTETS), |url| {
+            if source.is_brew_page(url) {
+                is_brew_page.then(|| links.path(url, start, start))
+            } else if is_brew_page {
+                // A web site of its own
+                matches!(url.scheme(), "http" | "https").then(|| links.path(url, url, start))
+            } else {
+                same_site(site, url).then(|| links.path(url, site, start))
+            }
+        });
         let index = target.page.min(pages.len() - 1);
-        let own = links.path(&target.url);
+        let own = links.path(&target.key.url, site, start);
         let mut nav = Vec::new();
         if index > 0 {
             nav.push(format!("<a href=\"{own}/{}\">&lt;&lt;</a>", index - 1));
@@ -224,7 +356,9 @@ impl WebGateway {
         if index + 1 < pages.len() {
             nav.push(format!("<a href=\"{own}/{}\">&gt;&gt;</a>", index + 1));
         }
-        if target.url != *start || index > 0 {
+        // The pages of the Brew server end with a link to its menu
+        let has_menu = is_brew_page && index + 1 == pages.len();
+        if (target.key.url != *start || index > 0) && !has_menu {
             nav.push("<a href=\"/\">Home</a>".to_string());
         }
         let text = if pages[index].is_empty() { "(empty page)" } else { &pages[index] };
@@ -232,8 +366,8 @@ impl WebGateway {
         Some(format!("<html><body>{text}{line}{}</body></html>", nav.join(" ")).into_bytes())
     }
 
-    fn failure(&mut self, url: &Url, error: &LoadError) -> Vec<u8> {
-        let retry = self.links.path(url);
+    fn failure(&mut self, source: &Source, target: &Target, error: &LoadError) -> Vec<u8> {
+        let retry = self.links.path(&target.key.url, &target.site, &source.start);
         let error: String = escape(&error.to_string()).chars().take(100).collect();
         format!(
             "<html><body>Page not available<br/>{error}<br/><a href=\"{retry}\">Retry</a> <a href=\"/status.wml?s=1\">Station</a></body></html>"
@@ -251,30 +385,100 @@ fn load(start: &Url, url: &Url) -> Loaded {
             attempt.follow()
         }
     });
-    let client = Client::builder()
-        .timeout(LOAD_TIMEOUT)
-        .redirect(redirects)
-        .user_agent("FlowStation-WAP")
-        .build()
-        .map_err(|_| LoadError::NoConnection)?;
-    let failed = |e: reqwest::Error| if e.is_timeout() { LoadError::Timeout } else { LoadError::NoConnection };
-    let response = client
-        .get(url.clone())
-        .header(ACCEPT, "text/vnd.wap.wml, application/vnd.wap.xhtml+xml, application/xhtml+xml, text/html, text/plain")
-        .send()
-        .map_err(failed)?;
-    read(response)
+    let client = build(client(redirects))?;
+    let response = get(&client, url).send().map_err(failed)?;
+    read(response, false)
 }
 
-fn read(response: Response) -> Loaded {
+fn client(redirects: reqwest::redirect::Policy) -> ClientBuilder {
+    Client::builder().timeout(LOAD_TIMEOUT).redirect(redirects).user_agent("FlowStation-WAP")
+}
+
+fn build(builder: ClientBuilder) -> Result<Client, LoadError> {
+    builder.build().map_err(|_| LoadError::NoConnection)
+}
+
+fn get(client: &Client, url: &Url) -> RequestBuilder {
+    client
+        .get(url.clone())
+        .header(ACCEPT, "text/vnd.wap.wml, application/vnd.wap.xhtml+xml, application/xhtml+xml, text/html, text/plain")
+}
+
+fn failed(e: reqwest::Error) -> LoadError {
+    if e.is_timeout() { LoadError::Timeout } else { LoadError::NoConnection }
+}
+
+/// A page of the Brew server, with the HTTP digest login of the station as at the Brew login
+fn load_brew_page(url: &Url, login: &Login) -> Loaded {
+    // Trusts the same certificates as the Brew connection
+    let mut builder = client(reqwest::redirect::Policy::none());
+    if url.scheme() == "https" {
+        for certificate in rustls_native_certs::load_native_certs().unwrap_or_default() {
+            if let Ok(certificate) = Certificate::from_der(&certificate) {
+                builder = builder.add_root_certificate(certificate);
+            }
+        }
+    }
+    let client = build(builder)?;
+    let challenge = get(&client, url).send().map_err(failed)?;
+    match challenge.status() {
+        StatusCode::UNAUTHORIZED => {}
+        StatusCode::NOT_FOUND => return Err(LoadError::NoPages),
+        _ => return read(challenge, false),
+    }
+    let params = challenge.headers().get(WWW_AUTHENTICATE).and_then(|value| value.to_str().ok());
+    let params = params.filter(|value| value.starts_with("Digest ")).map(parse_digest_challenge).ok_or(LoadError::Status(401))?;
+    let param = |key: &str| params.get(key).map_or("", String::as_str);
+    let path = url.query().map_or_else(|| url.path().to_string(), |query| format!("{}?{query}", url.path()));
+    let authorization = build_digest_response(
+        &login.username,
+        login.password.as_ref(),
+        param("realm"),
+        param("nonce"),
+        param("qop"),
+        &path,
+        "GET",
+        params.get("opaque").map(String::as_str),
+    );
+    let request = get(&client, url).header(AUTHORIZATION, authorization).header(ISSI_HEADER, login.issi);
+    let response = request.send().map_err(failed)?;
+    // Its refusals are pages for the radio too
+    read(response, true)
+}
+
+/// A page of a web site that the Brew server links to. Its addresses are checked, so that no link leads
+/// into the network of the station.
+fn load_linked(site: &Url, mut url: Url) -> Loaded {
+    for _ in 0..=MAX_REDIRECTS {
+        let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
+        let port = url.port_or_known_default().unwrap_or(80);
+        let addresses: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().map_err(|_| LoadError::NoConnection)?.collect();
+        if addresses.is_empty() || !addresses.iter().all(|address| is_public(address.ip())) {
+            return Err(LoadError::Private);
+        }
+        let client = build(client(reqwest::redirect::Policy::none()).no_proxy().resolve_to_addrs(&host, &addresses))?;
+        let response = get(&client, &url).send().map_err(failed)?;
+        let to = response.headers().get(LOCATION).and_then(|to| to.to_str().ok()).and_then(|to| url.join(to).ok());
+        match to.filter(|to| response.status().is_redirection() && same_site(site, to)) {
+            Some(to) => url = to,
+            None => return read(response, false),
+        }
+    }
+    Err(LoadError::OtherSite(url.host_str().unwrap_or_default().to_string()))
+}
+
+/// `keep_errors`: the text of an error response is a page too
+fn read(response: Response, keep_errors: bool) -> Loaded {
     let status = response.status();
     let base = response.url().clone();
     let header = |name| response.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or_default().to_string();
     if status.is_redirection() {
-        let to = base.join(&header(reqwest::header::LOCATION)).ok();
-        return Err(to.and_then(|to| to.host_str().map(str::to_string)).map_or(LoadError::Status(status.as_u16()), LoadError::OtherSite));
+        let to = base.join(&header(LOCATION)).ok();
+        let host = to.and_then(|to| to.host_str().map(str::to_string));
+        return Err(host.map_or(LoadError::Status(status.as_u16()), LoadError::OtherSite));
     }
-    if !status.is_success() {
+    let is_page = keep_errors && header(CONTENT_TYPE).starts_with("text/html");
+    if !status.is_success() && !is_page {
         return Err(LoadError::Status(status.as_u16()));
     }
     let content_type = header(CONTENT_TYPE).to_ascii_lowercase();
@@ -307,6 +511,11 @@ mod tests {
 
     /// A web server that answers the path with `reply(path)`: status line and headers, then the body
     fn serve(reply: impl Fn(&str) -> (String, Vec<u8>) + Send + 'static) -> (Url, Arc<AtomicUsize>) {
+        serve_heads(move |head| reply(head.split(' ').nth(1).unwrap_or("/")))
+    }
+
+    /// The same for a reply that depends on the whole head of the request
+    fn serve_heads(reply: impl Fn(&str) -> (String, Vec<u8>) + Send + 'static) -> (Url, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -321,7 +530,7 @@ mod tests {
                 }
                 count.fetch_add(1, Ordering::SeqCst);
                 let head = String::from_utf8(head).unwrap();
-                let (header, body) = reply(head.split(' ').nth(1).unwrap_or("/"));
+                let (header, body) = reply(&head);
                 let _ = write!(stream, "HTTP/1.1 {header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = stream.write_all(&body);
             }
@@ -334,12 +543,16 @@ mod tests {
     }
 
     fn get(web: &mut WebGateway, start: &Url, uri: &str) -> String {
-        let page = match web.request(start, uri, MAX) {
+        get_from(web, &Source::web(start.clone()), uri)
+    }
+
+    fn get_from(web: &mut WebGateway, source: &Source, uri: &str) -> String {
+        let page = match web.request(source, uri, MAX) {
             Answer::Page(page) => page,
             Answer::Loading(target) => loop {
                 std::thread::sleep(Duration::from_millis(2));
                 web.collect();
-                if let Some(page) = web.page(start, &target, MAX) {
+                if let Some(page) = web.page(source, &target, MAX) {
                     break page;
                 }
             },
@@ -430,6 +643,134 @@ mod tests {
         assert!(page.contains("No connection") && page.contains("/status.wml"), "{page}");
         // Links of a page that was set before are not served any more
         assert!(get(&mut web, &nobody, &link(&menu, "moved")).contains("No connection"));
+    }
+
+    fn brew_config() -> CfgBrew {
+        let mut brew = tetra_config::bluestation::sec_brew::apply_brew_patch(Default::default());
+        (brew.port, brew.username, brew.password) = (3000, Some("100001".to_string()), Some("secret".to_string().into()));
+        brew
+    }
+
+    fn brew_source(server: &Url, issi: u32) -> Source {
+        let brew = CfgBrew {
+            host: server.host_str().unwrap().to_string(),
+            port: server.port().unwrap(),
+            tls: false,
+            ..brew_config()
+        };
+        Source::brew(&brew, issi).unwrap()
+    }
+
+    /// A Brew server that shows the asking radio its own ISSI. The page `closed` is not for 2320973.
+    fn brew_server() -> (Url, Arc<AtomicUsize>) {
+        serve_heads(|head| {
+            let path = head.split(' ').nth(1).unwrap();
+            let value = |name: &str| {
+                let line = head.lines().find(|line| line.to_ascii_lowercase().starts_with(&format!("{name}: ")))?;
+                Some(line[name.len() + 2..].to_string())
+            };
+            let Some(authorization) = value("authorization") else {
+                assert_eq!(value("x-brew-issi"), None, "only together with the login");
+                let challenge = "401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n1\", qop=\"auth\"";
+                return (challenge.to_string(), Vec::new());
+            };
+            let params = parse_digest_challenge(&authorization);
+            let md5 = |text: String| format!("{:x}", md5::compute(text));
+            let expected = md5(format!(
+                "{}:n1:{}:{}:auth:{}",
+                md5("100001:brew:secret".to_string()),
+                params["nc"],
+                params["cnonce"],
+                md5(format!("GET:{path}"))
+            ));
+            assert_eq!((params["response"].as_str(), params["uri"].as_str()), (expected.as_str(), path));
+            let issi = value("x-brew-issi").unwrap();
+            match path {
+                "/brew/wap" => html(&format!(
+                    "Radio {issi}<br><a href=/brew/wap/closed>closed</a><a href=/brew/session>session</a><a href=http://127.0.0.1:1/>router</a>"
+                )),
+                "/brew/wap/closed" if issi == "2320973" => {
+                    ("403 Forbidden\r\nContent-Type: text/html".to_string(), b"Not for this radio<br><a href=/brew/wap>Menu</a>".to_vec())
+                }
+                "/brew/wap/closed" => html("Positions<br><a href=/brew/wap>Menu</a>"),
+                _ => panic!("the login went to {path}"),
+            }
+        })
+    }
+
+    #[test]
+    fn brew_server_is_told_which_radio_asks() {
+        let (server, requests) = brew_server();
+        let mut web = WebGateway::default();
+        let (one, two) = (brew_source(&server, 2320972), brew_source(&server, 2320973));
+        let menu = get_from(&mut web, &one, "/");
+        assert!(menu.contains("Radio 2320972") && !menu.contains("Home"), "{menu}");
+        let closed = link(&menu, "closed");
+        let page = get_from(&mut web, &one, &closed);
+        assert!(page.starts_with("<html><body>Positions<br/><a href=\"/u/") && page.ends_with("\">Menu</a></body></html>"), "{page}");
+        assert!(get_from(&mut web, &one, &link(&page, "Menu")).contains("Radio 2320972"));
+        assert_eq!(requests.load(Ordering::SeqCst), 4, "the menu comes from memory");
+        // The other radio follows the same links, and never gets what was loaded for the first one
+        assert!(get_from(&mut web, &two, "/").contains("Radio 2320973"));
+        let page = get_from(&mut web, &two, &closed);
+        assert!(page.contains("Not for this radio") && !page.contains("Positions"), "{page}");
+    }
+
+    #[test]
+    fn links_of_the_brew_server_get_no_login_and_stay_out_of_the_network() {
+        let (server, requests) = brew_server();
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        let menu = get_from(&mut web, &source, "/");
+        for name in ["session", "router"] {
+            let page = get_from(&mut web, &source, &link(&menu, name));
+            assert!(page.contains("Address not allowed"), "{name}: {page}");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // With another page set the links of the Brew server lead to its start
+        let (start, _) = serve(|_| html("Start"));
+        assert!(get(&mut web, &start, &link(&menu, "closed")).contains("Start"));
+        for path in ["/brew/wap", "/brew/wap/a?b=1"] {
+            assert!(source.is_brew_page(&server.join(path).unwrap()), "{path}");
+        }
+        for url in ["/brew/wapx", "/brew/", "/brew/wap/../session", "http://127.0.0.1:1/brew/wap", "https://127.0.0.1/brew/wap"] {
+            assert!(!source.is_brew_page(&server.join(url).unwrap()), "{url}");
+        }
+    }
+
+    #[test]
+    fn brew_server_without_pages_is_named() {
+        for (reply, expected) in [
+            ("404 Not Found", "No WAP pages on the Brew server"),
+            ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n1\", qop=\"auth\"", "HTTP 401"),
+            ("401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"brew\"", "HTTP 401"),
+        ] {
+            let (server, _) = serve(move |_| (reply.to_string(), Vec::new()));
+            let page = get_from(&mut WebGateway::default(), &brew_source(&server, 2320972), "/");
+            assert!(page.contains(expected) && page.contains("/status.wml"), "{page}");
+        }
+        let anonymous = CfgBrew { username: None, ..brew_config() };
+        assert!(Source::brew(&anonymous, 2320972).is_none());
+        let secure = CfgBrew {
+            host: "2001:db8::1".to_string(),
+            tls: true,
+            ..brew_config()
+        };
+        let source = Source::brew(&secure, 1).unwrap();
+        assert_eq!(source.start.as_str(), "https://[2001:db8::1]:3000/brew/wap");
+    }
+
+    #[test]
+    fn private_addresses_are_told_apart() {
+        for ip in ["8.8.8.8", "192.0.1.1", "100.128.0.1", "2a01:4f8::1", "2001:4860:4860::8888", "64:ff9b::808:808"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255",
+            "::1", "::", "fe80::1", "fd00::1", "ff02::1", "::ffff:192.168.1.1", "64:ff9b::c0a8:101", "2002:c0a8:101::1", "2001:db8::1", "2001::1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     #[test]

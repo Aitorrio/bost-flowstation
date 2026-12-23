@@ -337,6 +337,12 @@ fn apply_air_hold(shared: &SharedConfig, hold: AirHold) {
     }
 }
 
+/// What the dashboard set since the start is in the config file too, so after a reload the file
+/// counts: otherwise a change made from the Brew server would only show after a restart.
+fn follow_saved_wap_page(shared: &SharedConfig) {
+    shared.state_write().wap_page_override = None;
+}
+
 /// How a removed cell leaves: its radios keep their registrations when another cell of the
 /// linked network serves the same location area (they reselect there without registering, TS
 /// 100 392-2 clause 16.4.1.0, and the site switch counts them there), else they are dropped.
@@ -401,6 +407,7 @@ pub fn reload_with(
     let dashboard = new.dashboard.clone();
     let link = (old.brew.is_some(), new.brew.is_some());
     primary.replace_config(new)?;
+    follow_saved_wap_page(primary);
     apply_air_hold(primary, primary_hold);
     match link {
         (false, true) if single_cell => {
@@ -430,6 +437,7 @@ pub fn reload_with(
     let cells = 1 + derived.len();
     for (shared, cell, hold) in derived {
         shared.replace_config(cell)?;
+        follow_saved_wap_page(shared);
         apply_air_hold(shared, hold);
     }
     for (id, how) in stopped {
@@ -465,6 +473,18 @@ mod tests {
 
     fn base() -> StackConfig {
         parsing::from_toml_str(include_str!("../../../example_config/config.toml")).expect("example config parses")
+    }
+
+    #[test]
+    fn a_reload_replaces_the_wap_page_set_on_the_dashboard() {
+        let shared = SharedConfig::from_parts(base(), None);
+        let shown = |brew, url: &str| tetra_config::bluestation::CfgWapPage { brew, custom: !brew, url: url.to_string() };
+        shared.state_write().wap_page_override = Some(shown(false, "http://dashboard.example/"));
+        let mut new = base();
+        new.cell.wap_page = shown(true, "");
+        let report = reload(&shared, &[], new).unwrap();
+        assert!(report.restart.is_empty(), "{:?}", report.restart);
+        assert!(shared.effective_wap_page().brew);
     }
 
     /// The example config with additional cells (`[[cells]]` entries appended).

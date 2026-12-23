@@ -873,6 +873,8 @@ main_carrier_number = 1586
             page("custom_page = true\ncustom_url = \" http://example.org/ \"").active_url(),
             Some("http://example.org/")
         );
+        let brew = page("brew_page = true\ncustom_page = true\ncustom_url = \"http://example.org/\"");
+        assert!(brew.brew && brew.active_url().is_none());
     }
 
     #[test]

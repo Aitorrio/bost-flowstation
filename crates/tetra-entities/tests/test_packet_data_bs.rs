@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use common::ComponentTest;
 use packet_radio::{Browser, Burst, Habits, MCCH, Radio, Rng};
+use tetra_config::bluestation::sec_brew::{CfgBrewDto, apply_brew_patch};
 use tetra_config::bluestation::{CfgWapIp, CfgWapPage, StackMode};
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BitBuffer, Direction, PhyBlockNum, Sap, TdmaTime, TimeslotOwner};
@@ -427,6 +428,7 @@ fn web_site(delay: Duration) -> String {
 fn open_web_page(delay: Duration, seconds: u32) -> Cell {
     let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
     cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+        brew: false,
         custom: true,
         url: web_site(delay),
     });
@@ -469,4 +471,64 @@ fn slow_web_page_arrives_with_the_repeated_request() {
         let cell = open_web_page(Duration::from_millis(1000), 60);
         assert!(cell.radios[0].times_on_channel > 1);
     });
+}
+
+/// A Brew server whose start page names the radio that asks. Returns its port.
+fn brew_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 2048];
+            let length = stream.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
+            assert!(head.starts_with("get /brew/wap http"), "{head}");
+            let issi = head.lines().find_map(|line| line.strip_prefix("x-brew-issi: "));
+            let (status, body) = match issi {
+                Some(issi) if head.contains("authorization: digest username=\"100001\"") => ("200 OK", format!("<p>Radio {issi}</p>")),
+                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", String::new()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+fn show_brew_server(cell: &mut Cell, port: u16, username: u32, password: &str) {
+    let mut config = (*cell.test.config.config()).clone();
+    config.brew = Some(apply_brew_patch(CfgBrewDto {
+        host: "127.0.0.1".to_string(),
+        port,
+        username,
+        password: password.to_string(),
+        ..Default::default()
+    }));
+    config.cell.wap_page = CfgWapPage {
+        brew: true,
+        custom: false,
+        url: String::new(),
+    };
+    cell.test.config.replace_config(config).unwrap();
+}
+
+#[test]
+fn radios_open_the_pages_of_the_brew_server() {
+    let issis = [2320972, 2320973, 2320974];
+    let mut cell = Cell::new(1, 0, (1..).zip(issis).map(|(seed, issi)| Radio::new(issi, Habits::field(), 1, seed)).collect());
+    show_brew_server(&mut cell, brew_server(), 100001, "secret");
+    for radio in &mut cell.radios {
+        radio.browser.path = "/".to_string();
+    }
+    cell.run_until(30, Cell::all_pages_arrived);
+    for (radio, issi) in cell.radios.iter().zip(issis) {
+        assert_eq!(
+            String::from_utf8_lossy(&radio.browser.pages[0]),
+            format!("<html><body>Radio {issi}</body></html>")
+        );
+    }
 }

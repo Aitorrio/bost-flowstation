@@ -59,9 +59,12 @@ pub struct CfgWapIp {
     pub max_request_payload_bytes: usize,
 }
 
-/// The page the WAP gateway shows: its own status page, or a web page of the operator's choice.
+/// The page the WAP gateway shows: its own status page, the pages of the Brew server, or a web page of
+/// the operator's choice.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CfgWapPage {
+    /// Show the pages of the Brew server, whatever `custom` says
+    pub brew: bool,
     /// Show `url` instead of the status page
     pub custom: bool,
     /// Address of the web page. Kept while `custom` is off.
@@ -71,7 +74,7 @@ pub struct CfgWapPage {
 impl CfgWapPage {
     /// The web page to show, or `None` for the status page of the station
     pub fn active_url(&self) -> Option<&str> {
-        Some(self.url.as_str()).filter(|url| self.custom && (url.starts_with("http://") || url.starts_with("https://")))
+        Some(self.url.as_str()).filter(|url| self.custom && !self.brew && (url.starts_with("http://") || url.starts_with("https://")))
     }
 }
 
@@ -84,6 +87,7 @@ pub struct WapIpDto {
     pub port: Option<u16>,
     pub response_ttl: Option<u8>,
     pub max_request_payload_bytes: Option<usize>,
+    pub brew_page: Option<bool>,
     pub custom_page: Option<bool>,
     pub custom_url: Option<String>,
 }
@@ -349,7 +353,7 @@ pub struct CfgCellInfo {
     /// WAP-IP packet-data gateway, configured via `[cell_info.wap_ip]`. Enabled by presence of the
     /// sub-section together with its `enabled` flag; must agree with `sndcp_service`.
     pub wap_ip: Option<CfgWapIp>,
-    /// What the WAP gateway shows (`custom_page` and `custom_url` in `[cell_info.wap_ip]`).
+    /// What the WAP gateway shows (`brew_page`, `custom_page` and `custom_url` in `[cell_info.wap_ip]`).
     pub wap_page: CfgWapPage,
 
     /// Neighbor cells to include in D-NWRK-BROADCAST for cell reselection.
@@ -620,6 +624,7 @@ pub fn cell_dto_to_cfg(ci: CellInfoDto) -> CfgCellInfo {
             text: h.text.unwrap_or_default(),
         }),
         wap_page: ci.wap_ip.as_ref().map_or_else(CfgWapPage::default, |w| CfgWapPage {
+            brew: w.brew_page.unwrap_or(false),
             custom: w.custom_page.unwrap_or(false),
             url: w.custom_url.as_deref().unwrap_or_default().trim().to_string(),
         }),

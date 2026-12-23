@@ -48,6 +48,7 @@ address                   = "10.0.0.1"  # BS gateway IPv4 the radio targets — 
 port                      = 9200        # UDP port the radio sends the WAP request to
 response_ttl              = 32          # IPv4 TTL on the downlink reply
 max_request_payload_bytes = 1024        # cap on an inbound request, in bytes (1–1024)
+brew_page                 = false       # true: show the WAP pages of the Brew server
 custom_page               = false       # true: show the web page below instead of the status page
 custom_url                = "https://example.org/"
 ```
@@ -61,6 +62,7 @@ custom_url                = "https://example.org/"
 | `port` | integer | `9200` | UDP port. `0` is rejected (falls back to the default). |
 | `response_ttl` | integer | `32` | TTL on the reply datagram. `0` is rejected. |
 | `max_request_payload_bytes` | integer | `1024` | Inbound request cap; clamped to `1`–`1024`. |
+| `brew_page` | bool | `false` | Show the WAP pages of the Brew server, fetched with the login of `[brew]`. Goes before `custom_page`. |
 | `custom_page` | bool | `false` | Show the web page `custom_url` instead of the status page. |
 | `custom_url` | string | `""` | Address of that web page, `http://` or `https://`. |
 
@@ -80,8 +82,8 @@ Use the same `address` and `port` you set above. The status page is served at
 
 ## A web page of your choice
 
-On the dashboard page **WAP/Packet data** switch on "Show a web page of your
-choice instead of the status page", enter its address and save. It applies from
+On the dashboard page **WAP/Packet data** choose **Custom URL**, enter the
+address and save. It applies from
 the next request on, without a restart. The homepage in the radio stays as it is:
 the radio only ever talks to the gateway address, and the station loads the web
 page over its own internet connection.
@@ -98,6 +100,24 @@ page over its own internet connection.
   cannot be loaded, the radio shows the reason and a link to try again; the
   dashboard page shows the same under "Last loaded".
 - The status page stays available under `/status.wml`.
+
+## Pages of the Brew server
+
+With the choice **Brew server** (`brew_page = true`) the station shows the WAP
+pages of the Brew server it is logged in to (brew-server 2.0.12 or newer): a menu
+with stations, radios, positions, own pages and links. It is put together on the
+server's dashboard under Integrations, **WAP**, with rights per ISSI.
+
+- The station fetches `/brew/wap/` from the host and port in `[brew]`, with the
+  same login and the same protection: over TLS if the Brew link uses it.
+- It tells the server the ISSI of the asking radio. The server shows a radio
+  only what is open for it, while it is registered on this station.
+- The login goes to no other server. Links to other web sites are loaded without
+  it and do not lead into your network.
+- With Fleet Control the choice can also be made on the server (Fleet Control, Edit,
+  card **WAP / packet data**). It applies at once and replaces what was set here.
+- An older server has no such pages; the radio then shows "No WAP pages on the
+  Brew server".
 
 ## Verifying it works
 

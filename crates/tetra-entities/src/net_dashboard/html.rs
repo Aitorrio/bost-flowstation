@@ -1289,7 +1289,12 @@ input[type="radio"]{accent-color:var(--accent);}
 #page-packetdata .help-text{padding:12px 18px;margin:0;}
 @media(max-width:700px){#page-packetdata .stat-grid{grid-template-columns:1fr 1fr;}}
 #page-packetdata.one-cell .pd-cell{display:none;}
-#page-packetdata .sw-row{padding-left:18px;padding-right:18px;}
+#page-packetdata .pd-choices label{display:flex;align-items:center;gap:12px;padding:12px 18px;cursor:pointer;}
+#page-packetdata .pd-choices label + label{border-top:1px solid var(--border);}
+#page-packetdata .pd-choices label:has(:disabled){cursor:default;color:var(--text3);}
+#page-packetdata .pd-choices input{flex:none;width:18px;height:18px;margin:0;}
+#page-packetdata .pd-host{color:var(--text3);overflow-wrap:anywhere;}
+#page-packetdata .pd-url[hidden]{display:none;}
 #page-packetdata .pd-url{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;padding:12px 18px 0;}
 #page-packetdata .pd-url label{flex:0 1 252px;}
 #page-packetdata .pd-url input{flex:1 1 260px;min-width:0;}
@@ -6682,15 +6687,16 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
           <div class="card-actions"><button class="btn btn-primary" id="pd-page-save" onclick="pdSavePage()"><span class="btn-icon" data-icon="save"></span><span data-i18n="save">Save</span></button></div>
         </div>
         <div class="card-body">
-          <label class="sw-row">
-            <span class="sw-text"><span data-i18n="pd_custom">Show a web page of your choice instead of the status page</span></span>
-            <span class="sw"><input type="checkbox" id="pd-custom" onchange="pdPageEdited()"><i></i></span>
-          </label>
-          <div class="pd-url">
+          <div class="pd-choices" role="radiogroup" aria-label="Page on the radio" data-i18n-aria-label="pd_page">
+            <label><input type="radio" name="pd-source" value="station" onchange="pdPageEdited()" checked><span data-i18n="pd_station">Status page of the station</span></label>
+            <label><input type="radio" name="pd-source" value="brew" onchange="pdPageEdited()"><span><span data-i18n="pd_brew">Brew server</span> <span class="pd-host" id="pd-brew-host"></span></span></label>
+            <label><input type="radio" name="pd-source" value="custom" onchange="pdPageEdited()"><span data-i18n="pd_custom">Custom URL</span></label>
+          </div>
+          <div class="pd-url" id="pd-url-row">
             <label for="pd-url" data-i18n="pd_url">Address of the web page</label>
             <input type="url" id="pd-url" class="form-input" maxlength="300" placeholder="https://example.org/" autocomplete="off" autocapitalize="off" spellcheck="false" oninput="pdPageEdited()">
           </div>
-          <div class="help-text" data-i18n="pd_page_help"></div>
+          <div class="help-text" id="pd-page-help"></div>
           <div class="info-grid"><div class="info-row"><div class="info-key" data-i18n="pd_loaded">Last loaded</div><div class="info-val" id="pd-loaded">—</div></div></div>
           <div class="config-msg" id="pd-page-msg" role="status"></div>
         </div>
@@ -8768,7 +8774,12 @@ const LANGS={
     registered_terminals:'Registered Radios',
     packetdata:'WAP/Packet data',
     pd_page:'Page on the radio',
-    pd_custom:'Show a web page of your choice instead of the status page',
+    pd_station:'Status page of the station',
+    pd_brew:'Brew server',
+    pd_brew_none:'no login set up',
+    pd_custom:'Custom URL',
+    pd_station_help:'Every radio sees the short status page of this station.',
+    pd_brew_help:'The station fetches the pages from the Brew server it is logged in to and tells it which radio is asking. Menu, own pages and rights are set there under Integrations, WAP. The address in the radio stays the same. The status page stays available under /status.wml.',
     pd_url:'Address of the web page',
     pd_page_help:'The station loads the page over its own internet connection and passes on text and links, in small parts. The address in the radio stays the same. Radios reach only this web site, no pictures, scripts or logins. The status page stays available under /status.wml.',
     pd_loaded:'Last loaded',
@@ -9963,7 +9974,12 @@ const LANGS={
     rf_cal_bad_val:'Einen Hex-Wert eintragen (z. B. 3f).',
     packetdata:'WAP/Paketdaten',
     pd_page:'Seite am Funkgerät',
-    pd_custom:'Eigene Webseite statt der Statusseite zeigen',
+    pd_station:'Statusseite der Station',
+    pd_brew:'Brew-Server',
+    pd_brew_none:'keine Anmeldung eingerichtet',
+    pd_custom:'Custom URL',
+    pd_station_help:'Jedes Funkgerät sieht die kurze Statusseite dieser Station.',
+    pd_brew_help:'Die Station holt die Seiten von dem Brew-Server, an dem sie angemeldet ist, und sagt ihm, welches Funkgerät fragt. Menü, eigene Seiten und Rechte stellt man dort unter Integrations, WAP ein. Die Adresse im Funkgerät bleibt gleich. Die Statusseite bleibt unter /status.wml verfügbar.',
     pd_url:'Adresse der Webseite',
     pd_page_help:'Die Station holt die Seite über ihre eigene Internetverbindung und gibt Text und Links in kleinen Teilen weiter. Die Adresse im Funkgerät bleibt gleich. Erreichbar ist nur diese Website, ohne Bilder, Skripte und Anmeldungen. Die Statusseite bleibt unter /status.wml verfügbar.',
     pd_loaded:'Zuletzt geladen',
@@ -10817,7 +10833,12 @@ const LANGS={
     "ui_language":"Idioma",
     packetdata:'WAP/Datos por paquetes',
     pd_page:'Página en el terminal',
-    pd_custom:'Mostrar una página web propia en lugar de la página de estado',
+    pd_station:'Página de estado de la estación',
+    pd_brew:'Servidor Brew',
+    pd_brew_none:'sin acceso configurado',
+    pd_custom:'URL propia',
+    pd_station_help:'Todos los terminales ven la breve página de estado de esta estación.',
+    pd_brew_help:'La estación carga las páginas del servidor Brew en el que ha iniciado sesión y le indica qué terminal pregunta. El menú, las páginas propias y los permisos se configuran allí en Integrations, WAP. La dirección en el terminal no cambia. La página de estado sigue disponible en /status.wml.',
     pd_url:'Dirección de la página web',
     pd_page_help:'La estación carga la página por su propia conexión a internet y entrega texto y enlaces en partes pequeñas. La dirección en el terminal no cambia. Solo se llega a este sitio web, sin imágenes, scripts ni inicios de sesión. La página de estado sigue disponible en /status.wml.',
     pd_loaded:'Última carga',
@@ -13098,7 +13119,12 @@ const LANGS={
     "rf_cal_bad_val": "Introduza um valor hexadecimal (por exemplo, 3f).",
     "packetdata": "WAP/Dados por pacotes",
     "pd_page": "Página no terminal",
-    "pd_custom": "Mostrar uma página web própria em vez da página de estado",
+    "pd_station": "Página de estado da estação",
+    "pd_brew": "Servidor Brew",
+    "pd_brew_none": "sem início de sessão configurado",
+    "pd_custom": "URL próprio",
+    "pd_station_help": "Todos os terminais veem a breve página de estado desta estação.",
+    "pd_brew_help": "A estação carrega as páginas do servidor Brew em que tem sessão iniciada e indica-lhe que terminal pergunta. O menu, as páginas próprias e as permissões definem-se lá em Integrations, WAP. O endereço no terminal não muda. A página de estado continua disponível em /status.wml.",
     "pd_url": "Endereço da página web",
     "pd_page_help": "A estação carrega a página pela sua própria ligação à internet e entrega texto e ligações em partes pequenas. O endereço no terminal não muda. Só este site fica acessível, sem imagens, scripts nem inícios de sessão. A página de estado continua disponível em /status.wml.",
     "pd_loaded": "Último carregamento",
@@ -15061,7 +15087,12 @@ const LANGS={
     "rf_cal_bad_val": "Saisissez une valeur hexadécimale (par exemple 3f).",
     "packetdata": "WAP/Données par paquets",
     "pd_page": "Page sur le terminal",
-    "pd_custom": "Afficher une page web de votre choix au lieu de la page d’état",
+    "pd_station": "Page d’état de la station",
+    "pd_brew": "Serveur Brew",
+    "pd_brew_none": "aucun identifiant configuré",
+    "pd_custom": "URL personnalisée",
+    "pd_station_help": "Chaque terminal voit la courte page d’état de cette station.",
+    "pd_brew_help": "La station charge les pages du serveur Brew auquel elle est connectée et lui indique quel terminal les demande. Le menu, les pages personnelles et les droits se règlent là-bas sous Integrations, WAP. L’adresse dans le terminal ne change pas. La page d’état reste disponible sous /status.wml.",
     "pd_url": "Adresse de la page web",
     "pd_page_help": "La station charge la page par sa propre connexion internet et transmet le texte et les liens en petites parties. L’adresse dans le terminal ne change pas. Seul ce site est accessible, sans images, scripts ni connexions. La page d’état reste disponible sous /status.wml.",
     "pd_loaded": "Dernier chargement",
@@ -23401,15 +23432,22 @@ async function loadPacketData(){
 }
 // What is typed but not saved stays while the page refreshes itself
 let pdPageDirty=false;
-function pdPageEdited(){pdPageDirty=true;document.getElementById('pd-page-msg').textContent='';}
+function pdPageEdited(){pdPageDirty=true;document.getElementById('pd-page-msg').textContent='';pdShowSource();}
+const pdSource=()=>document.querySelector('input[name="pd-source"]:checked').value;
+// What belongs to the chosen page
+function pdShowSource(){
+  const source=pdSource();
+  document.getElementById('pd-url-row').hidden=source!=='custom';
+  document.getElementById('pd-page-help').textContent=t({station:'pd_station_help',brew:'pd_brew_help',custom:'pd_page_help'}[source]);
+}
 async function pdSavePage(){
   const el=id=>document.getElementById(id),msg=el('pd-page-msg'),btn=el('pd-page-save');
-  const custom=el('pd-custom').checked,url=el('pd-url').value.trim();
+  const source=pdSource(),custom=source==='custom',url=el('pd-url').value.trim();
   const say=(text,ok)=>{msg.textContent=text;msg.style.color=ok?'var(--accent)':'var(--danger)';};
   if(custom&&!url){say(t('pd_url_missing'),false);return;}
   btn.disabled=true;
   try{
-    const r=await fetch('/api/wap-page',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({custom,url})});
+    const r=await fetch('/api/wap-page',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({brew:source==='brew',custom,url})});
     if(!r.ok)throw new Error(r.status===400?t('pd_url_bad'):await r.text());
     pdPageDirty=false;
     say(t('pd_page_saved'),true);
@@ -23451,9 +23489,13 @@ function renderPacketData(){
   set('segments',t('pd_segments_val',{rx:n.segments_received,rx2:n.segments_received_again,tx:n.segments_sent,tx2:n.segments_sent_again}));
   set('fcs',n.fcs_errors);
   if(!pdPageDirty){
-    document.getElementById('pd-custom').checked=d.page.custom;
+    document.querySelector('input[name="pd-source"][value="'+(d.page.brew?'brew':d.page.custom?'custom':'station')+'"]').checked=true;
     document.getElementById('pd-url').value=d.page.url;
   }
+  // Without a login at a Brew server there is nothing to show from it
+  document.querySelector('input[name="pd-source"][value="brew"]').disabled=!d.page.brew_host&&!d.page.brew;
+  set('brew-host',d.page.brew_host||t('pd_brew_none'));
+  pdShowSource();
   const w=d.last_web_page;
   set('loaded',w?(w.error||'OK')+', '+pdAgo(w.idle_secs):'—');
   set('help',on.length?t('pd_setup_help'):t('pd_off_help'));
@@ -27876,9 +27918,13 @@ mod tests {
         assert_eq!(page.matches(r#"class="stat-card"#).count(), 4);
         assert_eq!(page.matches("<button").count(), 1, "saves what the radio shows, no test buttons");
         assert!(H.contains("if(!pdPageDirty){"), "the refresh leaves alone what is being typed");
+        for source in ["station", "brew", "custom"] {
+            assert_eq!(page.matches(&format!(r#"name="pd-source" value="{source}""#)).count(), 1, "{source}");
+        }
+        assert!(H.contains("JSON.stringify({brew:source==='brew',custom,url})"));
         let (_, render) = H.split_once("function renderPacketData(){").unwrap();
         let (render, _) = render.split_once("async function loadSdrs(){").unwrap();
-        for id in ["service", "service-sub", "channel", "channel-sub", "links", "answers", "last", "messages", "segments", "fcs", "help", "address", "port", "home", "loaded"] {
+        for id in ["service", "service-sub", "channel", "channel-sub", "links", "answers", "last", "messages", "segments", "fcs", "help", "address", "port", "home", "loaded", "brew-host"] {
             assert!(page.contains(&format!(r#"id="pd-{id}""#)) && render.contains(&format!("set('{id}'")), "{id}");
         }
         let en = lang_table("en");

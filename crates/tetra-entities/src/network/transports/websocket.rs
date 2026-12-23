@@ -206,7 +206,7 @@ fn md5_hex(input: &str) -> String {
 }
 
 /// Parse a "Digest realm=..., nonce=..., ..." challenge into key-value pairs
-fn parse_digest_challenge(header: &str) -> HashMap<String, String> {
+pub(crate) fn parse_digest_challenge(header: &str) -> HashMap<String, String> {
     let mut params = HashMap::new();
     let s = header.strip_prefix("Digest ").unwrap_or(header);
     for part in s.split(',') {
@@ -308,7 +308,7 @@ fn read_http_response(stream: &mut AuthStream) -> Result<String, NetworkError> {
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
-fn build_digest_response(
+pub(crate) fn build_digest_response(
     username: &str,
     password: &str,
     realm: &str,

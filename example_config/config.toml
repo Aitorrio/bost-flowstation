@@ -424,6 +424,7 @@ voice_service = true
 # port                      = 9200        # UDP port the WAP request is sent to (default: 9200)
 # response_ttl              = 32          # IPv4 TTL on the downlink reply (default: 32)
 # max_request_payload_bytes = 1024        # cap on an inbound request, bytes (1–1024; default: 1024)
+# brew_page                 = false       # show the WAP pages of the Brew server, fetched with the login of [brew] (default: false)
 # custom_page               = false       # show the web page below instead of the station's status page (default: false)
 # custom_url                = "https://example.org/"  # the station loads it and passes on text and links (http or https)
 ###############################################################################

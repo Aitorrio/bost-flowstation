@@ -6,8 +6,9 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 const URL_MAX: usize = 300;
 
-/// The setting that `{"custom": bool, "url": string}` asks for
+/// The setting that `{"brew": bool, "custom": bool, "url": string}` asks for
 fn requested(json: &serde_json::Value) -> Result<CfgWapPage, String> {
+    let brew = json.get("brew").and_then(|v| v.as_bool()).unwrap_or(false);
     let custom = json.get("custom").and_then(|v| v.as_bool()).ok_or("\"custom\" is missing")?;
     let url = json.get("url").and_then(|v| v.as_str()).ok_or("\"url\" is missing")?.trim();
     let url = match url {
@@ -31,7 +32,7 @@ fn requested(json: &serde_json::Value) -> Result<CfgWapPage, String> {
             return Err("Addresses with user name and password are not supported".to_string());
         }
     }
-    Ok(CfgWapPage { custom, url })
+    Ok(CfgWapPage { brew, custom: custom && !brew, url })
 }
 
 /// The config text with the setting in `[cell_info.wap_ip]`, everything else as it was
@@ -46,7 +47,7 @@ fn with_page(config: &str, page: &CfgWapPage) -> Result<String, String> {
     let cell = cell.as_table_like_mut().ok_or("[cell_info] is not a table")?;
     let wap = cell.entry("wap_ip").or_insert_with(|| Item::Table(Table::new()));
     let wap = wap.as_table_like_mut().ok_or("[cell_info.wap_ip] is not a table")?;
-    for (key, new) in [("custom_page", value(page.custom)), ("custom_url", value(&page.url))] {
+    for (key, new) in [("brew_page", value(page.brew)), ("custom_page", value(page.custom)), ("custom_url", value(&page.url))] {
         match wap.get_mut(key) {
             // Keeps the comment behind it
             Some(Item::Value(old)) => {
@@ -54,6 +55,8 @@ fn with_page(config: &str, page: &CfgWapPage) -> Result<String, String> {
                 *old = new.into_value().expect("it is one");
                 *old.decor_mut() = decor;
             }
+            // Versions before this key do not start with it
+            _ if key == "brew_page" && !page.brew => {}
             _ => {
                 wap.insert(key, new);
             }
@@ -79,7 +82,8 @@ pub fn save(config: &SharedConfig, config_path: &str, body: &str) -> Result<(), 
     for (_, cell) in crate::net_site::extra_cells() {
         cell.state_write().wap_page_override = Some(page.clone());
     }
-    tracing::info!("Dashboard: WAP page set to {}", page.active_url().unwrap_or("the status page"));
+    let shown = if page.brew { "the pages of the Brew server" } else { page.active_url().unwrap_or("the status page") };
+    tracing::info!("Dashboard: WAP page set to {shown}");
     Ok(())
 }
 
@@ -90,6 +94,7 @@ mod tests {
 
     fn page(custom: bool, url: &str) -> CfgWapPage {
         CfgWapPage {
+            brew: false,
             custom,
             url: url.to_string(),
         }
@@ -107,6 +112,16 @@ mod tests {
         }
         assert!(ask(true, &format!("http://example.org/{}", "a".repeat(300))).is_err());
         assert!(requested(&json!({ "url": "http://example.org/" })).is_err());
+    }
+
+    #[test]
+    fn pages_of_the_brew_server_go_before_the_web_page() {
+        let page = requested(&json!({ "brew": true, "custom": true, "url": "https://example.org/" })).unwrap();
+        assert_eq!((page.brew, page.custom, page.url.as_str(), page.active_url()), (true, false, "https://example.org/", None));
+        let config = with_page("[cell_info]\nmcc = 232\n\n[cell_info.wap_ip]\nenabled = true\n", &page).unwrap();
+        assert!(config.contains("enabled = true\nbrew_page = true\ncustom_page = false\ncustom_url = \"https://example.org/\"\n"), "{config}");
+        let off = requested(&json!({ "brew": false, "custom": true, "url": "https://example.org/" })).unwrap();
+        assert!(with_page(&config, &off).unwrap().contains("brew_page = false\ncustom_page = true\ncustom_url = \"https://example.org/\"\n"));
     }
 
     #[test]

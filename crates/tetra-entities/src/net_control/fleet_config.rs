@@ -1113,6 +1113,29 @@ fleet_control = true
     }
 
     #[test]
+    fn the_brew_server_chooses_what_the_radios_see_over_wap() {
+        let dir = std::env::temp_dir().join(format!("fleet-wap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let path = path.to_str().unwrap();
+        let shared = SharedConfig::from_parts(tetra_config::bluestation::parsing::from_toml_str(BASE).unwrap(), None);
+        let mut text = BASE.to_string();
+        let mut set = |values: JsonValue| {
+            let raw: Vec<JsonValue> = values.as_object().unwrap().iter().map(|(k, v)| json!({"path": ["cell_info", "wap_ip", k], "value": v})).collect();
+            text = plan_set_config(&text, &hash_text(&text), &json!({"raw": raw}), false, now(), false).unwrap();
+            std::fs::write(path, &text).unwrap();
+            assert!(apply_live(path, &shared));
+        };
+        set(json!({"enabled": true, "brew_page": true, "custom_page": false}));
+        assert!(shared.config().cell.wap_enabled() && shared.effective_wap_page().brew);
+        // Then somebody chooses the status page on the station's own dashboard
+        shared.state_write().wap_page_override = Some(Default::default());
+        set(json!({"brew_page": false, "custom_page": true, "custom_url": "https://example.org/"}));
+        assert_eq!(shared.effective_wap_page().active_url(), Some("https://example.org/"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_run_that_wrote_the_change_does_not_confirm_it() {
         // The hello re-announced before the restart says "pending"; a confirmation arriving then
         // must not end the window, or the new config would run without the rollback.

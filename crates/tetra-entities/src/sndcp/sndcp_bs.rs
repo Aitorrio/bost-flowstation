@@ -1,5 +1,5 @@
 use super::session::Sessions;
-use super::web_gateway::{self, WebGateway};
+use super::web_gateway::{self, Source, WebGateway};
 use super::{ip, wap_ip, wap_status};
 use crate::{MessageQueue, TetraEntityTrait, packet_data};
 use tetra_config::bluestation::SharedConfig;
@@ -111,8 +111,8 @@ struct WebRequest {
 
 struct Waiting {
     request: WebRequest,
-    /// The operator's page when it was requested
-    start: reqwest::Url,
+    /// As set when it was requested
+    source: Source,
     target: web_gateway::Target,
 }
 
@@ -291,10 +291,10 @@ impl Sndcp {
         packet_data::on_npdu_received(addr.ssi, npdu.len());
 
         let endpoint = self.wap_endpoint();
-        if let Some(start) = self.config.effective_wap_page().active_url().and_then(|url| reqwest::Url::parse(url).ok())
+        if let Some(source) = self.page_source(addr.ssi)
             && let Some(request) = web_request(&endpoint, &npdu, ind, nsapi)
         {
-            self.handle_web_request(queue, start, request);
+            self.handle_web_request(queue, source, request);
             return;
         }
         let snapshot = self.build_snapshot();
@@ -304,8 +304,18 @@ impl Sndcp {
         self.send_datagram(queue, ind.into(), ind.advanced_link, nsapi, &datagram);
     }
 
-    /// The operator's web page, or one that it links to
-    fn handle_web_request(&mut self, queue: &mut MessageQueue, start: reqwest::Url, request: WebRequest) {
+    /// Where the pages for the radio `issi` come from. `None` for the status page of the station.
+    fn page_source(&self, issi: u32) -> Option<Source> {
+        let page = self.config.effective_wap_page();
+        if page.brew {
+            let config = self.config.config();
+            return config.brew.as_ref().and_then(|brew| Source::brew(brew, issi));
+        }
+        page.active_url().and_then(|url| reqwest::Url::parse(url).ok()).map(Source::web)
+    }
+
+    /// A page of the operator or of the Brew server, or one that it links to
+    fn handle_web_request(&mut self, queue: &mut MessageQueue, source: Source, request: WebRequest) {
         let is_repeated = |waiting: &Waiting| {
             let other = &waiting.request;
             (other.route.addr.ssi, other.src_port, other.tid) == (request.route.addr.ssi, request.src_port, request.tid)
@@ -313,9 +323,9 @@ impl Sndcp {
         if self.waiting.iter().any(is_repeated) {
             return;
         }
-        match self.web.request(&start, &request.uri, WAP_WSP_STATUS_MAX_BYTES) {
+        match self.web.request(&source, &request.uri, WAP_WSP_STATUS_MAX_BYTES) {
             web_gateway::Answer::Page(page) => self.send_web_page(queue, &request, &page),
-            web_gateway::Answer::Loading(target) => self.waiting.push(Waiting { request, start, target }),
+            web_gateway::Answer::Loading(target) => self.waiting.push(Waiting { request, source, target }),
         }
     }
 
@@ -337,7 +347,7 @@ impl Sndcp {
     fn answer_waiting(&mut self, queue: &mut MessageQueue) {
         self.web.collect();
         for waiting in std::mem::take(&mut self.waiting) {
-            let Some(page) = self.web.page(&waiting.start, &waiting.target, WAP_WSP_STATUS_MAX_BYTES) else {
+            let Some(page) = self.web.page(&waiting.source, &waiting.target, WAP_WSP_STATUS_MAX_BYTES) else {
                 self.waiting.push(waiting);
                 continue;
             };
