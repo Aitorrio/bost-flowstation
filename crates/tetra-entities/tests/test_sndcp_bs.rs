@@ -3,7 +3,7 @@ mod common;
 use common::ComponentTest;
 use tetra_config::bluestation::{CfgWapIp, StackMode};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Sap, SsiType, TdmaTime, TetraAddress, debug};
+use tetra_core::{BitBuffer, Sap, SsiType, TdmaTime, TetraAddress, TimeslotOwner, debug};
 use tetra_entities::sndcp::ip;
 use tetra_pdus::umac::enums::access_assign_dl_usage::AccessAssignDlUsage;
 use tetra_pdus::umac::enums::access_assign_ul_usage::AccessAssignUlUsage;
@@ -61,6 +61,7 @@ fn uplink(link_id: u32, write_pdu: impl FnOnce(&mut BitBuffer)) -> SapMsg {
             sdu,
             endpoint_id: 0,
             link_id,
+            advanced_link: false,
             received_tetra_address: ms_address(),
             chan_change_resp_req: false,
             chan_change_handle: None,
@@ -209,6 +210,33 @@ fn channel_requests_are_answered_with_the_packet_data_channel() {
         assert_eq!(alloc.timeslots, expected);
         // Table 28.31: SN-DATA TRANSMIT RESPONSE, NSAPI 1, Accept/Reject = 1 (accepted), O-bit 0.
         assert_eq!(sn_pdu_bits(&reqs[0]), "0111".to_string() + "0001" + "1" + "0", "SN type {sn_type}");
+    }
+}
+
+/// While a call has the timeslot of the packet data channel, the request is rejected for lack of
+/// resources (clause 28.3.5.1), so that the MS does not wait for a channel it cannot get.
+#[test]
+fn channel_requests_are_rejected_while_a_call_has_the_timeslot() {
+    for sn_type in [SN_DATA_TRANSMIT_REQUEST, SN_RECONNECT] {
+        let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+        let answer = |test: &mut ComponentTest| {
+            test.submit_message(uplink_channel_request(1, sn_type));
+            test.run_stack(Some(1));
+            let mut reqs = test.dump_sinks().into_iter().filter_map(|m| match m.msg {
+                SapMsgInner::TlaTlDataReqBl(req) => Some(req),
+                _ => None,
+            });
+            let req = reqs.next().expect("the request is answered");
+            assert!(reqs.next().is_none(), "SN type {sn_type}: one answer");
+            (sn_pdu_bits(&req), req.chan_alloc.is_some())
+        };
+
+        test.config.state_write().timeslot_alloc.reserve(TimeslotOwner::Brew, PDCH_TS).unwrap();
+        // Table 28.44: Accept/Reject = 0. Table 28.125: cause 2, system resources not available.
+        assert_eq!(answer(&mut test), ("0111".to_string() + "0001" + "0" + "00000010" + "0", false), "SN type {sn_type}");
+
+        test.config.state_write().timeslot_alloc.release(TimeslotOwner::Brew, PDCH_TS).unwrap();
+        assert_eq!(answer(&mut test), ("0111".to_string() + "0001" + "1" + "0", true), "SN type {sn_type}, after the call");
     }
 }
 

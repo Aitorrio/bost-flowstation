@@ -62,6 +62,10 @@ pub enum SapMsgInner {
     // TlmbSysinfoInd(TlmbSysinfoInd),
 
     // TLA-SAP
+    TlaTlCancelReqAl(TlaTlCancelReqAl),
+    TlaTlDataIndAl(TlaTlDataIndAl),
+    TlaTlDataReqAl(TlaTlDataReqAl),
+    TlaTlReceiveInd(TlaTlReceiveInd),
     TlaTlDataIndBl(TlaTlDataIndBl),
     TlaTlDataReqBl(TlaTlDataReqBl),
     TlaTlReportInd(TlaTlReportInd),
@@ -114,6 +118,12 @@ pub enum SapMsgInner {
         rssi_dbfs: f32,
     },
 
+    /// Sent by UMAC to SNDCP when an MS is no longer on its packet data channel although SNDCP has not
+    /// released it: it was heard elsewhere or not at all, or a call has taken it or the timeslot.
+    MsLeftPacketChannel {
+        issi: u32,
+    },
+
     /// Selective SwMI-initiated location update for one ISSI (ETSI EN 300 392-2 §16.4.4).
     /// Used after Brew soft-reconnect when a Brew-routed setup fails for that radio — not a
     /// mass kick of the whole cell (TIP BS Fallback / commercial site-trunking behaviour).
@@ -138,6 +148,7 @@ pub enum SapMsgInner {
     CmceSdsData(CmceSdsData),
 
     // LTPD-SAP (MLE-LTPD)
+    LtpdMleReceiveInd(LtpdMleReceiveInd),
     LtpdMleUnitdataInd(LtpdMleUnitdataInd),
 
     // TNMM-SAP (MM-User)
@@ -197,6 +208,7 @@ impl Display for SapMsgInner {
                     issi, gssi, mnemonic, attachment_mode, route_gssi_hint, attach
                 )
             }
+            SapMsgInner::MsLeftPacketChannel { issi } => write!(f, "MsLeftPacketChannel(issi={})", issi),
             SapMsgInner::MsRssiUpdate { issi, rssi_dbfs } => write!(f, "MsRssiUpdate(issi={}, rssi={:.1}dBFS)", issi, rssi_dbfs),
             SapMsgInner::MmRequestLocationUpdate { issi } => {
                 write!(f, "MmRequestLocationUpdate(issi={})", issi)
@@ -211,6 +223,10 @@ impl Display for SapMsgInner {
             SapMsgInner::TmdCircuitDataInd(_) => write!(f, "TmdCircuitDataInd"),
             SapMsgInner::TmaReportInd(_) => write!(f, "TmaReportInd"),
             SapMsgInner::TlmcConfigureReq(_) => write!(f, "TlmcConfigureReq"),
+            SapMsgInner::TlaTlCancelReqAl(_) => write!(f, "TlaTlCancelReqAl"),
+            SapMsgInner::TlaTlDataIndAl(_) => write!(f, "TlaTlDataIndAl"),
+            SapMsgInner::TlaTlDataReqAl(_) => write!(f, "TlaTlDataReqAl"),
+            SapMsgInner::TlaTlReceiveInd(_) => write!(f, "TlaTlReceiveInd"),
             SapMsgInner::TlaTlDataIndBl(_) => write!(f, "TlaTlDataIndBl"),
             SapMsgInner::TlaTlDataReqBl(_) => write!(f, "TlaTlDataReqBl"),
             SapMsgInner::TlaTlReportInd(_) => write!(f, "TlaTlReportInd"),
@@ -220,6 +236,7 @@ impl Display for SapMsgInner {
             SapMsgInner::LmmMleUnitdataReq(_) => write!(f, "LmmMleUnitdataReq"),
             SapMsgInner::LcmcMleUnitdataInd(_) => write!(f, "LcmcMleUnitdataInd"),
             SapMsgInner::LcmcMleUnitdataReq(_) => write!(f, "LcmcMleUnitdataReq"),
+            SapMsgInner::LtpdMleReceiveInd(_) => write!(f, "LtpdMleReceiveInd"),
             SapMsgInner::LtpdMleUnitdataInd(_) => write!(f, "LtpdMleUnitdataInd"),
             SapMsgInner::TnmmTestDemand(_) => write!(f, "TnmmTestDemand"),
             SapMsgInner::TnmmTestResponse(_) => write!(f, "TnmmTestResponse"),

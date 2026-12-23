@@ -26,6 +26,13 @@ Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), whi
 
 - **Fixed: WAP pages never opened ("Server not responding").** The station's answer to a radio asking to send packet data had no context number and read as "rejected", so the radio never sent its page request and kept asking. The answer now follows ETSI TS 100 392-2 clause 28.4.4.6 (table 28.31): it names the radio's context and accepts the request.
 - **Fixed: end of a packet data session.** The station now answers the radio's "end of data" with "end of data" as clause 28.2.4.7 asks, and does not answer a reconnect after a cell change that has no data to send. Not yet confirmed on air.
+- **WAP pages over packet data.** A radio sets up an acknowledged link (advanced link) on the packet channel before it asks for a page. The station did not know this link, so the radio gave up with "Server not responding". It now supports the link per ETSI TS 100 392-2 clause 22.3.3 and answers over it, in segments that are repeated when they get lost.
+- **New page "Packet data"** in the sidebar: WAP gateway on or off, radios on the packet channel, a table of the radios with their address and state, the transfer figures and the values to enter in the radio.
+- **Packet channel.** The radio gets the slots it asks for, and several radios share the channel. After about 8 seconds without data the station sends it back to the control channel, where group calls reach it. A radio that comes back by itself is answered there.
+- **Voice comes first.** A call takes the timeslot from packet data. While it runs, the station tells the radio that no channel is free.
+- **Fix: messages that filled a block to the last bits lost their end at the radio,** because the station gave their length one octet too short. This also affected messages other than packet data.
+- **Fix: no more "empty PDU not passed to LLC" warnings** (log and Telegram) when a radio only asks for transmission slots.
+- Tested with simulated radios, not yet confirmed on air.
 
 ## v0.8.1 — Receive levels in dBm, ETSI TX measurement and settings that stay
 

@@ -4590,6 +4590,13 @@ fn handle_connection(
             None => "{\"cells\":[]}".to_string(),
         };
         http_json_response(s, 200, &body);
+    } else if req_line.contains("GET /api/packet-data") {
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        match &shared_config {
+            Some(cfg) => http_json_response(s, 200, &crate::packet_data::status_json(cfg).to_string()),
+            None => http_response(s, 503, "the station is not running"),
+        }
     } else if req_line.contains("GET /api/roaming") {
         let mut s = stream;
         drain_http_headers(&mut s);
@@ -11360,12 +11367,9 @@ dest_issi = 2632585
         assert_eq!((kept["phase"].clone(), kept["to"].clone()), (serde_json::json!(1), serde_json::json!("2.0.5")));
         assert!(crate::net_dashboard::html::DASHBOARD_HTML.contains("case 'brew_notice':") && crate::net_dashboard::html::DASHBOARD_HTML.contains("id=\"srv-notice\""));
         for lang in ["en", "es"] {
-            let block = crate::net_dashboard::html::DASHBOARD_HTML.split(&format!("\n  {lang}:{{")).nth(1).unwrap();
-            let mut end = block.len().min(120_000);
-            while !block.is_char_boundary(end) {
-                end -= 1;
-            }
-            assert!(block[..end].contains("srvn_run:"), "{lang}");
+            let table = crate::net_dashboard::html::DASHBOARD_HTML.split(&format!("\n  {lang}:{{")).nth(1).unwrap();
+            let (table, _) = table.split_once("\n  }").expect("the end of the language table");
+            assert!(table.contains("srvn_run:"), "{lang}");
         }
     }
 

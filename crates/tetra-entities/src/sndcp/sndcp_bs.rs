@@ -1,13 +1,14 @@
+use super::session::Sessions;
 use super::{ip, wap_ip, wap_status};
-use crate::{MessageQueue, TetraEntityTrait};
+use crate::{MessageQueue, TetraEntityTrait, packet_data};
 use tetra_config::bluestation::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Sap};
+use tetra_core::{BitBuffer, EndpointId, LinkId, Sap, TdmaTime, TetraAddress, TxReporter};
 use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
 use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
 use tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq;
 use tetra_saps::ltpd::LtpdMleUnitdataInd;
-use tetra_saps::tla::TlaTlDataReqBl;
+use tetra_saps::tla::{TlaTlCancelReqAl, TlaTlDataReqAl, TlaTlDataReqBl};
 use tetra_saps::{SapMsg, SapMsgInner};
 
 // TETRA packet data (SNDCP). Air interface: ETSI EN 300 392-2 clause 28; PDU contents tables 28.23
@@ -19,8 +20,9 @@ const MLE_DISCRIMINATOR_SNDCP: u64 = 0b100;
 /// SN-PDU type for SN-ACTIVATE PDP CONTEXT (4 bits, 0x0). DEMAND on uplink, ACCEPT on downlink.
 const SN_PDU_ACTIVATE_PDP_CONTEXT: u64 = 0x0;
 // Remaining SN-PDU types handled by the WAP data path (clause 28.4.5, "SN PDU type").
+const SN_PDU_DEACTIVATE_ACCEPT: u8 = 1;
 const SN_PDU_DEACTIVATE_DEMAND: u8 = 2;
-const SN_PDU_UNITDATA: u64 = 4;
+const SN_PDU_UNITDATA: u8 = 4;
 const SN_PDU_DATA: u8 = 5;
 const SN_PDU_DATA_TRANSMIT_REQUEST: u8 = 6;
 const SN_PDU_DATA_TRANSMIT_RESPONSE: u64 = 7;
@@ -41,6 +43,13 @@ const WAP_WSP_STATUS_MAX_BYTES: usize = 541;
 // is full. The MS follows whichever slot the allocation names.
 const SNDCP_PDCH_SINGLE_ASSIGNED_SCCH_TIMESLOT: [bool; 4] = [false, false, false, true];
 const SNDCP_PDCH_RELEASE_TIMESLOTS: [bool; 4] = [false, false, false, false];
+
+/// The timeslot that is assigned as the packet data channel.
+pub fn packet_channel_timeslot() -> Option<usize> {
+    (1..=4)
+        .zip(assigned_scch_pdch_timeslots_for_resource_request())
+        .find_map(|(ts, assigned)| assigned.then_some(ts))
+}
 
 // SN-ACTIVATE PDP CONTEXT ACCEPT mandatory field values (clause 28.4.5.*).
 const PDU_PRIORITY_MAX: u64 = 4; // 0..7, mid (28.103)
@@ -66,21 +75,45 @@ const CHAP_CODE_SUCCESS: u64 = 3; // RFC 1994 CHAP code: 3 = Success
 /// protocol identity(16) + length-of-contents(8) + CHAP Success packet(4 octets = 32) = 60.
 const PCO_CHAP_SUCCESS_BITS: u64 = 60;
 
+/// Where a PDU on the basic link goes: back the way the MS was heard, or with link 0 to wherever the
+/// MAC knows it to be.
+#[derive(Clone, Copy)]
+struct Route {
+    addr: TetraAddress,
+    link_id: LinkId,
+    endpoint_id: EndpointId,
+}
+
+impl From<&LtpdMleUnitdataInd> for Route {
+    fn from(ind: &LtpdMleUnitdataInd) -> Self {
+        Route {
+            addr: ind.received_tetra_address,
+            link_id: ind.link_id,
+            endpoint_id: ind.endpoint_id,
+        }
+    }
+}
+
 pub struct Sndcp {
-    #[allow(dead_code)] // wired up when the full packet-data state machine is implemented
     config: SharedConfig,
+    dltime: TdmaTime,
+    sessions: Sessions,
 }
 
 impl Sndcp {
     pub fn new(config: SharedConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            dltime: TdmaTime::default(),
+            sessions: Sessions::default(),
+        }
     }
 
     /// Reply to an SN-ACTIVATE PDP CONTEXT DEMAND with a spec-conformant SN-ACTIVATE PDP CONTEXT
     /// ACCEPT (table 28.23): echo the requested NSAPI and grant the IPv4 the MS asked for (or one
     /// from the pool for a dynamic request), with mandatory timers/MTU and no optional elements.
     /// `demand` is the SNDCP PDU bit-string (after the 3-bit MLE discriminator).
-    fn send_pdp_accept(&self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, demand: &str) {
+    fn send_pdp_accept(&mut self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, demand: &str) {
         // Decode the DEMAND mandatory header (table 28.24): type(4) version(4) NSAPI(4) ATID(3)
         // [IPv4(32) when ATID==0].
         let bits = |off: usize, n: usize| -> Option<u64> { demand.get(off..off + n).and_then(|s| u64::from_str_radix(s, 2).ok()) };
@@ -137,28 +170,9 @@ impl Sndcp {
         );
 
         // Acknowledged basic link (the DEMAND arrived acknowledged), addressed to the requesting MS.
-        queue.push_back(SapMsg {
-            sap: Sap::TlaSap,
-            src: TetraEntity::Sndcp,
-            dest: TetraEntity::Llc,
-            msg: SapMsgInner::TlaTlDataReqBl(TlaTlDataReqBl {
-                main_address: ind.received_tetra_address,
-                link_id: ind.link_id,
-                endpoint_id: ind.endpoint_id,
-                tl_sdu: sdu,
-                stealing_permission: false,
-                subscriber_class: 0,
-                fcs_flag: false,
-                air_interface_encryption: None,
-                stealing_repeats_flag: None,
-                data_class_info: None,
-                req_handle: 0,
-                graceful_degradation: None,
-                chan_alloc: None,
-                stealing_slot: None,
-                tx_reporter: None,
-            }),
-        });
+        self.send_sndcp_downlink(queue, ind.into(), sdu, None, None);
+        self.sessions
+            .activate(self.dltime, ind.received_tetra_address, nsapi as u8, (ipv4 as u32).to_be_bytes());
     }
 
     /// The WAP gateway is active only when the cell advertises SNDCP packet-data service *and* the
@@ -224,18 +238,17 @@ impl Sndcp {
         format!("{} {} {}", r.issi, rssi, wap_status::compact_tiny_uptime(r.idle_secs))
     }
 
-    /// Handle an uplink SN-UNITDATA (type 4) or SN-DATA (type 1/5) carrying an IPv4/UDP N-PDU: parse
-    /// it, classify the WAP request, render the response, and send it back as a downlink SN-UNITDATA
-    /// (always type 4). `pdu` is the SN-PDU bit-string (after the 3-bit MLE discriminator).
-    fn handle_wap_data(&self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, pdu: &str) {
-        if !self.wap_enabled() {
-            tracing::debug!("SNDCP: WAP-IP profile disabled; dropping SN-DATA/UNITDATA");
-            return;
-        }
+    /// Handle an uplink SN-UNITDATA (type 4) or SN-DATA (type 5) carrying an IPv4/UDP N-PDU: parse it,
+    /// classify the WAP request, render the response, and send it back the way the request came: as
+    /// SN-DATA over the advanced link of the MS (table 28.16), or as SN-UNITDATA over the basic link.
+    /// `pdu` is the SN-PDU bit-string (after the 3-bit MLE discriminator).
+    fn handle_wap_data(&mut self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, pdu: &str) {
+        let addr = ind.received_tetra_address;
+        self.sessions.received(self.dltime, addr);
+
         // SN-UNITDATA/SN-DATA header (16 bits): type(4) NSAPI(4) PCOMP(4) DCOMP(4).
-        let bits = |off: usize, n: usize| -> Option<u64> { pdu.get(off..off + n).and_then(|s| u64::from_str_radix(s, 2).ok()) };
-        let nsapi = bits(4, 4).unwrap_or(1);
-        let (pcomp, dcomp) = (bits(8, 4).unwrap_or(0), bits(12, 4).unwrap_or(0));
+        let nsapi = bits_at(pdu, 4, 4).unwrap_or(1);
+        let (pcomp, dcomp) = (bits_at(pdu, 8, 4).unwrap_or(0), bits_at(pdu, 12, 4).unwrap_or(0));
         if pcomp != 0 || dcomp != 0 {
             tracing::info!("SNDCP: unsupported N-PDU compression (pcomp={pcomp} dcomp={dcomp}); dropping");
             return;
@@ -244,52 +257,120 @@ impl Sndcp {
             tracing::info!("SNDCP: N-PDU empty or not octet-aligned; dropping");
             return;
         };
+        packet_data::on_npdu_received(addr.ssi, npdu.len());
 
         let endpoint = self.wap_endpoint();
         let snapshot = self.build_snapshot();
         let Some(datagram) = build_wap_response(&endpoint, &npdu, &snapshot) else {
             return; // not UDP, not for the gateway port, a WTP control PDU, or unsupported
         };
+        packet_data::on_npdu_sent(addr.ssi, datagram.len());
 
         tracing::info!(
-            "SNDCP: -> WAP response to {:?}: NSAPI={} {} datagram bytes",
-            ind.received_tetra_address,
+            "SNDCP: -> WAP response to {:?}: NSAPI={} {} datagram bytes over the {} link",
+            addr,
             nsapi,
             datagram.len(),
+            if ind.advanced_link { "advanced" } else { "basic" },
         );
-        let sdu = build_downlink_unitdata_sdu(nsapi, &datagram);
-        self.send_sndcp_downlink(queue, ind, sdu, None);
+        if ind.advanced_link {
+            let receipt = TxReporter::new();
+            self.sessions.sending(self.dltime, addr, Some(receipt.clone()));
+            queue.push_back(SapMsg {
+                sap: Sap::TlaSap,
+                src: TetraEntity::Sndcp,
+                dest: TetraEntity::Llc,
+                msg: SapMsgInner::TlaTlDataReqAl(TlaTlDataReqAl {
+                    main_address: addr,
+                    tl_sdu: build_downlink_data_sdu(SN_PDU_DATA, nsapi, &datagram),
+                    air_interface_encryption: None,
+                    tx_reporter: Some(receipt),
+                }),
+            });
+        } else {
+            self.sessions.sending(self.dltime, addr, None);
+            let sdu = build_downlink_data_sdu(SN_PDU_UNITDATA, nsapi, &datagram);
+            self.send_sndcp_downlink(queue, ind.into(), sdu, None, None);
+        }
     }
 
-    /// Grant (or release) the packet-data channel: emit the given SNDCP PDU (an SN-DATA TRANSMIT
-    /// RESPONSE for a grant, an SN-END OF DATA for a release) and attach the PDCH channel allocation.
-    /// A new/refresh grant assigns the PDCH slot; an end-of-data release quits the channel back to
-    /// common control (spec §5.3).
-    fn send_pdch_grant(&self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, sdu: BitBuffer, alloc: CmceChanAllocReq, label: &str) {
-        if !self.wap_enabled() {
+    /// Answer an SN-DATA TRANSMIT REQUEST, or an SN-RECONNECT with data to send: accept it and assign
+    /// the packet data channel (spec §5.3), or reject it while a call has that timeslot.
+    fn answer_transmit_request(&mut self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, nsapi: u64, request: &str) {
+        let alloc = pdch_allocation_for_data_transmit_response();
+        let in_call = {
+            let state = self.config.state_read();
+            (1..=4).zip(alloc.timeslots).any(|(ts, assigned)| assigned && !state.timeslot_alloc.is_free(ts))
+        };
+        if in_call {
+            let addr = ind.received_tetra_address;
+            tracing::info!("SNDCP: -> SN-DATA TRANSMIT RESPONSE ({request}, NSAPI={nsapi} rejected, a call has the timeslot) to {addr:?}");
+            self.sessions.standby(self.dltime, addr.ssi);
+            self.send_sndcp_downlink(queue, ind.into(), build_transmit_response_reject_sdu(nsapi), None, None);
             return;
         }
+        let receipt = TxReporter::new();
+        self.sessions.accept(self.dltime, ind.received_tetra_address, receipt.clone());
+        self.send_with_allocation(
+            queue,
+            ind.into(),
+            build_transmit_response_accept_sdu(nsapi),
+            alloc,
+            Some(receipt),
+            &format!("SN-DATA TRANSMIT RESPONSE ({request}, NSAPI={nsapi} accepted, assign PDCH)"),
+        );
+    }
+
+    /// Release the packet data channel: SN-END OF DATA with the allocation back to common control
+    /// (spec §5.3).
+    fn send_end_of_data(&self, queue: &mut MessageQueue, to: Route) {
+        self.send_with_allocation(
+            queue,
+            to,
+            build_end_of_data_sdu(),
+            pdch_allocation_for_end_of_data(),
+            None,
+            "SN-END OF DATA (release PDCH)",
+        );
+    }
+
+    fn send_with_allocation(
+        &self,
+        queue: &mut MessageQueue,
+        to: Route,
+        sdu: BitBuffer,
+        alloc: CmceChanAllocReq,
+        tx_reporter: Option<TxReporter>,
+        label: &str,
+    ) {
         tracing::info!(
             "SNDCP: -> {label} to {:?}: timeslots={:?} {:?}/{:?}",
-            ind.received_tetra_address,
+            to.addr,
             alloc.timeslots,
             alloc.alloc_type,
             alloc.ul_dl_assigned,
         );
-        self.send_sndcp_downlink(queue, ind, sdu, Some(alloc));
+        self.send_sndcp_downlink(queue, to, sdu, Some(alloc), tx_reporter);
     }
 
     /// Push a downlink SNDCP PDU (3-bit discriminator already prepended) to LLC over the acknowledged
     /// basic link, optionally carrying a PDCH channel allocation.
-    fn send_sndcp_downlink(&self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, sdu: BitBuffer, chan_alloc: Option<CmceChanAllocReq>) {
+    fn send_sndcp_downlink(
+        &self,
+        queue: &mut MessageQueue,
+        to: Route,
+        sdu: BitBuffer,
+        chan_alloc: Option<CmceChanAllocReq>,
+        tx_reporter: Option<TxReporter>,
+    ) {
         queue.push_back(SapMsg {
             sap: Sap::TlaSap,
             src: TetraEntity::Sndcp,
             dest: TetraEntity::Llc,
             msg: SapMsgInner::TlaTlDataReqBl(TlaTlDataReqBl {
-                main_address: ind.received_tetra_address,
-                link_id: ind.link_id,
-                endpoint_id: ind.endpoint_id,
+                main_address: to.addr,
+                link_id: to.link_id,
+                endpoint_id: to.endpoint_id,
                 tl_sdu: sdu,
                 stealing_permission: false,
                 subscriber_class: 0,
@@ -301,7 +382,7 @@ impl Sndcp {
                 graceful_degradation: None,
                 chan_alloc,
                 stealing_slot: None,
-                tx_reporter: None,
+                tx_reporter,
             }),
         });
     }
@@ -347,13 +428,13 @@ fn npdu_bits_to_bytes(bits: &str) -> Option<Vec<u8>> {
     (0..bits.len()).step_by(8).map(|i| u8::from_str_radix(&bits[i..i + 8], 2).ok()).collect()
 }
 
-/// Encapsulate a downlink IPv4/UDP datagram in an SN-UNITDATA PDU (always type 4, even for an
-/// SN-DATA request), prefixed with the 3-bit MLE SNDCP discriminator. Header: type(4) NSAPI(4)
-/// PCOMP(4)=0 DCOMP(4)=0, then the datagram copied bit-for-bit (spec §5.1).
-fn build_downlink_unitdata_sdu(nsapi: u64, datagram: &[u8]) -> BitBuffer {
+/// Encapsulate a downlink IPv4/UDP datagram in an SN-UNITDATA or SN-DATA PDU, prefixed with the 3-bit
+/// MLE SNDCP discriminator. Header: type(4) NSAPI(4) PCOMP(4)=0 DCOMP(4)=0, then the datagram copied
+/// bit-for-bit (spec §5.1). No O-bit follows the N-PDU.
+fn build_downlink_data_sdu(sn_type: u8, nsapi: u64, datagram: &[u8]) -> BitBuffer {
     let mut sdu = BitBuffer::new_autoexpand(3 + datagram.len());
     sdu.write_bits(MLE_DISCRIMINATOR_SNDCP, 3);
-    sdu.write_bits(SN_PDU_UNITDATA, 4);
+    sdu.write_bits(u64::from(sn_type), 4);
     sdu.write_bits(nsapi, 4);
     sdu.write_bits(0, 4); // PCOMP = 0
     sdu.write_bits(0, 4); // DCOMP = 0
@@ -379,6 +460,21 @@ fn build_transmit_response_accept_sdu(nsapi: u64) -> BitBuffer {
     sdu
 }
 
+/// SN-DATA TRANSMIT RESPONSE rejecting the request (table 28.31): as above with Accept/Reject = 0, then
+/// the transmit response reject cause (8), here 2, "System resources not available" (table 28.125,
+/// clause 28.3.5.1).
+fn build_transmit_response_reject_sdu(nsapi: u64) -> BitBuffer {
+    let mut sdu = BitBuffer::new_autoexpand(21);
+    sdu.write_bits(MLE_DISCRIMINATOR_SNDCP, 3);
+    sdu.write_bits(SN_PDU_DATA_TRANSMIT_RESPONSE, 4);
+    sdu.write_bits(nsapi & 0xF, 4);
+    sdu.write_bits(0, 1); // Accept/Reject = 0: request rejected
+    sdu.write_bits(2, 8);
+    sdu.write_bits(0, 1); // O-bit: no optional elements
+    sdu.seek(0);
+    sdu
+}
+
 /// SN-END OF DATA from the SwMI (clause 28.4.4.9, table 28.34), prefixed with the 3-bit MLE SNDCP
 /// discriminator: SN PDU type (4), Immediate service change (1) = 0, then the O-bit = 0 (the only
 /// optional element is reserved).
@@ -387,6 +483,22 @@ fn build_end_of_data_sdu() -> BitBuffer {
     sdu.write_bits(MLE_DISCRIMINATOR_SNDCP, 3);
     sdu.write_bits(u64::from(SN_PDU_END_OF_DATA), 4);
     sdu.write_bits(0, 1); // Immediate service change = 0
+    sdu.write_bits(0, 1); // O-bit: no optional elements
+    sdu.seek(0);
+    sdu
+}
+
+/// SN-DEACTIVATE PDP CONTEXT ACCEPT (clause 28.4.4.8, table 28.33), prefixed with the 3-bit MLE SNDCP
+/// discriminator: SN PDU type (4), Deactivation type (8; table 28.68: 0 = all NSAPIs, 1 = the one
+/// given), the NSAPI (4) in the second case, then the O-bit = 0.
+fn build_deactivate_accept_sdu(nsapi: Option<u64>) -> BitBuffer {
+    let mut sdu = BitBuffer::new_autoexpand(20);
+    sdu.write_bits(MLE_DISCRIMINATOR_SNDCP, 3);
+    sdu.write_bits(u64::from(SN_PDU_DEACTIVATE_ACCEPT), 4);
+    sdu.write_bits(u64::from(nsapi.is_some()), 8);
+    if let Some(nsapi) = nsapi {
+        sdu.write_bits(nsapi & 0xF, 4);
+    }
     sdu.write_bits(0, 1); // O-bit: no optional elements
     sdu.seek(0);
     sdu
@@ -500,9 +612,21 @@ impl TetraEntityTrait for Sndcp {
     fn rx_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         // Decode the SN-PDU type and, for an SN-ACTIVATE PDP CONTEXT DEMAND, return an ACCEPT.
         // Never panics: a garbled PDU must not take down the stack.
-        let SapMsgInner::LtpdMleUnitdataInd(ind) = &message.msg else {
-            tracing::debug!("SNDCP: unhandled prim (sap={:?}): {:?}", message.sap, message.msg);
-            return;
+        let ind = match &message.msg {
+            SapMsgInner::LtpdMleUnitdataInd(ind) => ind,
+            SapMsgInner::LtpdMleReceiveInd(ind) => {
+                // A part of an SN-DATA: no SN-END OF DATA in the middle of it (clause 28.2.4.7)
+                self.sessions.received(self.dltime, ind.received_tetra_address);
+                return;
+            }
+            SapMsgInner::MsLeftPacketChannel { issi } => {
+                self.sessions.standby(self.dltime, *issi);
+                return;
+            }
+            _ => {
+                tracing::debug!("SNDCP: unhandled prim (sap={:?}): {:?}", message.sap, message.msg);
+                return;
+            }
         };
 
         // The SDU still carries the leading 3-bit MLE protocol discriminator (0b100 = SNDCP); the
@@ -536,55 +660,85 @@ impl TetraEntityTrait for Sndcp {
             pdu.len(),
         );
 
+        if !self.wap_enabled() && !matches!(sn_type, Some(t) if t == SN_PDU_ACTIVATE_PDP_CONTEXT as u8 || t == SN_PDU_DEACTIVATE_DEMAND) {
+            tracing::debug!("SNDCP: WAP-IP profile disabled; dropping {name}");
+            return;
+        }
+        let addr = ind.received_tetra_address;
+
         match sn_type {
             Some(t) if t == SN_PDU_ACTIVATE_PDP_CONTEXT as u8 => self.send_pdp_accept(queue, ind, pdu),
             Some(SN_PDU_DATA_TRANSMIT_REQUEST) => {
                 // Table 28.30: the NSAPI follows the SN PDU type.
-                let nsapi = bits_at(pdu, 4, 4).unwrap_or(0);
-                self.send_pdch_grant(
-                    queue,
-                    ind,
-                    build_transmit_response_accept_sdu(nsapi),
-                    pdch_allocation_for_data_transmit_response(),
-                    &format!("SN-DATA TRANSMIT RESPONSE (NSAPI={nsapi} accepted, assign PDCH)"),
-                );
+                self.answer_transmit_request(queue, ind, bits_at(pdu, 4, 4).unwrap_or(0), "request");
             }
             Some(SN_PDU_RECONNECT) => {
-                // The MS changed cell and asks to carry on here (clause 28.3.4). Table 28.42: "Data to
-                // send" follows the SN PDU type, the NSAPI is present only when it is 1. With no data
-                // to send no response is expected ("Response expected: No response, ..."). With data,
-                // contexts are not tied to a cell, so the answer is the same as for a fresh transmit
-                // request: accept and assign this cell's PDCH.
+                // The MS changed cell or lost its channel and asks to carry on (clause 28.3.4). That
+                // puts it in STANDBY state (table 28.13). Table 28.42: "Data to send" follows the SN PDU
+                // type, the NSAPI is present only when it is 1. With no data to send no response is
+                // expected ("Response expected: No response, ..."). With data, contexts are not tied to
+                // a cell, so the answer is the same as for a fresh transmit request.
+                self.sessions.standby(self.dltime, addr.ssi);
                 match bits_at(pdu, 4, 1) {
-                    Some(1) => {
-                        let nsapi = bits_at(pdu, 5, 4).unwrap_or(0);
-                        self.send_pdch_grant(
-                            queue,
-                            ind,
-                            build_transmit_response_accept_sdu(nsapi),
-                            pdch_allocation_for_data_transmit_response(),
-                            &format!("SN-DATA TRANSMIT RESPONSE (reconnect, NSAPI={nsapi} accepted, assign PDCH)"),
-                        );
-                    }
-                    _ => tracing::info!("SNDCP: <- SN-RECONNECT from {:?} with no data to send; no response", ind.received_tetra_address),
+                    Some(1) => self.answer_transmit_request(queue, ind, bits_at(pdu, 5, 4).unwrap_or(0), "reconnect"),
+                    _ => tracing::info!("SNDCP: <- SN-RECONNECT from {addr:?} with no data to send; no response"),
                 }
             }
             Some(SN_PDU_END_OF_DATA) => {
                 // Clause 28.2.4.7: the SwMI answers an SN-END OF DATA with an SN-END OF DATA, carrying
-                // the channel allocation back to common control, unless the MS indicated "immediate
-                // service change" (table 28.34, first bit after the SN PDU type).
+                // the channel allocation back to common control, once nothing is on its way to the MS
+                // any more. If the MS indicated "immediate service change" (table 28.34, first bit after
+                // the SN PDU type) it has left already: no answer, and what was on its way is cancelled.
                 match bits_at(pdu, 4, 1) {
-                    Some(1) => tracing::info!("SNDCP: <- SN-END OF DATA from {:?} with immediate service change; no response", ind.received_tetra_address),
-                    _ => self.send_pdch_grant(queue, ind, build_end_of_data_sdu(), pdch_allocation_for_end_of_data(), "SN-END OF DATA (release PDCH)"),
+                    Some(1) => {
+                        tracing::info!("SNDCP: <- SN-END OF DATA from {addr:?} with immediate service change; no response");
+                        self.sessions.standby(self.dltime, addr.ssi);
+                        queue.push_back(SapMsg {
+                            sap: Sap::TlaSap,
+                            src: TetraEntity::Sndcp,
+                            dest: TetraEntity::Llc,
+                            msg: SapMsgInner::TlaTlCancelReqAl(TlaTlCancelReqAl { main_address: addr }),
+                        });
+                    }
+                    _ => {
+                        if self.sessions.end_of_data(self.dltime, addr.ssi) {
+                            self.send_end_of_data(queue, ind.into());
+                        }
+                    }
                 }
             }
-            Some(t) if t == SN_PDU_UNITDATA as u8 || t == SN_PDU_DATA => self.handle_wap_data(queue, ind, pdu),
+            Some(SN_PDU_UNITDATA | SN_PDU_DATA) => self.handle_wap_data(queue, ind, pdu),
             Some(SN_PDU_DEACTIVATE_DEMAND) => {
-                // The MS asked to tear the context down. We let it lapse via the standby timer rather
-                // than emit a DEACTIVATE ACCEPT, whose exact on-air layout is not pinned by a vector.
-                tracing::info!("SNDCP: <- SN-DEACTIVATE PDP CONTEXT DEMAND from {:?}; context will lapse on standby timeout", ind.received_tetra_address);
+                // Clause 28.3.3.6.1, table 28.32: the NSAPI is only there if not all are deactivated.
+                let nsapi = match (bits_at(pdu, 4, 8), bits_at(pdu, 12, 4)) {
+                    (Some(0), _) => None,
+                    (Some(1), Some(nsapi)) => Some(nsapi),
+                    _ => {
+                        tracing::info!("SNDCP: <- malformed SN-DEACTIVATE PDP CONTEXT DEMAND from {addr:?}; dropping");
+                        return;
+                    }
+                };
+                tracing::info!("SNDCP: -> SN-DEACTIVATE PDP CONTEXT ACCEPT to {addr:?}: NSAPI={nsapi:?}");
+                self.sessions.deactivate(addr.ssi, nsapi.map(|n| n as u8));
+                self.send_sndcp_downlink(queue, ind.into(), build_deactivate_accept_sdu(nsapi), None, None);
             }
             _ => {}
+        }
+    }
+
+    fn tick_start(&mut self, queue: &mut MessageQueue, ts: TdmaTime) {
+        self.dltime = ts;
+        let ended = if self.sessions.is_empty() {
+            Vec::new()
+        } else {
+            let state = self.config.state_read();
+            self.sessions.tick(ts, |issi| state.subscribers.is_registered(issi))
+        };
+        for addr in ended {
+            self.send_end_of_data(queue, Route { addr, link_id: 0, endpoint_id: 0 });
+        }
+        for (issi, session) in self.sessions.take_changes() {
+            packet_data::on_session(issi, session);
         }
     }
 }
@@ -602,6 +756,13 @@ mod tests {
         assert_eq!(sdu.dump_bin_unformatted(), "100" /* SNDCP */.to_string() + "0111" + "0001" + "1" + "0");
         sdu = build_transmit_response_accept_sdu(0xB);
         assert_eq!(&sdu.dump_bin_unformatted()[7..11], "1011");
+    }
+
+    /// Table 28.31: type 7, the NSAPI, Accept/Reject = 0, the reject cause of table 28.125, O-bit 0.
+    #[test]
+    fn transmit_response_can_reject_for_lack_of_resources() {
+        let sdu = build_transmit_response_reject_sdu(1);
+        assert_eq!(sdu.dump_bin_unformatted(), "100".to_string() + "0111" + "0001" + "0" + "00000010" + "0");
     }
 
     /// Table 28.34: type 8, Immediate service change 0, O-bit 0.
@@ -700,7 +861,7 @@ mod tests {
 
     #[test]
     fn downlink_unitdata_sdu_frames_type4_with_discriminator() {
-        let sdu = build_downlink_unitdata_sdu(2, &[0x45, 0x00]);
+        let sdu = build_downlink_data_sdu(SN_PDU_UNITDATA, 2, &[0x45, 0x00]);
         let bits = sdu.dump_bin_unformatted();
         assert!(bits.starts_with("100"), "3-bit MLE SNDCP discriminator"); // 0b100
         assert_eq!(&bits[3..7], "0100", "SN-PDU type = 4 (UNITDATA)");
@@ -708,6 +869,16 @@ mod tests {
         assert_eq!(&bits[11..15], "0000", "PCOMP = 0");
         assert_eq!(&bits[15..19], "0000", "DCOMP = 0");
         assert_eq!(&bits[19..27], "01000101", "first N-PDU octet 0x45");
+        assert_eq!(bits.len(), 19 + 16, "no O-bit after the N-PDU");
+        let sdu = build_downlink_data_sdu(SN_PDU_DATA, 2, &[0x45, 0x00]);
+        assert_eq!(&sdu.dump_bin_unformatted()[3..7], "0101", "SN-PDU type = 5 (DATA)");
+    }
+
+    /// Table 28.33: type 1, deactivation type of 8 bits, the NSAPI only if one was given, O-bit 0.
+    #[test]
+    fn deactivation_accept_names_the_nsapi_unless_all_are_deactivated() {
+        assert_eq!(build_deactivate_accept_sdu(None).dump_bin_unformatted(), "100".to_string() + "0001" + "00000000" + "0");
+        assert_eq!(build_deactivate_accept_sdu(Some(1)).dump_bin_unformatted(), "100".to_string() + "0001" + "00000001" + "0001" + "0");
     }
 
     // ---- WAP gateway core (§5) ----

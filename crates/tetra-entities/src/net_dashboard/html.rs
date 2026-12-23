@@ -1284,6 +1284,11 @@ input[type="radio"]{accent-color:var(--accent);}
 #page-asterisk .card-body .info-row{padding-left:0;padding-right:0;}
 #page-asterisk .stat-grid{margin-bottom:16px;}
 #page-asterisk .info-grid{margin-bottom:4px;}
+#page-packetdata .info-key{min-width:270px;}
+#page-packetdata .info-val{word-break:normal;overflow-wrap:anywhere;}
+#page-packetdata .help-text{padding:12px 18px;margin:0;}
+@media(max-width:700px){#page-packetdata .stat-grid{grid-template-columns:1fr 1fr;}}
+#page-packetdata.one-cell .pd-cell{display:none;}
 #page-asterisk .sw-row{padding-left:0;padding-right:0;}
 #page-asterisk .h-form.wide{gap:18px;}
 #page-asterisk .help-text{margin-top:6px;}
@@ -4385,6 +4390,10 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
       <span class="nav-icon" data-icon="infrastructure"></span>
       <span class="nav-label" data-i18n="roaming">INFRASTRUCTURE</span>
     </div>
+    <div class="nav-item" onclick="showPage('packetdata',this)" id="nav-packetdata">
+      <span class="nav-icon" data-icon="packetdata"></span>
+      <span class="nav-label" data-i18n="packetdata">PACKET DATA</span>
+    </div>
     <div class="nav-item" onclick="showPage('sdrs',this)" id="nav-sdrs">
       <span class="nav-icon" data-icon="rf"></span>
       <span class="nav-label" data-i18n="sdrs">CELLS</span>
@@ -6637,6 +6646,74 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
       <div class="modal-overlay" id="cp-modal" onclick="if(event.target===this)cpCloseEdit()"></div>
     </div>
 
+    <div class="page" id="page-packetdata">
+      <div class="section-label" data-i18n="packetdata">Packet data</div>
+      <div class="config-msg" id="pd-msg"></div>
+      <div class="stat-grid">
+        <div class="stat-card is-idle" id="pd-tile-service">
+          <div class="stat-label" data-i18n="pd_service">WAP gateway</div>
+          <div class="stat-value is-text" id="pd-service">—</div>
+          <div class="stat-sub" id="pd-service-sub">—</div>
+        </div>
+        <div class="stat-card blue" id="pd-tile-channel">
+          <div class="stat-label" data-i18n="pd_channel">Packet channel</div>
+          <div class="stat-value" id="pd-channel">—</div>
+          <div class="stat-sub" id="pd-channel-sub">—</div>
+        </div>
+        <div class="stat-card blue" id="pd-tile-links">
+          <div class="stat-label" data-i18n="pd_links">Advanced links</div>
+          <div class="stat-value" id="pd-links">—</div>
+          <div class="stat-sub" id="pd-links-sub" data-i18n="pd_links_sub">Radios with an open link</div>
+        </div>
+        <div class="stat-card" id="pd-tile-answers">
+          <div class="stat-label" data-i18n="pd_answers">WAP answers</div>
+          <div class="stat-value" id="pd-answers">—</div>
+          <div class="stat-sub" id="pd-answers-sub" data-i18n="pd_answers_sub">Since the station started</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div class="card-title" data-i18n="pd_radios">Radios with packet data</div></div>
+        <div class="card-body">
+          <div class="table-wrap">
+            <table class="table-stack">
+              <thead><tr>
+                <th data-i18n="pd_th_radio">Radio</th>
+                <th data-i18n="pd_th_cell" class="pd-cell">Cell</th>
+                <th data-i18n="pd_th_ip">IP address</th>
+                <th data-i18n="pd_th_state">State</th>
+                <th data-i18n="pd_th_data">From / to radio</th>
+                <th data-i18n="pd_th_active">Last active</th>
+              </tr></thead>
+              <tbody id="pd-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div class="card-title" data-i18n="pd_transfer">Transfer</div></div>
+        <div class="card-body">
+          <div class="info-grid">
+            <div class="info-row"><div class="info-key" data-i18n="pd_last">Last transfer to a radio</div><div class="info-val" id="pd-last">—</div></div>
+            <div class="info-row"><div class="info-key" data-i18n="pd_messages">Messages</div><div class="info-val" id="pd-messages">—</div></div>
+            <div class="info-row"><div class="info-key" data-i18n="pd_segments">Segments</div><div class="info-val" id="pd-segments">—</div></div>
+            <div class="info-row"><div class="info-key" data-i18n="pd_fcs">Checksum errors</div><div class="info-val" id="pd-fcs">—</div></div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div class="card-title" data-i18n="pd_setup">Settings in the radio</div></div>
+        <div class="card-body">
+          <div class="help-text" id="pd-help"></div>
+          <div class="info-grid" id="pd-setup">
+            <div class="info-row"><div class="info-key" data-i18n="pd_address">WAP gateway address</div><div class="info-val" id="pd-address">—</div></div>
+            <div class="info-row"><div class="info-key" data-i18n="pd_port">Port</div><div class="info-val" id="pd-port">—</div></div>
+            <div class="info-row"><div class="info-key" data-i18n="pd_home">Home page</div><div class="info-val" id="pd-home">—</div></div>
+            <div class="info-row"><div class="info-key" data-i18n="pd_login">User name and password</div><div class="info-val" id="pd-login" data-i18n="pd_login_val">Any, the station accepts all</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="page" id="page-roaming">
       <div class="section-label" data-i18n="roaming">Roaming</div>
       <div class="card">
@@ -8094,6 +8171,7 @@ const ICONS = {
   // actions
   /* Radio tower linked to the station's cells and networks (Infrastructure page). */
   infrastructure:'<path d="M9.4 15 12 6.6 14.6 15"/><path d="M10.6 11.8h2.8"/><circle cx="12" cy="4.6" r="1"/><path d="M8.8 2.6a3.4 3.4 0 0 0 0 4M15.2 2.6a3.4 3.4 0 0 1 0 4"/><path d="M5 17.5h14M12 15v4M5 17.5V19M19 17.5V19"/><rect x="3" y="19" width="4" height="3" rx=".8"/><rect x="10" y="19" width="4" height="3" rx=".8"/><rect x="17" y="19" width="4" height="3" rx=".8"/>',
+  packetdata:'<path d="M8 19V5M4.5 8.5 8 5l3.5 3.5M16 5v14M12.5 15.5 16 19l3.5-3.5"/>',
   roaming:'<path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/>',
   save:'<path d="M5 12.5 10 17.5 19 7"/>',
   check:'<circle cx="12" cy="12" r="9"/><path d="M8 12.5 11 15.5 16 9"/>',
@@ -8664,6 +8742,45 @@ const LANGS={
     terminals:'Radios',registered:'registered',
     active_calls:'Active Calls',circuits:'circuits in use',
     registered_terminals:'Registered Radios',
+    packetdata:'Packet data',
+    pd_service:'WAP gateway',
+    pd_channel:'Packet channel',
+    pd_channel_sub:'Radios on timeslot {ts}',
+    pd_links:'Advanced links',
+    pd_links_sub:'Radios with an open link',
+    pd_answers:'WAP answers',
+    pd_answers_sub:'Since the station started',
+    pd_on:'On',
+    pd_off:'Off',
+    pd_radios:'Radios with packet data',
+    pd_none:'No radio has used packet data since the station started.',
+    pd_th_radio:'Radio',
+    pd_th_cell:'Cell',
+    pd_th_ip:'IP address',
+    pd_th_state:'State',
+    pd_th_data:'From / to radio',
+    pd_th_active:'Last active',
+    pd_ready:'On the packet channel',
+    pd_standby:'Standby',
+    pd_idle:'Signed off',
+    pd_ago:'{v} ago',
+    pd_transfer:'Transfer',
+    pd_last:'Last transfer to a radio',
+    pd_last_val:'{bytes} in {s} s ({rate} kbit/s), ISSI {issi}, {ago}',
+    pd_messages:'Messages',
+    pd_messages_val:'{rx} received, {ok} delivered, {fail} failed',
+    pd_segments:'Segments',
+    pd_segments_val:'{rx} received ({rx2} repeated), {tx} sent ({tx2} repeated)',
+    pd_fcs:'Checksum errors',
+    pd_setup:'Settings in the radio',
+    pd_address:'WAP gateway address',
+    pd_port:'Port',
+    pd_home:'Home page',
+    pd_login:'User name and password',
+    pd_login_val:'Any, the station accepts all',
+    pd_setup_help:'The address exists only over the air, it is not the LAN address of the station.',
+    pd_off_help:'Packet data is switched off. Set enabled = true under [cell_info.wap_ip] in the config and restart the station.',
+    pd_failed:'Packet data status not available',
     roaming:'Infrastructure',roam_title:'Cells, networks, neighbours and roaming',roam_reload:'Reload',roam_help:'Everything that decides when and how radios move between cells: the cells of this station and their location areas, the neighbour cells each cell broadcasts, the reselection values and the presence check. Saving checks the whole config first and restarts the station.',
     roam_cells_title:'Location areas',roam_cells_help:'Same location area on all cells: radios change cell without registering, so group calls and individual call setups run on every cell of the area. Own location area per cell: radios register on every change and station and server always know the exact cell (TS 100 392-2 clause 18.3.4.7.1a). Empty = the primary\'s location area. New cells are added in the Cells card above.',
     roam_th_cell:'Cell',roam_th_network:'Network',roam_nets_title:'Networks (Multi Network)',roam_mn_on:'On',roam_net_server:'Brew server',roam_net_chk_ok:'routable',roam_net_chk_down:'link down',roam_net_chk_unknown:'Routing with this MCC/MNC not possible: the Brew server does not reach it',roam_net_chk_own:'The Brew server\'s own network is {mni}',roam_srvnets_title:'Networks of the Brew server',roam_srvnets_help:'The Brew server is network {mni} and reaches these networks (extension mni). "Add network" takes its MCC/MNC so every station uses the same values.',roam_srvnets_none:'No list from the Brew server yet: it needs Multi Network on and a brew-server that offers mni.',roam_srvnets_empty:'The Brew server reaches no other network.',roam_srvnets_up:'up',roam_srvnets_down:'down',roam_srvnets_have:'configured as {net}',roam_mn_off:'Off',roam_mn_need_on:'Switch Multi Network on to add networks.',roam_mn_off_confirm:'Switch Multi Network off? The networks are removed from the config: the primary network goes back to [net_info] and [brew], the other networks and the cell bindings are deleted (a backup is kept).',roam_mn_switch_help:'Multi Network on / off ([multi_network] enabled): radios of other networks may register here by migration (TS 100 392-2 clause 16.4.1.1 b), and every cell announces migration. Saves and restarts the station.',roam_nets_help:'A cell broadcasts exactly one network (MCC / MNC, TS 100 392-2 table 18.17); pick it per cell in the Network column above. A radio that selects a network on the terminal uses the cells of that network. Reached: own server = the network\'s own [brew] link (credentials on this station); via = through another network\'s Brew server, which must offer the mni extension and reach that network (Infrastructure, no credentials here); local = switched inside this station. The first network added turns [net_info] and [brew] into the network "home"; switching Multi Network off turns it back.',roam_net_name:'Name',roam_net_reached:'Reached',roam_rereg:'Re-registration',roam_rereg_min:'min',roam_rereg_help:'Send all registrations to the network\'s own Brew server again every N minutes (10 to 600), only while no call runs. Off = only when a radio registers. Saves and restarts the station.',roam_rereg_range:'Re-registration for {net}: 10 to 600 minutes.',roam_net_add:'Add network',roam_net_core:'own server',roam_net_host:'Brew server (host)',roam_net_port:'Port',roam_net_user:'Login',roam_net_pass:'Password',roam_net_need_brew:'Own server: host, port (1-65535), login (a number) and password are required.',roam_net_via:'via {net}',roam_net_local:'local (no server)',roam_net_pending:'(not saved)',roam_net_unused:'(unused)',roam_net_unused_help:'No cell broadcasts this network: it is kept in the config but inactive (no Brew link, nothing routed) until a cell selects it.',roam_net_confirm_core:'Remove network {net}? Its own Brew login in the config is removed too.',roam_net_need:'Network: name (letters, digits, _ or -), MCC and MNC are required.',roam_th_global:'Global cell ID',roam_resel_title:'Cell reselection (advanced, all cells)',roam_resel_toggle:'Show / hide',roam_fast_th:'Fast threshold (dB)',roam_slow_th:'Slow threshold above fast (dB)',roam_fast_hy:'Fast hysteresis (dB)',roam_slow_hy:'Slow hysteresis (dB)',roam_presence:'Presence check after silence (s)',
@@ -9812,6 +9929,45 @@ const LANGS={
     rf_cal_reg_default:'(Standard)',
     rf_cal_bad_addr:'Eine Hex-Adresse eintragen (z. B. 0c).',
     rf_cal_bad_val:'Einen Hex-Wert eintragen (z. B. 3f).',
+    packetdata:'Paketdaten',
+    pd_service:'WAP-Gateway',
+    pd_channel:'Paketdatenkanal',
+    pd_channel_sub:'Funkgeräte auf Zeitschlitz {ts}',
+    pd_links:'Advanced Links',
+    pd_links_sub:'Funkgeräte mit offenem Link',
+    pd_answers:'WAP-Antworten',
+    pd_answers_sub:'Seit dem Start der Station',
+    pd_on:'Ein',
+    pd_off:'Aus',
+    pd_radios:'Funkgeräte mit Paketdaten',
+    pd_none:'Seit dem Start der Station hat noch kein Funkgerät Paketdaten genutzt.',
+    pd_th_radio:'Funkgerät',
+    pd_th_cell:'Zelle',
+    pd_th_ip:'IP-Adresse',
+    pd_th_state:'Status',
+    pd_th_data:'Vom / zum Gerät',
+    pd_th_active:'Zuletzt aktiv',
+    pd_ready:'Auf dem Paketdatenkanal',
+    pd_standby:'Bereitschaft',
+    pd_idle:'Abgemeldet',
+    pd_ago:'vor {v}',
+    pd_transfer:'Übertragung',
+    pd_last:'Letzte Übertragung zum Gerät',
+    pd_last_val:'{bytes} in {s} s ({rate} kbit/s), ISSI {issi}, {ago}',
+    pd_messages:'Nachrichten',
+    pd_messages_val:'{rx} empfangen, {ok} zugestellt, {fail} fehlgeschlagen',
+    pd_segments:'Segmente',
+    pd_segments_val:'{rx} empfangen ({rx2} wiederholt), {tx} gesendet ({tx2} wiederholt)',
+    pd_fcs:'Prüfsummenfehler',
+    pd_setup:'Einstellungen im Funkgerät',
+    pd_address:'Adresse des WAP-Gateways',
+    pd_port:'Port',
+    pd_home:'Startseite',
+    pd_login:'Benutzername und Passwort',
+    pd_login_val:'Beliebig, die Station nimmt alle an',
+    pd_setup_help:'Die Adresse gibt es nur über Funk, sie ist nicht die LAN-Adresse der Station.',
+    pd_off_help:'Paketdaten sind ausgeschaltet. In der Config unter [cell_info.wap_ip] enabled = true setzen und die Station neu starten.',
+    pd_failed:'Paketdaten-Status nicht verfügbar',
     roaming:'Infrastruktur',
     roam_title:'Zellen, Netze, Nachbarn und Roaming',
     roam_reload:'Neu laden',
@@ -10619,6 +10775,45 @@ const LANGS={
     sys_lang:'Idioma predeterminado',sys_lang_browser:'Idioma del navegador (sin fijar)',sys_lang_confirm:'¿Fijar {lang} como idioma predeterminado de la estación? El servicio FlowStation se reinicia (unos 20 s fuera del aire).',
     fleet_off_title:'¿Desactivar el control de flota?',fleet_off_body1:'Se desactiva el control de flota. La gestión remota de esta estación base desde el servidor Brew (actualizaciones, reinicio, mantenimiento, cambios de configuración) queda desactivada hasta que se vuelva a activar aquí.',fleet_off_body2:'¿Seguro? Se avisa al administrador del sistema y a los gestores de flota (entrada en el registro de cambios del servidor Brew).',fleet_off_understood:'Lo he entendido',fleet_off_yes:'Sí, desactivar',cmd_off_title:'¿Desactivar el comando / control remoto?',cmd_off_body1:'Al guardar se desactiva el canal de control hacia el servidor. Los comandos remotos (kick, DGNA, SDS, reinicio) y el control de flota, la gestión remota de esta estación base, dejan de funcionar hasta que se vuelva a activar aquí.',cmd_off_body2:'¿Seguro? Se avisa al administrador del sistema y a los gestores de flota: primero se desactiva el control de flota, y el servidor Brew lo anota en su registro de cambios.',roam_n_mm_hint:'Vacío = la red de esta celda ({mm})',
     "ui_language":"Idioma",
+    packetdata:'Datos por paquetes',
+    pd_service:'Pasarela WAP',
+    pd_channel:'Canal de paquetes',
+    pd_channel_sub:'Radios en la ranura {ts}',
+    pd_links:'Enlaces avanzados',
+    pd_links_sub:'Radios con enlace abierto',
+    pd_answers:'Respuestas WAP',
+    pd_answers_sub:'Desde el arranque de la estación',
+    pd_on:'Activo',
+    pd_off:'Apagado',
+    pd_radios:'Radios con datos por paquetes',
+    pd_none:'Ninguna radio ha usado datos por paquetes desde el arranque de la estación.',
+    pd_th_radio:'Radio',
+    pd_th_cell:'Celda',
+    pd_th_ip:'Dirección IP',
+    pd_th_state:'Estado',
+    pd_th_data:'De / a la radio',
+    pd_th_active:'Última actividad',
+    pd_ready:'En el canal de paquetes',
+    pd_standby:'En espera',
+    pd_idle:'Desconectada',
+    pd_ago:'hace {v}',
+    pd_transfer:'Transferencia',
+    pd_last:'Última transferencia a una radio',
+    pd_last_val:'{bytes} en {s} s ({rate} kbit/s), ISSI {issi}, {ago}',
+    pd_messages:'Mensajes',
+    pd_messages_val:'{rx} recibidos, {ok} entregados, {fail} fallidos',
+    pd_segments:'Segmentos',
+    pd_segments_val:'{rx} recibidos ({rx2} repetidos), {tx} enviados ({tx2} repetidos)',
+    pd_fcs:'Errores de suma de control',
+    pd_setup:'Ajustes en la radio',
+    pd_address:'Dirección de la pasarela WAP',
+    pd_port:'Puerto',
+    pd_home:'Página de inicio',
+    pd_login:'Usuario y contraseña',
+    pd_login_val:'Cualquiera, la estación acepta todos',
+    pd_setup_help:'La dirección solo existe por radio, no es la dirección LAN de la estación.',
+    pd_off_help:'Los datos por paquetes están apagados. Ponga enabled = true en [cell_info.wap_ip] de la configuración y reinicie la estación.',
+    pd_failed:'Estado de los datos por paquetes no disponible',
     roaming:'Infraestructura',roam_title:'Celdas, redes, vecinas y roaming',roam_reload:'Recargar',roam_help:'Todo lo que decide cuándo y cómo pasan las radios de una celda a otra: las celdas de esta estación y sus áreas de localización, las celdas vecinas que anuncia cada celda, los valores de reselección y la comprobación de presencia. Al guardar se comprueba toda la configuración y la estación se reinicia.',
     roam_cells_title:'Áreas de localización',roam_cells_help:'Misma área de localización en todas las celdas: las radios cambian de celda sin registrarse, así que las llamadas de grupo y los establecimientos de llamada individual se emiten en todas las celdas del área. Área propia por celda: las radios se registran en cada cambio y la estación y el servidor siempre conocen la celda exacta (TS 100 392-2 cláusula 18.3.4.7.1a). Vacío = el área de la primaria. Las celdas nuevas se añaden en la tarjeta Celdas de arriba.',
     roam_th_cell:'Celda',roam_th_network:'Red',roam_nets_title:'Redes (Multi Network)',roam_mn_on:'Activo',roam_net_server:'Servidor Brew',roam_net_chk_ok:'enrutable',roam_net_chk_down:'enlace caído',roam_net_chk_unknown:'No es posible enrutar con este MCC/MNC: el servidor Brew no llega a esa red',roam_net_chk_own:'La red propia del servidor Brew es {mni}',roam_srvnets_title:'Redes del servidor Brew',roam_srvnets_help:'El servidor Brew es la red {mni} y llega a estas redes (extensión mni). «Añadir red» toma su MCC/MNC para que todas las estaciones usen los mismos valores.',roam_srvnets_none:'Aún no hay lista del servidor Brew: hace falta Multi Network activo y un brew-server que ofrezca mni.',roam_srvnets_empty:'El servidor Brew no llega a ninguna otra red.',roam_srvnets_up:'activa',roam_srvnets_down:'caída',roam_srvnets_have:'configurada como {net}',roam_mn_off:'Apagado',roam_mn_need_on:'Activa Multi Network para añadir redes.',roam_mn_off_confirm:'¿Apagar Multi Network? Las redes se quitan de la configuración: la red principal vuelve a [net_info] y [brew], las demás redes y las asignaciones de celdas se borran (se guarda una copia).',roam_mn_switch_help:'Multi Network activo / apagado ([multi_network] enabled): las radios de otras redes pueden registrarse aquí por migración (TS 100 392-2 16.4.1.1 b), y todas las celdas anuncian migración. Guarda y reinicia la estación.',roam_nets_help:'Una celda emite exactamente una red (MCC / MNC, TS 100 392-2 tabla 18.17); elígela por celda en la columna Red de arriba. Una radio que selecciona una red en el terminal usa las celdas de esa red. Acceso: servidor propio = el enlace [brew] propio de la red (credenciales en esta estación); vía = a través del servidor Brew de otra red, que debe ofrecer la extensión mni y llegar a esa red (Infraestructura, sin credenciales aquí); local = conmutada dentro de esta estación. La primera red añadida convierte [net_info] y [brew] en la red "home"; apagar Multi Network lo deshace.',roam_net_name:'Nombre',roam_net_reached:'Acceso',roam_rereg:'Re-registro',roam_rereg_min:'min',roam_rereg_help:'Envía de nuevo todos los registros al servidor Brew propio de la red cada N minutos (10 a 600), solo mientras no haya ninguna llamada. Apagado = solo cuando una radio se registra. Guarda y reinicia la estación.',roam_rereg_range:'Re-registro de {net}: de 10 a 600 minutos.',roam_net_add:'Añadir red',roam_net_core:'servidor propio',roam_net_host:'Servidor Brew (host)',roam_net_port:'Puerto',roam_net_user:'Usuario',roam_net_pass:'Contraseña',roam_net_need_brew:'Servidor propio: hacen falta host, puerto (1-65535), usuario (un número) y contraseña.',roam_net_via:'vía {net}',roam_net_local:'local (sin servidor)',roam_net_pending:'(sin guardar)',roam_net_unused:'(sin usar)',roam_net_unused_help:'Ninguna celda emite esta red: se conserva en la configuración pero está inactiva (sin enlace Brew, no se enruta nada) hasta que una celda la elija.',roam_net_confirm_core:'¿Quitar la red {net}? También se borra su propio usuario Brew de la configuración.',roam_net_need:'Red: hacen falta nombre (letras, dígitos, _ o -), MCC y MNC.',roam_th_global:'Id. global de celda',roam_resel_title:'Reselección de celda (avanzado, todas las celdas)',roam_resel_toggle:'Mostrar / ocultar',roam_fast_th:'Umbral rápido (dB)',roam_slow_th:'Umbral lento sobre el rápido (dB)',roam_fast_hy:'Histéresis rápida (dB)',roam_slow_hy:'Histéresis lenta (dB)',roam_presence:'Comprobación de presencia tras silencio (s)',
@@ -12853,6 +13048,45 @@ const LANGS={
     "rf_cal_reg_default": "(predefinido)",
     "rf_cal_bad_addr": "Introduza um endereço hexadecimal (por exemplo, 0c).",
     "rf_cal_bad_val": "Introduza um valor hexadecimal (por exemplo, 3f).",
+    "packetdata": "Dados por pacotes",
+    "pd_service": "Gateway WAP",
+    "pd_channel": "Canal de pacotes",
+    "pd_channel_sub": "Rádios no timeslot {ts}",
+    "pd_links": "Ligações avançadas",
+    "pd_links_sub": "Rádios com ligação aberta",
+    "pd_answers": "Respostas WAP",
+    "pd_answers_sub": "Desde o arranque da estação",
+    "pd_on": "Ligado",
+    "pd_off": "Desligado",
+    "pd_radios": "Rádios com dados por pacotes",
+    "pd_none": "Nenhum rádio usou dados por pacotes desde o arranque da estação.",
+    "pd_th_radio": "Rádio",
+    "pd_th_cell": "Célula",
+    "pd_th_ip": "Endereço IP",
+    "pd_th_state": "Estado",
+    "pd_th_data": "Do / para o rádio",
+    "pd_th_active": "Última atividade",
+    "pd_ready": "No canal de pacotes",
+    "pd_standby": "Em espera",
+    "pd_idle": "Desligado",
+    "pd_ago": "há {v}",
+    "pd_transfer": "Transferência",
+    "pd_last": "Última transferência para um rádio",
+    "pd_last_val": "{bytes} em {s} s ({rate} kbit/s), ISSI {issi}, {ago}",
+    "pd_messages": "Mensagens",
+    "pd_messages_val": "{rx} recebidas, {ok} entregues, {fail} falhadas",
+    "pd_segments": "Segmentos",
+    "pd_segments_val": "{rx} recebidos ({rx2} repetidos), {tx} enviados ({tx2} repetidos)",
+    "pd_fcs": "Erros de soma de verificação",
+    "pd_setup": "Definições no rádio",
+    "pd_address": "Endereço do gateway WAP",
+    "pd_port": "Porta",
+    "pd_home": "Página inicial",
+    "pd_login": "Nome de utilizador e palavra-passe",
+    "pd_login_val": "Qualquer um, a estação aceita todos",
+    "pd_setup_help": "O endereço só existe via rádio, não é o endereço LAN da estação.",
+    "pd_off_help": "Os dados por pacotes estão desligados. Defina enabled = true em [cell_info.wap_ip] na configuração e reinicie a estação.",
+    "pd_failed": "Estado dos dados por pacotes indisponível",
     "roaming": "Infraestrutura",
     "roam_title": "Células, redes, células vizinhas e roaming",
     "roam_reload": "Recarregar",
@@ -14769,6 +15003,45 @@ const LANGS={
     "rf_cal_reg_default": "(par défaut)",
     "rf_cal_bad_addr": "Saisissez une adresse hexadécimale (par exemple 0c).",
     "rf_cal_bad_val": "Saisissez une valeur hexadécimale (par exemple 3f).",
+    "packetdata": "Données par paquets",
+    "pd_service": "Passerelle WAP",
+    "pd_channel": "Canal de paquets",
+    "pd_channel_sub": "Radios sur le timeslot {ts}",
+    "pd_links": "Liaisons avancées",
+    "pd_links_sub": "Radios avec liaison ouverte",
+    "pd_answers": "Réponses WAP",
+    "pd_answers_sub": "Depuis le démarrage de la station",
+    "pd_on": "Activé",
+    "pd_off": "Désactivé",
+    "pd_radios": "Radios avec données par paquets",
+    "pd_none": "Aucune radio n'a utilisé les données par paquets depuis le démarrage de la station.",
+    "pd_th_radio": "Radio",
+    "pd_th_cell": "Cellule",
+    "pd_th_ip": "Adresse IP",
+    "pd_th_state": "État",
+    "pd_th_data": "De / vers la radio",
+    "pd_th_active": "Dernière activité",
+    "pd_ready": "Sur le canal de paquets",
+    "pd_standby": "En attente",
+    "pd_idle": "Déconnectée",
+    "pd_ago": "il y a {v}",
+    "pd_transfer": "Transfert",
+    "pd_last": "Dernier transfert vers une radio",
+    "pd_last_val": "{bytes} en {s} s ({rate} kbit/s), ISSI {issi}, {ago}",
+    "pd_messages": "Messages",
+    "pd_messages_val": "{rx} reçus, {ok} remis, {fail} échoués",
+    "pd_segments": "Segments",
+    "pd_segments_val": "{rx} reçus ({rx2} répétés), {tx} envoyés ({tx2} répétés)",
+    "pd_fcs": "Erreurs de somme de contrôle",
+    "pd_setup": "Réglages dans la radio",
+    "pd_address": "Adresse de la passerelle WAP",
+    "pd_port": "Port",
+    "pd_home": "Page d'accueil",
+    "pd_login": "Nom d'utilisateur et mot de passe",
+    "pd_login_val": "Au choix, la station accepte tout",
+    "pd_setup_help": "L'adresse n'existe que par radio, ce n'est pas l'adresse LAN de la station.",
+    "pd_off_help": "Les données par paquets sont désactivées. Mettez enabled = true sous [cell_info.wap_ip] dans la configuration et redémarrez la station.",
+    "pd_failed": "État des données par paquets indisponible",
     "roaming": "Infrastructure",
     "roam_title": "Cellules, réseaux, voisinage et itinérance",
     "roam_reload": "Recharger",
@@ -15084,6 +15357,7 @@ function applyLang(){
       renderFleetBadge();renderMaintBanner();
     },
     ()=>{if(btsInfoCache)renderBtsInfo(btsInfoCache);},
+    ()=>{if(typeof renderPacketData==='function')renderPacketData();},
     ()=>{if(cellsCache)renderCells(cellsCache.cells,cellsCache.siteLinked);},
     ()=>{if(rfCellsCache)renderRfCells(rfCellsCache.cells,rfCellsCache.siteLinked);},
     renderTsGridCarrier,
@@ -15377,7 +15651,7 @@ function closeMobileSidebar(){
 }
 
 // ── Page navigation ───────────────────────────────────────────────────────
-const PAGE_TITLES={stations:'stations',dgna:'dgna',calls:'calls',lastheard:'lastheard',log:'log',sdslog:'sdslog',rf:'rf',health:'health',asterisk:'asterisk',dapnet:'dapnet',echolink:'echolink',meshcom:'meshcom',geoalarm:'geoalarm',telegram:'telegram',lst_dispatch:'lst_dispatch',setup:'setup',config:'config',roaming:'roaming',sdrs:'sdrs',system:'system',network:'network'};
+const PAGE_TITLES={stations:'stations',dgna:'dgna',calls:'calls',lastheard:'lastheard',log:'log',sdslog:'sdslog',rf:'rf',health:'health',asterisk:'asterisk',dapnet:'dapnet',echolink:'echolink',meshcom:'meshcom',geoalarm:'geoalarm',telegram:'telegram',lst_dispatch:'lst_dispatch',setup:'setup',config:'config',roaming:'roaming',packetdata:'packetdata',sdrs:'sdrs',system:'system',network:'network'};
 function showPage(name,el){
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n=>n.classList.remove('active'));
@@ -15409,6 +15683,7 @@ function showPage(name,el){
   if(name==='telegram'){loadTelegram();}
   if(name==='roaming'){loadRoaming();}
   if(name==='sdrs'){loadSdrs();}
+  if(name==='packetdata'){loadPacketData();}
   if(name==='system'){loadSystemInfo();loadConfigProfiles();loadLiveSds();loadBrightness();loadOtaChannel();startServiceStatusPolling();loadDashboardAuth();loadDashboardPorts();
     // Avoid a fresh GitHub stampede on every System visit — badge uses cache ≤90s.
     if(!otaLastCheck||otaLastCheck.check_failed)checkUpdate();
@@ -23041,6 +23316,64 @@ let sdrData=null,sdrCheckTimer=null,sdrLastCheck=null,cpLive={},cpDirty=false,cp
 const CP_LOCK='<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
 const CP_OPEN='<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-2"/></svg>';
 const CP_NET_COLOURS=['#4d86ff','#e0a000','#2eb67d','#c561d6','#e5534b','#1fb5c9','#8a8f98','#f07c2b'];
+// ── Packet data page ─────────────────────────────────────────────────────────
+let pdData=null,pdTimer=null;
+async function loadPacketData(){
+  clearTimeout(pdTimer);
+  const page=document.getElementById('page-packetdata');
+  if(!page.classList.contains('active'))return;
+  if(!document.hidden){
+    const msg=document.getElementById('pd-msg');
+    try{
+      const r=await fetch('/api/packet-data',{credentials:'same-origin'});
+      if(!r.ok)throw new Error();
+      pdData=await r.json();
+      msg.textContent='';
+      renderPacketData();
+    }catch(_){msg.textContent=t('pd_failed');}
+  }
+  clearTimeout(pdTimer);
+  pdTimer=setTimeout(loadPacketData,3000);
+}
+function pdAgo(s){
+  return t('pd_ago',{v:s<60?s+' s':s<3600?Math.floor(s/60)+' min':Math.floor(s/3600)+' h'});
+}
+function renderPacketData(){
+  if(!pdData)return;
+  const d=pdData,n=d.totals,set=(id,v)=>{document.getElementById('pd-'+id).textContent=v;};
+  const on=d.cells.filter(c=>c.enabled);
+  // Cells usually share one gateway address
+  const each=f=>[...new Set(on.map(f))].join(', ')||'—';
+  document.getElementById('page-packetdata').classList.toggle('one-cell',d.cells.length<2);
+  document.getElementById('pd-tile-service').className='stat-card '+(on.length?'is-ok':'is-idle');
+  set('service',on.length?t('pd_on'):t('pd_off'));
+  set('service-sub',each(c=>c.address+':'+c.port));
+  set('channel',d.radios.filter(r=>r.state==='ready').length);
+  set('channel-sub',t('pd_channel_sub',{ts:d.timeslot}));
+  set('links',d.radios.filter(r=>r.link).length);
+  set('answers',n.answers);
+  const states={ready:['pill-ok',t('pd_ready')],standby:['pill-info',t('pd_standby')],idle:['pill-idle',t('pd_idle')]};
+  const tb=document.getElementById('pd-tbody');
+  tb.innerHTML=d.radios.map(r=>
+    '<tr><td>'+idCell(r.issi)+'</td>'+
+    '<td class="pd-cell">'+escHtml(t('cells_cell',{n:r.cell}))+'</td>'+
+    '<td>'+escHtml(r.addresses.join(', ')||'—')+'</td>'+
+    '<td><span class="pill '+states[r.state][0]+'">'+escHtml(states[r.state][1])+'</span></td>'+
+    '<td>'+wgFmtBytes(r.octets_up)+' / '+wgFmtBytes(r.octets_down)+'</td>'+
+    '<td>'+escHtml(pdAgo(r.idle_secs))+'</td></tr>'
+  ).join('')||'<tr><td colspan="6" style="color:var(--text3)">'+escHtml(t('pd_none'))+'</td></tr>';
+  applyTableStackLabels(tb);
+  const l=d.last_transfer;
+  set('last',l?t('pd_last_val',{bytes:wgFmtBytes(l.octets),s:(l.ms/1000).toFixed(1),rate:(l.octets*8/Math.max(l.ms,1)).toFixed(1),issi:l.issi,ago:pdAgo(l.idle_secs)}):'—');
+  set('messages',t('pd_messages_val',{rx:n.transfers_received,ok:n.transfers_confirmed,fail:n.transfers_failed}));
+  set('segments',t('pd_segments_val',{rx:n.segments_received,rx2:n.segments_received_again,tx:n.segments_sent,tx2:n.segments_sent_again}));
+  set('fcs',n.fcs_errors);
+  set('help',on.length?t('pd_setup_help'):t('pd_off_help'));
+  document.getElementById('pd-setup').style.display=on.length?'':'none';
+  set('address',each(c=>c.address));
+  set('port',each(c=>c.port));
+  set('home',each(c=>'http://'+c.address+':'+c.port+'/'));
+}
 async function loadSdrs(){
   const msg=document.getElementById('sdr-msg');
   cpCloseEdit();
@@ -27439,6 +27772,25 @@ mod tests {
         assert_eq!(H.matches("setText('rf-quality-hint'").count(), 1);
         assert!(H.contains("setText('rf-quality-hint', rfState.txEtsi === true ? t('txs_hint_etsi')"));
         assert_feature_labels(&["txs_title", "txs_etsi", "txs_dc_help", "txs_evm_etsi", "txs_c0", "txs_hint_etsi", "txs_live"]);
+    }
+
+    #[test]
+    fn packet_data_page_is_in_the_sidebar_and_translated() {
+        assert!(H.contains(r#"onclick="showPage('packetdata',this)" id="nav-packetdata""#));
+        assert!(H.contains("if(name==='packetdata'){loadPacketData();}"));
+        let (_, page) = H.split_once(r#"<div class="page" id="page-packetdata">"#).unwrap();
+        let (page, _) = page.split_once(r#"<div class="page" "#).unwrap();
+        assert_eq!(page.matches(r#"class="stat-card"#).count(), 4);
+        assert!(!page.contains("<button"), "it shows, it does not test");
+        let (_, render) = H.split_once("function renderPacketData(){").unwrap();
+        let (render, _) = render.split_once("async function loadSdrs(){").unwrap();
+        for id in ["service", "service-sub", "channel", "channel-sub", "links", "answers", "last", "messages", "segments", "fcs", "help", "address", "port", "home"] {
+            assert!(page.contains(&format!(r#"id="pd-{id}""#)) && render.contains(&format!("set('{id}'")), "{id}");
+        }
+        let en = lang_table("en");
+        let keys: Vec<&str> = en.keys().map(String::as_str).filter(|key| key.starts_with("pd_")).chain(["packetdata"]).collect();
+        assert!(keys.len() > 30);
+        assert_feature_labels(&keys);
     }
 
     #[test]

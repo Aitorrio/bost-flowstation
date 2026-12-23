@@ -22,8 +22,8 @@ use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
 use tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq;
 use tetra_saps::lcmc::LcmcMleUnitdataInd;
 use tetra_saps::lmm::LmmMleUnitdataInd;
-use tetra_saps::ltpd::LtpdMleUnitdataInd;
-use tetra_saps::tla::{TlaTlDataReqBl, TlaTlUnitdataReqBl};
+use tetra_saps::ltpd::{LtpdMleReceiveInd, LtpdMleUnitdataInd};
+use tetra_saps::tla::{TlaTlDataIndAl, TlaTlDataReqBl, TlaTlUnitdataReqBl};
 use tetra_saps::{SapMsg, SapMsgInner};
 
 use tetra_pdus::mle::enums::mle_protocol_discriminator::MleProtocolDiscriminator;
@@ -646,6 +646,21 @@ impl MleBs {
             SapMsgInner::TlaTlDataIndBl(_) => {
                 self.rx_tla_data_ind_bl(queue, message);
             }
+            SapMsgInner::TlaTlDataIndAl(prim) => {
+                self.rx_tla_data_ind_al(queue, prim);
+            }
+            SapMsgInner::TlaTlReceiveInd(prim) => {
+                // Only SNDCP uses the advanced link
+                queue.push_back(SapMsg {
+                    sap: Sap::TlpdSap,
+                    src: TetraEntity::Mle,
+                    dest: TetraEntity::Sndcp,
+                    msg: SapMsgInner::LtpdMleReceiveInd(LtpdMleReceiveInd {
+                        endpoint_id: prim.endpoint_id,
+                        received_tetra_address: prim.main_address,
+                    }),
+                });
+            }
             SapMsgInner::TlaTlUnitdataIndBl(_) => {
                 // self.rx_tla_unitdata_ind_bl(queue, message);
                 tracing::warn!("MLE: BS received unexpected TL-UNITDATA, ignoring");
@@ -655,6 +670,33 @@ impl MleBs {
                 return;
             }
         }
+    }
+
+    /// A TL-SDU from an advanced link. Those carry packet data only (table 28.16 for SN-DATA).
+    fn rx_tla_data_ind_al(&mut self, queue: &mut MessageQueue, prim: TlaTlDataIndAl) {
+        let mut sdu = prim.tl_sdu;
+        sdu.seek(0);
+        match sdu.read_bits(3).map(MleProtocolDiscriminator::try_from) {
+            Some(Ok(MleProtocolDiscriminator::Sndcp)) => {}
+            disc => {
+                tracing::warn!("MLE: TL-SDU for {:?} on the advanced link of {}, ignoring", disc, prim.main_address);
+                return;
+            }
+        }
+        queue.push_back(SapMsg {
+            sap: Sap::TlpdSap,
+            src: TetraEntity::Mle,
+            dest: TetraEntity::Sndcp,
+            msg: SapMsgInner::LtpdMleUnitdataInd(LtpdMleUnitdataInd {
+                sdu,
+                endpoint_id: prim.endpoint_id,
+                link_id: prim.link_id,
+                advanced_link: true,
+                received_tetra_address: prim.main_address,
+                chan_change_resp_req: false,
+                chan_change_handle: None,
+            }),
+        });
     }
 
     fn rx_tla_data_ind_bl(&mut self, queue: &mut MessageQueue, mut message: SapMsg) {
@@ -724,6 +766,7 @@ impl MleBs {
                     sdu,
                     endpoint_id: prim.endpoint_id,
                     link_id: prim.link_id,
+                    advanced_link: false,
                     received_tetra_address: prim.main_address,
                     chan_change_resp_req: false, // TODO FIXME
                     chan_change_handle: None,    // TODO FIXME

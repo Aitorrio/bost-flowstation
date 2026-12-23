@@ -5,7 +5,7 @@ use tetra_core::{BitBuffer, pdu_parse_error::PduParseErr};
 use crate::umac::enums::{basic_slotgrant_cap_alloc::BasicSlotgrantCapAlloc, basic_slotgrant_granting_delay::BasicSlotgrantGrantingDelay};
 
 /// 21.5.6 Basic slot granting
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BasicSlotgrant {
     // 4
     pub capacity_allocation: BasicSlotgrantCapAlloc,

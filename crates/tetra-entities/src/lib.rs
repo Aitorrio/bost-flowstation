@@ -13,6 +13,7 @@ pub mod lmac;
 pub mod messagerouter;
 pub mod mle;
 pub mod mm;
+pub mod packet_data;
 pub mod phy;
 pub mod sndcp;
 pub mod radio_directory;

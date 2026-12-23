@@ -1,0 +1,129 @@
+//! WAP browser: WTP and WSP over UDP, the way the captures in `sndcp::wap_ip` show it
+
+use tetra_core::TdmaTime;
+use tetra_entities::sndcp::ip;
+
+const RADIO: [u8; 4] = [192, 168, 1, 180];
+const GATEWAY: [u8; 4] = [10, 0, 0, 1];
+const PORT: u16 = 9200;
+/// A request without an answer is repeated after about 10 seconds, and given up after some repeats
+const RETRY_INTERVAL: i32 = 706;
+const MAX_REPEATS: u32 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Connect,
+    Get,
+    Done,
+}
+
+pub struct Browser {
+    step: Step,
+    /// WTP transaction
+    tid: u16,
+    ip_id: u16,
+    /// When the request was last sent
+    asked: Option<TdmaTime>,
+    repeats: u32,
+    /// WTP ACKs to send
+    acks: Vec<u16>,
+    pages_wanted: usize,
+    pub pages: Vec<Vec<u8>>,
+    /// How often the user has read "Server not responding" and has tried again
+    pub failures: u32,
+}
+
+impl Browser {
+    pub fn new(pages_wanted: usize) -> Self {
+        Browser {
+            step: if pages_wanted > 0 { Step::Connect } else { Step::Done },
+            tid: 0x13cc,
+            ip_id: 1,
+            asked: None,
+            repeats: 0,
+            acks: Vec::new(),
+            pages_wanted,
+            pages: Vec::new(),
+            failures: 0,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.step == Step::Done && self.acks.is_empty()
+    }
+
+    /// The user opens more pages
+    pub fn open(&mut self, pages: usize) {
+        self.pages_wanted += pages;
+        self.next(Step::Get);
+    }
+
+    fn next(&mut self, step: Step) {
+        self.step = step;
+        self.tid = self.tid.wrapping_add(1) & 0x7fff;
+        self.asked = None;
+        self.repeats = 0;
+    }
+
+    fn datagram(&mut self, payload: &[u8]) -> Vec<u8> {
+        self.ip_id = self.ip_id.wrapping_add(1);
+        ip::build_ipv4_udp(RADIO, GATEWAY, 49152, PORT, self.ip_id, 32, payload)
+    }
+
+    /// The next datagram to send
+    pub fn poll(&mut self, now: TdmaTime) -> Option<Vec<u8>> {
+        if !self.acks.is_empty() {
+            let [high, low] = self.acks.remove(0).to_be_bytes();
+            return Some(self.datagram(&[0x18, high, low]));
+        }
+        if self.step == Step::Done || self.asked.is_some_and(|asked| now.diff(asked) < RETRY_INTERVAL) {
+            return None;
+        }
+        if self.repeats == MAX_REPEATS {
+            self.failures += 1;
+            self.next(Step::Connect);
+        }
+        // WTP Invoke, class 2, with the retransmission bit from the second time on
+        let [high, low] = self.tid.to_be_bytes();
+        let mut payload = vec![0x0a | self.asked.is_some() as u8, high, low, 0x12];
+        self.repeats += self.asked.is_some() as u32;
+        self.asked = Some(now);
+        match self.step {
+            // WSP Connect: version 1.0, capabilities Client-SDU and Server-SDU of 1 400 octets
+            Step::Connect => payload.extend([0x01, 0x10, 0x08, 0x00, 0x03, 0x80, 0x8a, 0x78, 0x03, 0x81, 0x8a, 0x78]),
+            _ => {
+                let path = b"/status.xhtml";
+                payload.extend([0x40, path.len() as u8]);
+                payload.extend(path);
+            }
+        }
+        Some(self.datagram(&payload))
+    }
+
+    /// An IP datagram from the station
+    pub fn receive(&mut self, datagram: &[u8]) {
+        let packet = ip::parse_ipv4(datagram).expect("a valid IPv4 packet");
+        assert_eq!((packet.src, packet.dst), (GATEWAY, RADIO));
+        let udp = ip::parse_udp(packet.payload).expect("a valid UDP datagram");
+        assert_eq!((udp.src_port, udp.dst_port), (PORT, 49152));
+        let [0x12, high, low, wsp @ ..] = udp.payload else {
+            panic!("no WTP Result: {:02x?}", udp.payload);
+        };
+        let tid = u16::from_be_bytes([*high, *low]);
+        assert_ne!(tid & 0x8000, 0, "the responder sets the top bit");
+        self.acks.push(tid & 0x7fff);
+        if tid & 0x7fff != self.tid {
+            return; // answer to a request that was repeated and answered before
+        }
+        match (self.step, wsp) {
+            (Step::Connect, [0x02, ..]) => self.next(Step::Get),
+            (Step::Get, [0x04, 0x20, _, _content_type, page @ ..]) => {
+                self.pages.push(page.to_vec());
+                let more = self.pages.len() < self.pages_wanted;
+                self.next(if more { Step::Get } else { Step::Done });
+            }
+            (Step::Done, _) => {}
+            _ => panic!("unexpected WSP PDU {wsp:02x?}"),
+        }
+    }
+}
