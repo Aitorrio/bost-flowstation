@@ -31,6 +31,8 @@ pub struct Browser {
     /// What it asks the gateway for
     pub path: String,
     pub pages: Vec<Vec<u8>>,
+    /// WSP content type of each page
+    pub content_types: Vec<u8>,
     /// How often the user has read "Server not responding" and has tried again
     pub failures: u32,
 }
@@ -47,6 +49,7 @@ impl Browser {
             pages_wanted,
             path: "/status.xhtml".to_string(),
             pages: Vec::new(),
+            content_types: Vec::new(),
             failures: 0,
         }
     }
@@ -119,8 +122,9 @@ impl Browser {
         }
         match (self.step, wsp) {
             (Step::Connect, [0x02, ..]) => self.next(Step::Get),
-            (Step::Get, [0x04, 0x20, _, _content_type, page @ ..]) => {
+            (Step::Get, [0x04, 0x20, _, content_type, page @ ..]) => {
                 self.pages.push(page.to_vec());
+                self.content_types.push(*content_type);
                 let more = self.pages.len() < self.pages_wanted;
                 self.next(if more { Step::Get } else { Step::Done });
             }

@@ -39,6 +39,7 @@ Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), whi
 - **WAP: pages of the Brew server on the radio.** The page "WAP/Packet data" now has three choices: the status page of the station, the Brew server, or a web page of your choice. With "Brew server" the station fetches the pages from the server it is logged in to, with the same address and login, and tells it which radio is asking. Menu, own pages and rights per ISSI are set on the server under Integrations → WAP. Needs brew-server 2.0.12 or newer. The choice can also be made from the server (Fleet Control, Edit) and applies without a restart. The address in the radio stays the same. In the config: `brew_page` in `[cell_info.wap_ip]`.
 - **Your Brew login goes only to your own Brew server.** Links from its pages to other web sites are loaded without the login, and do not lead into your network.
 - Tested with simulated radios and a real Brew server, not yet confirmed on air.
+- **WAP: pictures from the Brew server.** The station passes on small pictures (PNG, GIF, JPEG, WBMP) in the pages of your Brew server, up to 541 octets each. Larger ones are not sent. Pictures of other web sites are still left out. Whether a picture appears depends on the radio. Tested with simulated radios, not yet confirmed on air.
 
 ## v0.8.1 — Receive levels in dBm, ETSI TX measurement and settings that stay
 

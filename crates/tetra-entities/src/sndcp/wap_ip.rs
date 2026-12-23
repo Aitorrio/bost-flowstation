@@ -35,6 +35,10 @@ const WSP_STATUS_OK: u8 = 0x20;
 /// Content-type short-integers (never a textual MIME string).
 pub const WSP_CT_WML: u8 = 0x88; // 0x80 | 0x08
 pub const WSP_CT_XHTML: u8 = 0xC5; // 0x80 | 0x45
+pub const WSP_CT_GIF: u8 = 0x9D; // 0x80 | 0x1D
+pub const WSP_CT_JPEG: u8 = 0x9E; // 0x80 | 0x1E
+pub const WSP_CT_PNG: u8 = 0xA0; // 0x80 | 0x20
+pub const WSP_CT_WBMP: u8 = 0xA1; // 0x80 | 0x21
 const WSP_CAP_CLIENT_SDU: u8 = 0x80;
 const WSP_CAP_SERVER_SDU: u8 = 0x81;
 /// Hardcoded server session id in a Connect-Reply.

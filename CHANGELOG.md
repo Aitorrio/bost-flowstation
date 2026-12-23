@@ -42,6 +42,7 @@ English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 - **WAP: páginas del servidor Brew en el terminal.** La página «WAP/Datos por paquetes» tiene ahora tres opciones: la página de estado de la estación, el servidor Brew o una página web propia. Con «Servidor Brew» la estación carga las páginas del servidor en el que ha iniciado sesión, con los mismos datos de conexión, y le indica qué terminal pregunta. El menú, las páginas propias y los permisos por ISSI se configuran en el servidor, en Integrations → WAP. Requiere brew-server 2.0.12 o posterior. La opción también se puede elegir desde el servidor (Fleet Control, Edit) y se aplica sin reiniciar. La dirección en el terminal no cambia. En la configuración: `brew_page` en `[cell_info.wap_ip]`.
 - **Tu usuario de Brew solo se envía a tu propio servidor Brew.** Los enlaces de sus páginas a otros sitios web se cargan sin él y no llevan a tu red.
 - Probado con terminales simulados y un servidor Brew real, aún sin confirmar en el aire.
+- **WAP: imágenes del servidor Brew.** La estación transmite las imágenes pequeñas (PNG, GIF, JPEG, WBMP) de las páginas de tu servidor Brew, de hasta 541 octetos cada una. Las más grandes no se envían. Las imágenes de otros sitios web se siguen omitiendo. Que se vea una imagen depende del terminal. Probado con terminales simulados, aún sin confirmar en el aire.
 
 ## v0.8.1 — Nivel de recepción en dBm, medida TX ETSI y ajustes que no se pierden
 

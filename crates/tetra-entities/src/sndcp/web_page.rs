@@ -1,5 +1,5 @@
-//! Turns a web page (HTML, XHTML or WML) into what the browser of a radio can show: its text and its
-//! links, cut into pages of a few hundred octets. No I/O, [`super::web_gateway`] loads the pages.
+//! Turns a web page (HTML, XHTML or WML) into what the browser of a radio can show: its text, its links
+//! and small pictures, cut into pages of a few hundred octets. No I/O, [`super::web_gateway`] loads the pages.
 
 use reqwest::Url;
 
@@ -27,6 +27,10 @@ pub enum Piece {
     Link {
         text: String,
         target: Url,
+    },
+    Image {
+        alt: String,
+        source: Url,
     },
     Break,
 }
@@ -192,8 +196,12 @@ impl Document {
                     }
                 }
                 "img" => {
-                    if let (Some(link), Some(alt)) = (&mut b.link, tag.attribute("alt")) {
-                        link.alt = alt;
+                    let alt = tag.attribute("alt").unwrap_or_default();
+                    let source = tag.attribute("src").and_then(|src| b.resolve(&src));
+                    match (&mut b.link, source) {
+                        (Some(link), _) => link.alt = alt,
+                        (None, Some(source)) => b.pieces.push(Piece::Image { alt: alt.trim().to_string(), source }),
+                        (None, None) => {}
                     }
                 }
                 "li" => {
@@ -233,8 +241,8 @@ impl Document {
     }
 
     /// The document in parts of at most `max` octets of markup. `path_of` gives the path under which
-    /// the radio gets the target of a link, or `None` where the link is not offered.
-    pub fn paginate(&self, max: usize, mut path_of: impl FnMut(&Url) -> Option<String>) -> Vec<String> {
+    /// the radio gets the target of a link or a picture (`true`), or `None` where it is not offered.
+    pub fn paginate(&self, max: usize, mut path_of: impl FnMut(&Url, bool) -> Option<String>) -> Vec<String> {
         const BR: &str = "<br/>";
         let mut pages = vec![String::new()];
         let mut add = |markup: &str| {
@@ -259,10 +267,15 @@ impl Document {
                         }
                     }
                 }
-                Piece::Link { text, target } => match path_of(target) {
+                Piece::Link { text, target } => match path_of(target, false) {
                     Some(path) => add(&format!("<a href=\"{path}\">{}</a>", escape(text))),
                     None => add(&escape(text)),
                 },
+                Piece::Image { alt, source } => {
+                    if let Some(path) = path_of(source, true) {
+                        add(&format!("<img src=\"{path}\" alt=\"{}\"/>", escape(&shorten(alt, LINK_TEXT_MAX))));
+                    }
+                }
             }
         }
         pages.truncate(MAX_PAGES);
@@ -274,7 +287,7 @@ impl Piece {
     fn text(&self) -> &str {
         match self {
             Piece::Text(text) | Piece::Link { text, .. } => text,
-            Piece::Break => "",
+            Piece::Image { .. } | Piece::Break => "",
         }
     }
 }
@@ -286,7 +299,7 @@ fn tidy(pieces: Vec<Piece>) -> Vec<Piece> {
         if let Some(Piece::Text(text)) = out.last_mut() {
             text.truncate(text.trim_end().len());
             // A list item without content
-            if text.is_empty() || (text == "-" && !matches!(out.iter().rev().nth(1), Some(Piece::Text(_) | Piece::Link { .. }))) {
+            if text.is_empty() || (text == "-" && !matches!(out.iter().rev().nth(1), Some(Piece::Text(_) | Piece::Link { .. } | Piece::Image { .. }))) {
                 out.pop();
             }
         }
@@ -306,7 +319,7 @@ fn tidy(pieces: Vec<Piece>) -> Vec<Piece> {
                     out.push(Piece::Break);
                 }
             }
-            link => out.push(link),
+            other => out.push(other),
         }
     }
     end_line(&mut out);
@@ -555,6 +568,7 @@ mod tests {
             .map(|piece| match piece {
                 Piece::Text(text) => text.clone(),
                 Piece::Link { text, target } => format!("[{text}]({target})"),
+                Piece::Image { alt, source } => format!("{{{alt}}}({source})"),
                 Piece::Break => "|".to_string(),
             })
             .collect()
@@ -570,7 +584,7 @@ mod tests {
         assert_eq!(
             flat(html),
             "Wetter heute|Sonnig, 25 Grad.|Wind|- [Wien](https://example.org/news/a.html)|\
-             - [Graz](https://example.org/b?x=1&y=2) neu|[Karte](https://example.org/news/big.html)"
+             - [Graz](https://example.org/b?x=1&y=2) neu|{no}(https://example.org/news/x)[Karte](https://example.org/news/big.html)"
         );
     }
 
@@ -604,7 +618,7 @@ mod tests {
             "<a ä>x</a>", "<a href=ä>x</a>", "1 < 2 & 3 > 2", "<ä>", "<a href='x>y</a>", "<title>", "</main>", "<main>",
         ] {
             let document = Document::parse(html, &base());
-            assert_eq!(document.paginate(100, |_| None).len(), 1, "{html}");
+            assert_eq!(document.paginate(100, |_, _| None).len(), 1, "{html}");
         }
         assert_eq!(flat("1 < 2 &amp; 3 &lt; 4 &unknown; &auml;&#8364;&#x41;"), "1 < 2 & 3 < 4 &unknown; ä€A");
     }
@@ -626,7 +640,7 @@ mod tests {
             .map(|chunk| format!("<p>{} <a href=\"/{}\">{}</a></p>", chunk[1..].join(" "), chunk[0], chunk[0]))
             .collect();
         let document = Document::parse(&html, &base());
-        let pages = document.paginate(200, |url| Some(url.path().to_string()));
+        let pages = document.paginate(200, |url, _| Some(url.path().to_string()));
         assert!(pages.len() > 10);
         for page in &pages {
             assert!(page.len() <= 200 && !page.is_empty() && page.is_ascii());
@@ -640,6 +654,6 @@ mod tests {
         }
         // A word that fills more than one page
         let long = Document::from_plain_text(&"ö".repeat(200));
-        assert_eq!(long.paginate(200, |_| None).concat(), "&#246;".repeat(200).replace(' ', ""));
+        assert_eq!(long.paginate(200, |_, _| None).concat(), "&#246;".repeat(200).replace(' ', ""));
     }
 }

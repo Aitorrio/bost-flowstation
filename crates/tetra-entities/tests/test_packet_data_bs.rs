@@ -473,7 +473,7 @@ fn slow_web_page_arrives_with_the_repeated_request() {
     });
 }
 
-/// A Brew server whose start page names the radio that asks. Returns its port.
+/// A Brew server whose start page names the radio that asks and shows a picture. Returns its port.
 fn brew_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -483,20 +483,25 @@ fn brew_server() -> u16 {
             let mut head = [0; 2048];
             let length = stream.read(&mut head).unwrap();
             let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
-            assert!(head.starts_with("get /brew/wap http"), "{head}");
+            let path = head.split(' ').nth(1).unwrap();
+            assert!(path.starts_with("/brew/wap"), "{head}");
             let issi = head.lines().find_map(|line| line.strip_prefix("x-brew-issi: "));
             let (status, body) = match issi {
-                Some(issi) if head.contains("authorization: digest username=\"100001\"") => ("200 OK", format!("<p>Radio {issi}</p>")),
-                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", String::new()),
+                Some(_) if path == "/brew/wap/map.png" => ("200 OK", picture()),
+                Some(issi) if head.contains("authorization: digest username=\"100001\"") => ("200 OK", format!("<p>Radio {issi}</p><img src=/brew/wap/map.png alt=Map>").into_bytes()),
+                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", Vec::new()),
             };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let kind = if path.ends_with(".png") { "image/png" } else { "text/html" };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.into_bytes(), body].concat());
         }
     });
     port
+}
+
+/// As large as one answer to a radio can be
+fn picture() -> Vec<u8> {
+    (0..541u32).map(|i| (i * 7) as u8).collect()
 }
 
 fn show_brew_server(cell: &mut Cell, port: u16, username: u32, password: &str) {
@@ -526,9 +531,17 @@ fn radios_open_the_pages_of_the_brew_server() {
     }
     cell.run_until(30, Cell::all_pages_arrived);
     for (radio, issi) in cell.radios.iter().zip(issis) {
-        assert_eq!(
-            String::from_utf8_lossy(&radio.browser.pages[0]),
-            format!("<html><body>Radio {issi}</body></html>")
-        );
+        let page = String::from_utf8_lossy(&radio.browser.pages[0]);
+        assert!(page.starts_with(&format!("<html><body>Radio {issi}<br/><img src=\"/u/")), "{page}");
+        assert!(page.ends_with("\" alt=\"Map\"/></body></html>"), "{page}");
+    }
+    for radio in &mut cell.radios {
+        let path = String::from_utf8_lossy(&radio.browser.pages[0]).split('"').nth(1).unwrap().to_string();
+        radio.browser.path = path;
+        radio.browser.open(1);
+    }
+    cell.run_until(30, Cell::all_pages_arrived);
+    for radio in &cell.radios {
+        assert_eq!((radio.browser.content_types[1], &radio.browser.pages[1]), (0xA0, &picture()));
     }
 }

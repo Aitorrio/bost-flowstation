@@ -116,6 +116,8 @@ server's dashboard under Integrations, **WAP**, with rights per ISSI.
   it and do not lead into your network.
 - With Fleet Control the choice can also be made on the server (Fleet Control, Edit,
   card **WAP / packet data**). It applies at once and replaces what was set here.
+- Small pictures of these pages (PNG, GIF, JPEG, WBMP, up to 541 octets each) are
+  passed on. Whether they appear depends on the radio.
 - An older server has no such pages; the radio then shows "No WAP pages on the
   Brew server".
 

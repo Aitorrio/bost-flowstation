@@ -329,7 +329,7 @@ impl Sndcp {
         }
     }
 
-    fn send_web_page(&mut self, queue: &mut MessageQueue, request: &WebRequest, page: &[u8]) {
+    fn send_web_page(&mut self, queue: &mut MessageQueue, request: &WebRequest, page: &web_gateway::Reply) {
         let endpoint = self.wap_endpoint();
         let datagram = ip::build_ipv4_udp(
             endpoint.address,
@@ -338,7 +338,7 @@ impl Sndcp {
             request.src_port,
             request.ip_id.wrapping_add(1),
             endpoint.response_ttl,
-            &wap_ip::wtp_result(request.tid, &wap_ip::wsp_reply(wap_ip::WSP_CT_XHTML, page)),
+            &wap_ip::wtp_result(request.tid, &wap_ip::wsp_reply(page.content_type, &page.body)),
         );
         self.send_datagram(queue, request.route, request.advanced_link, request.nsapi, &datagram);
     }

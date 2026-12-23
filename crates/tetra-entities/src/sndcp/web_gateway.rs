@@ -15,6 +15,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENT
 use reqwest::{Certificate, StatusCode, Url};
 use tetra_config::bluestation::{CfgBrew, SecretField};
 
+use super::wap_ip::{WSP_CT_GIF, WSP_CT_JPEG, WSP_CT_PNG, WSP_CT_WBMP, WSP_CT_XHTML};
 use super::web_page::{Document, decode_text, escape};
 use crate::network::transports::websocket::{build_digest_response, parse_digest_challenge};
 use crate::packet_data;
@@ -27,14 +28,14 @@ const BREW_PATH: &str = "/brew/wap";
 const ISSI_HEADER: &str = "X-Brew-Issi";
 /// What is read of a web page
 const MAX_OCTETS: u64 = 512 * 1024;
-const MAX_LOADS: usize = 4;
+const MAX_LOADS: usize = 8;
 const MAX_REDIRECTS: usize = 5;
 /// For the next part of a page and for repeated requests
 const KEEP: Duration = Duration::from_secs(120);
 /// Pages of the Brew server, which show what is going on right now
 const KEEP_BREW: Duration = Duration::from_secs(30);
 const KEEP_FAILURE: Duration = Duration::from_secs(5);
-const MAX_DOCUMENTS: usize = 20;
+const MAX_DOCUMENTS: usize = 60;
 const MAX_LINKS: usize = 4000;
 /// Of a page, for the frame and the links at its end
 const FRAME_OCTETS: usize = 140;
@@ -47,6 +48,8 @@ pub enum LoadError {
     /// The site sends the station on to this host
     OtherSite(String),
     NotText,
+    /// A picture that does not fit into one answer
+    PictureTooLarge,
     /// The Brew server has no WAP pages, or they are switched off
     NoPages,
     /// The address belongs to a private network
@@ -62,6 +65,7 @@ impl fmt::Display for LoadError {
             LoadError::Status(status) => write!(f, "HTTP {status}"),
             LoadError::OtherSite(host) => write!(f, "Redirect to {host}"),
             LoadError::NotText => write!(f, "Not a text page"),
+            LoadError::PictureTooLarge => write!(f, "Picture too large"),
             LoadError::NoPages => write!(f, "No WAP pages on the Brew server"),
             LoadError::Private => write!(f, "Address not allowed"),
             LoadError::Busy => write!(f, "Too many requests"),
@@ -128,17 +132,40 @@ struct Key {
     issi: Option<u32>,
 }
 
+/// What the radio gets
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    /// WSP short integer
+    pub content_type: u8,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    fn page(markup: String) -> Reply {
+        Reply {
+            content_type: WSP_CT_XHTML,
+            body: markup.into_bytes(),
+        }
+    }
+}
+
 pub enum Answer {
-    Page(Vec<u8>),
+    Page(Reply),
     /// Ask [`WebGateway::page`] for it later
     Loading(Target),
 }
 
-type Loaded = Result<Document, LoadError>;
+enum Content {
+    Document(Document),
+    /// Passed on as it is
+    Picture(Reply),
+}
+
+type Loaded = Result<Content, LoadError>;
 
 struct Kept {
     since: Instant,
-    document: Loaded,
+    content: Loaded,
 }
 
 #[derive(Default)]
@@ -287,28 +314,28 @@ impl WebGateway {
     pub fn collect(&mut self) {
         let documents = &mut self.documents;
         self.loading.retain(|key, rx| {
-            let document = match rx.try_recv() {
-                Ok(document) => document,
+            let content = match rx.try_recv() {
+                Ok(content) => content,
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => Err(LoadError::NoConnection),
             };
-            match &document {
+            match &content {
                 Ok(_) => tracing::info!("WAP: loaded {}", key.url),
                 Err(e) => tracing::info!("WAP: {} not available: {e}", key.url),
             }
-            packet_data::on_web_page(document.as_ref().err().map(ToString::to_string));
+            packet_data::on_web_page(content.as_ref().err().map(ToString::to_string));
             documents.insert(
                 key.clone(),
                 Kept {
                     since: Instant::now(),
-                    document,
+                    content,
                 },
             );
             false
         });
         documents.retain(|key, kept| {
             kept.since.elapsed()
-                < match (&kept.document, key.issi) {
+                < match (&kept.content, key.issi) {
                     (Err(_), _) => KEEP_FAILURE,
                     (Ok(_), Some(_)) => KEEP_BREW,
                     (Ok(_), None) => KEEP,
@@ -323,9 +350,11 @@ impl WebGateway {
     }
 
     /// `None` as long as it is being loaded
-    pub fn page(&mut self, source: &Source, target: &Target, max: usize) -> Option<Vec<u8>> {
-        let document = match &self.documents.get(&target.key)?.document {
-            Ok(document) => document,
+    pub fn page(&mut self, source: &Source, target: &Target, max: usize) -> Option<Reply> {
+        let document = match &self.documents.get(&target.key)?.content {
+            Ok(Content::Document(document)) => document,
+            Ok(Content::Picture(picture)) if picture.body.len() <= max => return Some(picture.clone()),
+            Ok(Content::Picture(_)) => return Some(self.failure(source, target, &LoadError::PictureTooLarge)),
             Err(e) => {
                 let e = e.clone();
                 return Some(self.failure(source, target, &e));
@@ -334,9 +363,12 @@ impl WebGateway {
         let links = &mut self.links;
         let (start, site) = (&source.start, &target.site);
         let is_brew_page = target.key.issi.is_some();
-        let pages = document.paginate(max.saturating_sub(FRAME_OCTETS), |url| {
+        let pages = document.paginate(max.saturating_sub(FRAME_OCTETS), |url, is_picture| {
             if source.is_brew_page(url) {
                 is_brew_page.then(|| links.path(url, start, start))
+            } else if is_picture {
+                // Those of web sites are too large
+                None
             } else if is_brew_page {
                 // A web site of its own
                 matches!(url.scheme(), "http" | "https").then(|| links.path(url, url, start))
@@ -363,16 +395,15 @@ impl WebGateway {
         }
         let text = if pages[index].is_empty() { "(empty page)" } else { &pages[index] };
         let line = if nav.is_empty() { "" } else { "<br/>" };
-        Some(format!("<html><body>{text}{line}{}</body></html>", nav.join(" ")).into_bytes())
+        Some(Reply::page(format!("<html><body>{text}{line}{}</body></html>", nav.join(" "))))
     }
 
-    fn failure(&mut self, source: &Source, target: &Target, error: &LoadError) -> Vec<u8> {
+    fn failure(&mut self, source: &Source, target: &Target, error: &LoadError) -> Reply {
         let retry = self.links.path(&target.key.url, &target.site, &source.start);
         let error: String = escape(&error.to_string()).chars().take(100).collect();
-        format!(
+        Reply::page(format!(
             "<html><body>Page not available<br/>{error}<br/><a href=\"{retry}\">Retry</a> <a href=\"/status.wml?s=1\">Station</a></body></html>"
-        )
-        .into_bytes()
+        ))
     }
 }
 
@@ -401,7 +432,7 @@ fn build(builder: ClientBuilder) -> Result<Client, LoadError> {
 fn get(client: &Client, url: &Url) -> RequestBuilder {
     client
         .get(url.clone())
-        .header(ACCEPT, "text/vnd.wap.wml, application/vnd.wap.xhtml+xml, application/xhtml+xml, text/html, text/plain")
+        .header(ACCEPT, "text/vnd.wap.wml, application/vnd.wap.xhtml+xml, application/xhtml+xml, text/html, text/plain, image/png, image/gif, image/jpeg, image/vnd.wap.wbmp")
 }
 
 fn failed(e: reqwest::Error) -> LoadError {
@@ -482,8 +513,15 @@ fn read(response: Response, keep_errors: bool) -> Loaded {
         return Err(LoadError::Status(status.as_u16()));
     }
     let content_type = header(CONTENT_TYPE).to_ascii_lowercase();
+    let picture = match content_type.split(';').next().unwrap_or_default().trim() {
+        "image/gif" => Some(WSP_CT_GIF),
+        "image/jpeg" => Some(WSP_CT_JPEG),
+        "image/png" => Some(WSP_CT_PNG),
+        "image/vnd.wap.wbmp" => Some(WSP_CT_WBMP),
+        _ => None,
+    };
     let plain = content_type.starts_with("text/plain");
-    if !plain && !content_type.is_empty() && !["html", "wml", "xml"].iter().any(|kind| content_type.contains(kind)) {
+    if picture.is_none() && !plain && !content_type.is_empty() && !["html", "wml", "xml"].iter().any(|kind| content_type.contains(kind)) {
         return Err(LoadError::NotText);
     }
     let started = Instant::now();
@@ -495,8 +533,11 @@ fn read(response: Response, keep_errors: bool) -> Loaded {
             LoadError::NoConnection
         }
     })?;
+    if let Some(content_type) = picture {
+        return Ok(Content::Picture(Reply { content_type, body: octets }));
+    }
     let text = decode_text(&octets);
-    Ok(if plain { Document::from_plain_text(&text) } else { Document::parse(&text, &base) })
+    Ok(Content::Document(if plain { Document::from_plain_text(&text) } else { Document::parse(&text, &base) }))
 }
 
 #[cfg(test)]
@@ -547,18 +588,24 @@ mod tests {
     }
 
     fn get_from(web: &mut WebGateway, source: &Source, uri: &str) -> String {
-        let page = match web.request(source, uri, MAX) {
-            Answer::Page(page) => page,
+        let reply = reply_from(web, source, uri);
+        assert_eq!(reply.content_type, WSP_CT_XHTML);
+        String::from_utf8(reply.body).unwrap()
+    }
+
+    fn reply_from(web: &mut WebGateway, source: &Source, uri: &str) -> Reply {
+        let reply = match web.request(source, uri, MAX) {
+            Answer::Page(reply) => reply,
             Answer::Loading(target) => loop {
                 std::thread::sleep(Duration::from_millis(2));
                 web.collect();
-                if let Some(page) = web.page(source, &target, MAX) {
-                    break page;
+                if let Some(reply) = web.page(source, &target, MAX) {
+                    break reply;
                 }
             },
         };
-        assert!(page.len() <= MAX, "{} octets", page.len());
-        String::from_utf8(page).unwrap()
+        assert!(reply.body.len() <= MAX, "{} octets", reply.body.len());
+        reply
     }
 
     /// The path behind the link with this text
@@ -621,7 +668,7 @@ mod tests {
             "/away" => ("302 Found\r\nLocation: http://other.example/x".to_string(), Vec::new()),
             // The web interface of another device behind the same address
             "/port" => ("302 Found\r\nLocation: http://127.0.0.1:1/".to_string(), Vec::new()),
-            "/picture" => ("200 OK\r\nContent-Type: image/png".to_string(), vec![1, 2, 3]),
+            "/picture" => ("200 OK\r\nContent-Type: application/pdf".to_string(), vec![1, 2, 3]),
             _ => html(
                 "<a href=gone>gone</a><a href=moved>moved</a><a href=away>away</a><a href=port>port</a><a href=picture>picture</a>",
             ),
@@ -687,8 +734,16 @@ mod tests {
             let issi = value("x-brew-issi").unwrap();
             match path {
                 "/brew/wap" => html(&format!(
-                    "Radio {issi}<br><a href=/brew/wap/closed>closed</a><a href=/brew/session>session</a><a href=http://127.0.0.1:1/>router</a>"
+                    "Radio {issi}<br><a href=/brew/wap/closed>closed</a><a href=/brew/session>session</a><a href=http://127.0.0.1:1/>router</a>\
+                     <a href=/brew/wap/map>map</a>"
                 )),
+                "/brew/wap/map" => html(
+                    "Map<br><img src=/brew/wap/map/1.png alt=\"a &amp; b\"><img src=/brew/wap/map/2.wbmp><br>\
+                     <img src=/brew/wap/map/big.gif><img src=http://127.0.0.1:1/x.png alt=other>",
+                ),
+                "/brew/wap/map/1.png" => ("200 OK\r\nContent-Type: image/png".to_string(), vec![0x89; MAX]),
+                "/brew/wap/map/2.wbmp" => ("200 OK\r\nContent-Type: image/vnd.wap.wbmp".to_string(), vec![0, 0, 8, 1, 0xAA]),
+                "/brew/wap/map/big.gif" => ("200 OK\r\nContent-Type: image/gif".to_string(), vec![0x47; MAX + 1]),
                 "/brew/wap/closed" if issi == "2320973" => {
                     ("403 Forbidden\r\nContent-Type: text/html".to_string(), b"Not for this radio<br><a href=/brew/wap>Menu</a>".to_vec())
                 }
@@ -736,6 +791,31 @@ mod tests {
         for url in ["/brew/wapx", "/brew/", "/brew/wap/../session", "http://127.0.0.1:1/brew/wap", "https://127.0.0.1/brew/wap"] {
             assert!(!source.is_brew_page(&server.join(url).unwrap()), "{url}");
         }
+    }
+
+    #[test]
+    fn small_pictures_of_the_brew_server_are_passed_on() {
+        let (server, _) = brew_server();
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        let menu = get_from(&mut web, &source, "/");
+        let page = get_from(&mut web, &source, &link(&menu, "map"));
+        let paths: Vec<&str> = page.split("<img src=\"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
+        assert_eq!(paths.len(), 3, "not the one of another server: {page}");
+        assert!(page.contains(&format!("Map<br/><img src=\"{}\" alt=\"a &amp; b\"/><img", paths[0])), "{page}");
+        let picture = reply_from(&mut web, &source, paths[0]);
+        assert_eq!((picture.content_type, picture.body), (0xA0, vec![0x89; MAX]));
+        let picture = reply_from(&mut web, &source, paths[1]);
+        assert_eq!((picture.content_type, picture.body), (0xA1, vec![0, 0, 8, 1, 0xAA]));
+        assert!(get_from(&mut web, &source, paths[2]).contains("Picture too large"));
+    }
+
+    #[test]
+    fn pictures_of_web_sites_are_left_out() {
+        let (start, requests) = serve(|_| html("Text<img src=/x.png alt=x> more"));
+        let page = get(&mut WebGateway::default(), &start, "/");
+        assert_eq!(page, "<html><body>Text more</body></html>");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     #[test]
