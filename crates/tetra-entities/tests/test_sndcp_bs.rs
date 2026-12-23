@@ -68,12 +68,28 @@ fn uplink(link_id: u32, write_pdu: impl FnOnce(&mut BitBuffer)) -> SapMsg {
     }
 }
 
-/// SN-DATA TRANSMIT REQUEST or SN-RECONNECT: the MS asks for a channel to send packet data on.
+/// SN-DATA TRANSMIT REQUEST (table 28.30) or SN-RECONNECT with data to send (table 28.42): the MS
+/// asks for a channel to send packet data on, for NSAPI 1.
 fn uplink_channel_request(link_id: u32, sn_type: u64) -> SapMsg {
     uplink(link_id, |sdu| {
         sdu.write_bits(sn_type, 4);
+        if sn_type == SN_RECONNECT {
+            sdu.write_bits(1, 1); // Data to send
+        }
         sdu.write_bits(1, 4); // NSAPI
+        sdu.write_bits(0, 1); // Logical link status / Enhanced service
+        sdu.write_bits(0, 1); // Enhanced service (request) / O-bit (reconnect)
+        if sn_type != SN_RECONNECT {
+            sdu.write_bits(0, 1); // O-bit
+        }
     })
+}
+
+/// The SNDCP PDU of a downlink TL-DATA request, without the 3-bit MLE discriminator.
+fn sn_pdu_bits(req: &tetra_saps::tla::TlaTlDataReqBl) -> String {
+    let bits = req.tl_sdu.clone().dump_bin_unformatted();
+    assert_eq!(&bits[..3], "100", "MLE discriminator SNDCP");
+    bits[3..].to_string()
 }
 
 /// SN-UNITDATA carrying a plain-text WAP GET for the status page in an IPv4/UDP N-PDU.
@@ -191,6 +207,53 @@ fn channel_requests_are_answered_with_the_packet_data_channel() {
         let mut expected = [false; 4];
         expected[PDCH_TS as usize - 1] = true;
         assert_eq!(alloc.timeslots, expected);
+        // Table 28.31: SN-DATA TRANSMIT RESPONSE, NSAPI 1, Accept/Reject = 1 (accepted), O-bit 0.
+        assert_eq!(sn_pdu_bits(&reqs[0]), "0111".to_string() + "0001" + "1" + "0", "SN type {sn_type}");
+    }
+}
+
+/// An SN-RECONNECT with no data to send expects no response (table 28.42, clause 28.4.4.13).
+#[test]
+fn reconnect_without_data_gets_no_response() {
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    test.submit_message(uplink(1, |sdu| {
+        sdu.write_bits(SN_RECONNECT, 4);
+        sdu.write_bits(0, 1); // Data to send = 0, so no NSAPI
+        sdu.write_bits(0, 1); // Enhanced service
+        sdu.write_bits(0, 1); // O-bit
+    }));
+    test.run_stack(Some(1));
+    assert!(test.dump_sinks().into_iter().all(|m| !matches!(m.msg, SapMsgInner::TlaTlDataReqBl(_))));
+}
+
+/// The SwMI answers an SN-END OF DATA with an SN-END OF DATA that takes the MS back to common
+/// control (clause 28.2.4.7), but not when the MS indicated immediate service change.
+#[test]
+fn end_of_data_is_answered_with_end_of_data() {
+    for (isc, answered) in [(0, true), (1, false)] {
+        let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+        test.submit_message(uplink(1, |sdu| {
+            sdu.write_bits(8, 4); // SN-END OF DATA
+            sdu.write_bits(isc, 1); // Immediate service change
+            sdu.write_bits(0, 1); // O-bit
+        }));
+        test.run_stack(Some(1));
+        let reqs: Vec<_> = test
+            .dump_sinks()
+            .into_iter()
+            .filter_map(|m| match m.msg {
+                SapMsgInner::TlaTlDataReqBl(req) => Some(req),
+                _ => None,
+            })
+            .collect();
+        if !answered {
+            assert!(reqs.is_empty(), "no answer with immediate service change");
+            continue;
+        }
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(sn_pdu_bits(&reqs[0]), "1000".to_string() + "0" + "0");
+        let alloc = reqs[0].chan_alloc.as_ref().expect("the answer releases the channel");
+        assert_eq!(alloc.alloc_type, ChanAllocType::QuitAndGo);
     }
 }
 

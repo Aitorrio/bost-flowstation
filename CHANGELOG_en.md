@@ -24,6 +24,9 @@ Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), whi
 - **A radio that moves to another station while a presence check to it is still on air no longer raises a warning.** The unanswered check is now logged as information, so the Telegram bot stays quiet about it.
 - **Fix: a station without a radio no longer loads a CPU core and fills the log.** In setup mode, or when the SDR did not open, the station used a whole CPU core and wrote the same line ("entity Phy not found") into the journal thousands of times a second. It now runs at its normal pace and writes that line ten times.
 
+- **Fixed: WAP pages never opened ("Server not responding").** The station's answer to a radio asking to send packet data had no context number and read as "rejected", so the radio never sent its page request and kept asking. The answer now follows ETSI TS 100 392-2 clause 28.4.4.6 (table 28.31): it names the radio's context and accepts the request.
+- **Fixed: end of a packet data session.** The station now answers the radio's "end of data" with "end of data" as clause 28.2.4.7 asks, and does not answer a reconnect after a cell change that has no data to send. Not yet confirmed on air.
+
 ## v0.8.1 — Receive levels in dBm, ETSI TX measurement and settings that stay
 
 - **Fix: a group call released by the call timeout while a radio was still talking stayed open on the Brew server.** When the call length limit (`call_timeout_secs`, default 120 s, counted from the start of the call including hang time) ran out in the middle of an over, the station released the call on the air but did not tell the Brew server that the over had ended. The server kept the call for another minute and showed the talker twice when the radio keyed up again. The station now ends the over on the server at the same moment.
