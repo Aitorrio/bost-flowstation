@@ -1,5 +1,5 @@
 //! MAC of the radio: random access (clause 23.5.1.4), reserved access (23.5.2), fragmentation (23.4.2,
-//! 23.4.3), channel change (23.5.4) and leaving the channel (23.5.6)
+//! 23.4.3), channel change (23.5.4), leaving the channel (23.5.6) and radio downlink failure (23.7.3.1.1)
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -43,6 +43,10 @@ const NU: u32 = 5;
 const T_206: u32 = 18;
 const N_203: u32 = 9;
 const N_208: u32 = 3;
+/// Quality threshold of the radio downlink (annex B), and RADIO_DOWNLINK_TIMEOUT in timeslots as the
+/// station broadcasts it
+const N_210: i32 = 4;
+const RADIO_DOWNLINK_TIMEOUT: i32 = 432;
 
 /// Sizes that a reservation requirement can name, by its value
 const REQUIREMENTS: [usize; 14] = [1, 2, 3, 4, 5, 6, 8, 10, 13, 17, 24, 34, 51, 68];
@@ -93,6 +97,8 @@ pub struct Mac {
     /// Channel to go to after the slot granted on the current one
     next_channel: Option<(u8, TdmaTime)>,
     invalid_access_assigns: u32,
+    /// Radio Downlink Counter (clause 23.7.3.1.1.3)
+    downlink_counter: i32,
 }
 
 impl Mac {
@@ -111,6 +117,7 @@ impl Mac {
             fragments: None,
             next_channel: None,
             invalid_access_assigns: 0,
+            downlink_counter: RADIO_DOWNLINK_TIMEOUT,
         }
     }
 
@@ -453,6 +460,23 @@ impl Mac {
             }
         }
         let mut received = Received::default();
+        // On its channel a radio does not receive a slot with BSCH, except for the one that every
+        // channel has in frame 18 (clause 9.5.1b, note)
+        let slot = slot.filter(|slot| {
+            let is_sync = slot.blk1.as_ref().is_some_and(|block| block.logical_channel == LogicalChannel::Bsch);
+            !is_sync || (at.f == 18 && (at.m + at.t) % 4 == 3)
+        });
+        // One slot per frame
+        const N: i32 = 4;
+        let change = if slot.is_some() { N } else { -N * N_210 };
+        self.downlink_counter = (self.downlink_counter + change).min(RADIO_DOWNLINK_TIMEOUT);
+        if self.downlink_counter <= 0 {
+            // Radio downlink failure: the radio looks for the cell again
+            self.downlink_counter = RADIO_DOWNLINK_TIMEOUT;
+            received.lost_channel = self.ts != MCCH;
+            self.go_to(MCCH);
+            return received;
+        }
         let Some(slot) = slot else {
             // Case ii of clause 23.4.3.1.1
             self.fragments = None;

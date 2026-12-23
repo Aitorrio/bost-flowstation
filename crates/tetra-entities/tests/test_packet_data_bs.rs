@@ -244,6 +244,7 @@ fn radio_as_in_the_field_log_opens_the_status_page() {
 
         // About 8 s later the station sends it back to common control and gives the channel up
         cell.run_until(10, |cell| cell.radios[0].timeslot() == MCCH);
+        assert_eq!(cell.radios[0].times_lost, 0, "it stays as long as the station wants");
         cell.run_until(1, |cell| !cell.packet_channel_in_use());
 
         // The next page needs a new channel, but no new PDP context

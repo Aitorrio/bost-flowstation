@@ -122,6 +122,8 @@ pub struct Radio {
     n_pdus: VecDeque<Vec<u8>>,
     /// How often it was sent to the packet data channel
     pub times_on_channel: u32,
+    /// How often it left the channel because it did not hear the station on it any more
+    pub times_lost: u32,
     /// How often the station had no channel for it
     pub rejections: u32,
     /// Frames for which the radio neither listens nor sends
@@ -150,6 +152,7 @@ impl Radio {
             since: TdmaTime::default(),
             n_pdus: VecDeque::new(),
             times_on_channel: 0,
+            times_lost: 0,
             rejections: 0,
             away: 0,
         }
@@ -190,6 +193,7 @@ impl Radio {
             self.tm_sdu(at, tm_sdu);
         }
         if received.lost_channel {
+            self.times_lost += 1;
             self.lost_channel(at);
         }
         self.upper_layers(at);

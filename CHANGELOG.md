@@ -38,6 +38,7 @@ English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 - Probado con terminales simulados, aún sin confirmar en el aire.
 - **WAP: una página web propia en el terminal.** En la página «WAP/Datos por paquetes» se puede cambiar de la página de estado de la estación a una página web e introducir su dirección. El terminal sigue llamando a la dirección de la pasarela WAP; la estación carga la página por su propia conexión a internet y responde con texto y enlaces, en partes pequeñas con «<<» y «>>». Se aplica al momento, sin reiniciar. En la configuración: `custom_page` y `custom_url` en `[cell_info.wap_ip]`.
 - **Solo se llega a ese sitio web** desde el terminal, no al resto de internet ni a tu red. Imágenes, scripts e inicios de sesión no funcionan. Si la página no se puede cargar, el terminal muestra el motivo, con un enlace para reintentar. La página de estado sigue disponible en `/status.wml`.
+- **Corregido: el terminal dejaba el canal de paquetes a los 3 segundos aproximadamente.** Las páginas WAP tardaban mucho o no llegaban, sobre todo las páginas web largas. En las pausas la estación enviaba un bloque que el terminal no recibe en ese canal (TS 100 392-2, cláusula 9.5.1b), y el terminal contaba cada uno como pérdida de señal.
 
 ## v0.8.1 — Nivel de recepción en dBm, medida TX ETSI y ajustes que no se pierden
 

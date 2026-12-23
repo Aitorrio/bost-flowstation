@@ -2724,7 +2724,36 @@ impl BsChannelScheduler {
         }
     }
 
+    /// True while an MS may still listen to packet data on this timeslot, also shortly after the last
+    /// one was released.
+    fn pdch_has_listeners(&self, ts: u8) -> bool {
+        self.pdch_ms.iter().any(|m| m.ts == ts)
+    }
+
     fn generate_default_blks(&self, ts: TdmaTime) -> TmvUnitdataReq {
+        // An MS on an assigned channel does not receive the AACH in a slot with BSCH, except for the
+        // one in frame 18 that is mandatory on every channel (TS 100 392-2 clause 9.5.1b, note). Each
+        // such slot counts as a downlink failure (clause 23.7.3.1.1.3), and after about 3 s without
+        // signalling the MS gives the channel up. So an idle slot of the packet data channel is a
+        // normal burst: null PDUs in frames 1 to 17, and SCH/HD with the BNCH in frame 18.
+        if self.pdch_has_listeners(ts.t) {
+            if ts.f != 18 {
+                return TmvUnitdataReq {
+                    logical_channel: LogicalChannel::SchF,
+                    mac_block: self.generate_hangtime_idle_schf(),
+                    scrambling_code: self.scrambling_code,
+                };
+            }
+            if (ts.m + ts.t) % 4 != 3 {
+                let mut buf = BitBuffer::new(SCH_HD_CAP);
+                MacResource::null_pdu().to_bitbuf(&mut buf);
+                return TmvUnitdataReq {
+                    logical_channel: LogicalChannel::SchHd,
+                    mac_block: buf,
+                    scrambling_code: self.scrambling_code,
+                };
+            }
+        }
         match (ts.f, ts.t) {
             (1..=17, 1) => {
                 // Primary TS1 alternates between SCH/HD+BNCH and SCH/F null.
@@ -3767,6 +3796,45 @@ mod tests {
         assert_eq!(sched.take_pdch_left(), [PDCH_MS.ssi], "SNDCP has to know");
         next_slot(&mut sched, 4);
         assert!(!sched.is_pdch(4));
+    }
+
+    #[test]
+    fn test_idle_slots_of_the_pdch_can_be_received() {
+        let idle = |sched: &mut BsChannelScheduler| {
+            // Four multiframes, in which the mandatory BSCH passes every timeslot once
+            let mut slots = Vec::new();
+            while slots.len() < 4 * 18 {
+                sched.tick_start(sched.cur_dltime.add_timeslots(1));
+                let slot = sched.finalize_ts_for_tick();
+                if slot.ts.t == 4 {
+                    assert!(slot.bbk.is_some());
+                    slots.push((slot.ts, slot.blk1.unwrap().logical_channel, slot.blk2.map(|b| b.logical_channel)));
+                }
+            }
+            slots
+        };
+        let mut sched = get_testing_slotter();
+        let unallocated = (LogicalChannel::Bsch, Some(LogicalChannel::Bnch));
+        assert!(idle(&mut sched).iter().all(|(_, blk1, blk2)| (*blk1, *blk2) == unallocated));
+
+        sched.pdch_join(4, PDCH_MS.ssi);
+        let check = |slots: Vec<(TdmaTime, LogicalChannel, Option<LogicalChannel>)>| {
+            for (ts, blk1, blk2) in &slots {
+                let wanted = match ts.f {
+                    18 if (ts.m + ts.t) % 4 == 3 => unallocated,
+                    18 => (LogicalChannel::SchHd, Some(LogicalChannel::Bnch)),
+                    _ => (LogicalChannel::SchF, None),
+                };
+                assert_eq!((*blk1, *blk2), wanted, "{ts}");
+            }
+            let sync = slots.iter().filter(|(_, blk1, _)| *blk1 == LogicalChannel::Bsch).count();
+            assert_eq!(sync, 1, "the BSCH of frame 18 stays");
+        };
+        check(idle(&mut sched));
+
+        // An MS that was given up may not know yet, and has to receive that the channel is gone
+        sched.pdch_leave(PDCH_MS.ssi);
+        check(idle(&mut sched));
     }
 
     /// A downlink slot as a radio sees it.
