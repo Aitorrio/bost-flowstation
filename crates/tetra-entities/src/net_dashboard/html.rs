@@ -4368,6 +4368,10 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
       <span class="nav-icon" data-icon="lst"></span>
       <span class="nav-label" data-i18n="lst_dispatch">LST Dispatch</span>
     </div>
+    <div class="nav-item" onclick="showPage('packetdata',this)" id="nav-packetdata">
+      <span class="nav-icon" data-icon="packetdata"></span>
+      <span class="nav-label" data-i18n="packetdata">WAP/Packet data</span>
+    </div>
 
     <!-- SYSTEM — configure / operate the station. -->
     <div class="nav-section-label" data-i18n-section="system_sec">SYSTEM</div>
@@ -4389,10 +4393,6 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
     <div class="nav-item" onclick="showPage('roaming',this)" id="nav-roaming">
       <span class="nav-icon" data-icon="infrastructure"></span>
       <span class="nav-label" data-i18n="roaming">INFRASTRUCTURE</span>
-    </div>
-    <div class="nav-item" onclick="showPage('packetdata',this)" id="nav-packetdata">
-      <span class="nav-icon" data-icon="packetdata"></span>
-      <span class="nav-label" data-i18n="packetdata">PACKET DATA</span>
     </div>
     <div class="nav-item" onclick="showPage('sdrs',this)" id="nav-sdrs">
       <span class="nav-icon" data-icon="rf"></span>
@@ -6647,7 +6647,7 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
     </div>
 
     <div class="page" id="page-packetdata">
-      <div class="section-label" data-i18n="packetdata">Packet data</div>
+      <div class="section-label" data-i18n="packetdata">WAP/Packet data</div>
       <div class="config-msg" id="pd-msg"></div>
       <div class="stat-grid">
         <div class="stat-card is-idle" id="pd-tile-service">
@@ -8742,7 +8742,7 @@ const LANGS={
     terminals:'Radios',registered:'registered',
     active_calls:'Active Calls',circuits:'circuits in use',
     registered_terminals:'Registered Radios',
-    packetdata:'Packet data',
+    packetdata:'WAP/Packet data',
     pd_service:'WAP gateway',
     pd_channel:'Packet channel',
     pd_channel_sub:'Radios on timeslot {ts}',
@@ -9929,7 +9929,7 @@ const LANGS={
     rf_cal_reg_default:'(Standard)',
     rf_cal_bad_addr:'Eine Hex-Adresse eintragen (z. B. 0c).',
     rf_cal_bad_val:'Einen Hex-Wert eintragen (z. B. 3f).',
-    packetdata:'Paketdaten',
+    packetdata:'WAP/Paketdaten',
     pd_service:'WAP-Gateway',
     pd_channel:'Paketdatenkanal',
     pd_channel_sub:'Funkgeräte auf Zeitschlitz {ts}',
@@ -10775,7 +10775,7 @@ const LANGS={
     sys_lang:'Idioma predeterminado',sys_lang_browser:'Idioma del navegador (sin fijar)',sys_lang_confirm:'¿Fijar {lang} como idioma predeterminado de la estación? El servicio FlowStation se reinicia (unos 20 s fuera del aire).',
     fleet_off_title:'¿Desactivar el control de flota?',fleet_off_body1:'Se desactiva el control de flota. La gestión remota de esta estación base desde el servidor Brew (actualizaciones, reinicio, mantenimiento, cambios de configuración) queda desactivada hasta que se vuelva a activar aquí.',fleet_off_body2:'¿Seguro? Se avisa al administrador del sistema y a los gestores de flota (entrada en el registro de cambios del servidor Brew).',fleet_off_understood:'Lo he entendido',fleet_off_yes:'Sí, desactivar',cmd_off_title:'¿Desactivar el comando / control remoto?',cmd_off_body1:'Al guardar se desactiva el canal de control hacia el servidor. Los comandos remotos (kick, DGNA, SDS, reinicio) y el control de flota, la gestión remota de esta estación base, dejan de funcionar hasta que se vuelva a activar aquí.',cmd_off_body2:'¿Seguro? Se avisa al administrador del sistema y a los gestores de flota: primero se desactiva el control de flota, y el servidor Brew lo anota en su registro de cambios.',roam_n_mm_hint:'Vacío = la red de esta celda ({mm})',
     "ui_language":"Idioma",
-    packetdata:'Datos por paquetes',
+    packetdata:'WAP/Datos por paquetes',
     pd_service:'Pasarela WAP',
     pd_channel:'Canal de paquetes',
     pd_channel_sub:'Radios en la ranura {ts}',
@@ -13048,7 +13048,7 @@ const LANGS={
     "rf_cal_reg_default": "(predefinido)",
     "rf_cal_bad_addr": "Introduza um endereço hexadecimal (por exemplo, 0c).",
     "rf_cal_bad_val": "Introduza um valor hexadecimal (por exemplo, 3f).",
-    "packetdata": "Dados por pacotes",
+    "packetdata": "WAP/Dados por pacotes",
     "pd_service": "Gateway WAP",
     "pd_channel": "Canal de pacotes",
     "pd_channel_sub": "Rádios no timeslot {ts}",
@@ -15003,7 +15003,7 @@ const LANGS={
     "rf_cal_reg_default": "(par défaut)",
     "rf_cal_bad_addr": "Saisissez une adresse hexadécimale (par exemple 0c).",
     "rf_cal_bad_val": "Saisissez une valeur hexadécimale (par exemple 3f).",
-    "packetdata": "Données par paquets",
+    "packetdata": "WAP/Données par paquets",
     "pd_service": "Passerelle WAP",
     "pd_channel": "Canal de paquets",
     "pd_channel_sub": "Radios sur le timeslot {ts}",
@@ -27776,7 +27776,12 @@ mod tests {
 
     #[test]
     fn packet_data_page_is_in_the_sidebar_and_translated() {
-        assert!(H.contains(r#"onclick="showPage('packetdata',this)" id="nav-packetdata""#));
+        let (_, integrations) = H.split_once(r#"data-i18n-section="integrations">"#).unwrap();
+        let (integrations, _) = integrations.split_once(r#"data-i18n-section="system_sec">"#).unwrap();
+        assert!(integrations.contains(r#"onclick="showPage('packetdata',this)" id="nav-packetdata""#));
+        for (lang, name) in [("en", "WAP/Packet data"), ("de", "WAP/Paketdaten"), ("es", "WAP/Datos por paquetes")] {
+            assert_eq!(lang_table(lang)["packetdata"], name);
+        }
         assert!(H.contains("if(name==='packetdata'){loadPacketData();}"));
         let (_, page) = H.split_once(r#"<div class="page" id="page-packetdata">"#).unwrap();
         let (page, _) = page.split_once(r#"<div class="page" "#).unwrap();
