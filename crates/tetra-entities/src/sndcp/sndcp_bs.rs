@@ -4,6 +4,7 @@ use super::wap_ip::Markup;
 use super::{ip, wap_ip, wap_status};
 use crate::{MessageQueue, TetraEntityTrait, packet_data};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 use tetra_config::bluestation::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BitBuffer, EndpointId, LinkId, Sap, TdmaTime, TetraAddress, TxReporter, TxState, multiframes};
@@ -419,8 +420,8 @@ impl Sndcp {
             None => {}
         }
         let session_markup = self.wsp_sessions.get(&addr.ssi).and_then(|session| session.markup);
-        if let Some(source) = self.page_source(addr.ssi)
-            && let Some(mut request) = web_request(&endpoint, &npdu, ind, nsapi)
+        if let Some(mut request) = web_request(&endpoint, &npdu, ind, nsapi)
+            && let Some(source) = self.page_source(addr.ssi, &mut request)
         {
             request.markup = request.markup.or(session_markup);
             self.handle_web_request(queue, source, request);
@@ -466,9 +467,24 @@ impl Sndcp {
         self.send_datagram(queue, ind.into(), ind.advanced_link, nsapi, &datagram);
     }
 
-    /// Where the pages for the radio `issi` come from. `None` for the status page of the station.
-    fn page_source(&self, issi: u32) -> Option<Source> {
+    /// Where the page that the radio `issi` asks for comes from. `None` for the status page of the
+    /// station. An address that was typed in on the radio becomes the first page of its own source.
+    fn page_source(&self, issi: u32, request: &mut WebRequest) -> Option<Source> {
         let page = self.config.effective_wap_page();
+        if page.open {
+            let gateway = self.config.config().cell.wap_ip.map_or(Ipv4Addr::UNSPECIFIED, |wap| Ipv4Addr::from(wap.address));
+            if let Some(url) = web_gateway::typed_address(&request.uri, gateway) {
+                tracing::info!("SNDCP: {issi} asks for the web address {url}");
+                request.uri = "/".to_string();
+                return Some(Source::typed(url));
+            }
+            if let Some(start) = self.web.typed_start(&request.uri) {
+                return Some(Source::typed(start));
+            }
+        }
+        if web_gateway::is_status_page(&request.uri) {
+            return None;
+        }
         if page.brew {
             let config = self.config.config();
             return config.brew.as_ref().and_then(|brew| Source::brew(brew, issi));
@@ -890,14 +906,14 @@ fn session_event(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], has_session: bool)
     Some(SessionEvent::Unknown(wap_ip::build_response_datagram(endpoint, &ipv4, udp.src_port, ipv4.id, &abort)))
 }
 
-/// The request of a browser for a page that is not the status page of the station
+/// The request of a browser for a page
 fn web_request(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], ind: &LtpdMleUnitdataInd, nsapi: u64) -> Option<WebRequest> {
     let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
     let udp = ip::parse_udp(ipv4.payload).ok().filter(|udp| udp.dst_port == endpoint.port)?;
     let wap_ip::WapRequest::WtpWspGet { tid, path, markup, sent, .. } = wap_ip::classify(udp.payload) else {
         return None;
     };
-    (!web_gateway::is_status_page(&path)).then(|| WebRequest {
+    Some(WebRequest {
         route: ind.into(),
         advanced_link: ind.advanced_link,
         nsapi,

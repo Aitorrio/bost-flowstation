@@ -69,6 +69,8 @@ pub struct CfgWapPage {
     pub custom: bool,
     /// Address of the web page. Kept while `custom` is off.
     pub url: String,
+    /// Radios may open the address of any web page of the internet that is typed in on the radio
+    pub open: bool,
 }
 
 impl CfgWapPage {
@@ -90,6 +92,7 @@ pub struct WapIpDto {
     pub brew_page: Option<bool>,
     pub custom_page: Option<bool>,
     pub custom_url: Option<String>,
+    pub open_web: Option<bool>,
 }
 
 /// Parse a dotted-quad IPv4 string (e.g. "10.0.0.1") into four octets.
@@ -627,6 +630,7 @@ pub fn cell_dto_to_cfg(ci: CellInfoDto) -> CfgCellInfo {
             brew: w.brew_page.unwrap_or(false),
             custom: w.custom_page.unwrap_or(false),
             url: w.custom_url.as_deref().unwrap_or_default().trim().to_string(),
+            open: w.open_web.unwrap_or(false),
         }),
         wap_ip: ci.wap_ip.map(|w| CfgWapIp {
             enabled: w.enabled.unwrap_or(false),

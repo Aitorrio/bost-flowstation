@@ -878,6 +878,19 @@ main_carrier_number = 1586
     }
 
     #[test]
+    fn web_addresses_typed_on_the_radio_are_off_until_switched_on() {
+        let open = |lines: &str| {
+            let cfg = from_toml_str(&minimal_toml(&format!("[cell_info.wap_ip]\nenabled = true\n{lines}"))).expect("parse");
+            cfg.cell.wap_page.open
+        };
+        assert!(!open(""));
+        assert!(!open("open_web = false"));
+        assert!(!open("custom_page = true\ncustom_url = \"http://example.org/\""));
+        assert!(open("open_web = true"));
+        assert!(open("brew_page = true\nopen_web = true"));
+    }
+
+    #[test]
     fn wap_ip_profile_resolves_with_overrides_and_defaults() {
         let cfg = from_toml_str(&minimal_toml(
             "sndcp_service = true\nadvanced_link = true\n\n[cell_info.wap_ip]\nenabled = true\naddress = \"10.0.0.5\"\nport = 9201\nresponse_ttl = 16",

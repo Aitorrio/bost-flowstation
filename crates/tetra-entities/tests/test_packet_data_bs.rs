@@ -495,6 +495,7 @@ fn radio_fills_in_the_forms_of_a_web_page() {
             brew: false,
             custom: true,
             url: web_site_with_forms(),
+            open: false,
         });
         cell.radios[0].browser.path = "/".to_string();
         cell.run_until(10, Cell::all_pages_arrived);
@@ -530,6 +531,7 @@ fn open_web_page(delay: Duration, seconds: u32) -> Cell {
         brew: false,
         custom: true,
         url: web_site(delay),
+        open: false,
     });
     cell.radios[0].browser.path = "/".to_string();
     cell.run_until(seconds, Cell::all_pages_arrived);
@@ -578,6 +580,7 @@ fn open_long_page(prepare: impl FnOnce(&mut Browser), seconds: u32) -> Cell {
         brew: false,
         custom: true,
         url: long_web_site(),
+        open: false,
     });
     cell.radios[0].browser.path = "/".to_string();
     prepare(&mut cell.radios[0].browser);
@@ -708,6 +711,38 @@ fn browser_without_segmentation_gets_its_pages_in_one_packet() {
         assert_eq!(text_of_parts(browser), whole_text());
         assert_eq!((browser.client_sdu, browser.assembled, browser.failures), (1400, 0, 0));
         assert!(browser.pages.len() >= 6 && browser.pages.iter().all(|page| page.len() <= 1400 - 4), "{} parts", browser.pages.len());
+    });
+}
+
+/// The browser of a radio sends the whole address of what it asks for. One that is not the gateway
+/// was typed in on the radio.
+#[test]
+fn address_typed_on_the_radio_needs_the_switch_and_stays_out_of_the_network() {
+    Warnings::none_in(|| {
+        let mut cell = open_web_page(Duration::ZERO, 10);
+        let ask = |cell: &mut Cell, address: &str| {
+            cell.radios[0].browser.path = address.to_string();
+            cell.radios[0].browser.open(1);
+            cell.run_until(10, Cell::all_pages_arrived);
+            String::from_utf8_lossy(cell.radios[0].browser.pages.last().unwrap()).to_string()
+        };
+        // Switched off, only the path counts, as before
+        assert!(ask(&mut cell, "http://192.168.1.1/").contains("Verein"));
+        assert!(ask(&mut cell, "http://192.168.1.1/status.xhtml").contains("Welcome to FlowStation"));
+        let mut page = cell.test.config.effective_wap_page();
+        page.open = true;
+        cell.test.config.state_write().wap_page_override = Some(page);
+        // Switched on, the station asks for the page, but not in its own network
+        for address in ["http://192.168.1.1/", "http://192.168.1.1/status.xhtml", "http://127.0.0.1/u/1"] {
+            let answer = ask(&mut cell, address);
+            assert!(answer.contains("Address not allowed") && answer.contains("<a href=\"/\">Home</a>"), "{address}: {answer}");
+        }
+        // The pages of the station are where they were
+        assert!(ask(&mut cell, "http://10.0.0.1:9200/").contains("Verein"));
+        assert!(ask(&mut cell, "/").contains("Verein"));
+        assert!(ask(&mut cell, "status.xhtml").contains("Verein"));
+        assert!(ask(&mut cell, "http://10.0.0.1:9200/status.xhtml").contains("Welcome to FlowStation"));
+        assert_eq!(cell.radios[0].browser.failures, 0);
     });
 }
 
@@ -944,6 +979,7 @@ fn show_brew_server(cell: &mut Cell, port: u16, username: u32, password: &str) {
         brew: true,
         custom: false,
         url: String::new(),
+        open: false,
     };
     cell.test.config.replace_config(config).unwrap();
 }

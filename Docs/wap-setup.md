@@ -70,6 +70,7 @@ custom_url                = "https://example.org/"
 | `brew_page` | bool | `false` | Show the WAP pages of the Brew server, fetched with the login of `[brew]`. Goes before `custom_page`. |
 | `custom_page` | bool | `false` | Show the web page `custom_url` instead of the status page. |
 | `custom_url` | string | `""` | Address of that web page, `http://` or `https://`. |
+| `open_web` | bool | `false` | Radios may open any web page of the internet by an address typed in on the radio (see *Web addresses typed on the radio*). |
 
 `[cell_info.wap_ip]` is a sub-table of `[cell_info]`: it stands after the plain
 `[cell_info]` keys, and every line down to the next `[section]` belongs to it.
@@ -123,7 +124,8 @@ page over its own internet connection.
 - Links work within **the same web site** (the same host, or one below it, on the
   same port). Everything else is shown as text, so radios reach neither the rest
   of the internet nor your network. A web server in your own network works if you
-  enter its address.
+  enter its address. For the rest of the internet see *Web addresses typed on the
+  radio* below.
 - The station waits up to 6 seconds for a page and keeps it for 2 minutes. If it
   cannot be loaded, the radio shows the reason and a link to try again; the
   dashboard page shows the same under "Last loaded".
@@ -192,6 +194,35 @@ takes an answer in several packets (segmentation of WTP, WAP-224-WTP clause
 - It needs the advanced link, as the pages in colour do.
 - Tested with simulated radios, and the packets are checked with Wireshark. Not
   yet confirmed on a radio.
+
+## Web addresses typed on the radio
+
+Off by default. On the dashboard page **WAP/Packet data** switch on **Web
+addresses typed on the radio** (`open_web = true` in `[cell_info.wap_ip]`). It
+works at once, without a restart.
+
+- On the radio, use the entry of the browser for going to an address and type it
+  in, with `http://` in front if the browser does not add it. What the entry is
+  called depends on the radio.
+- The browser sends every request to the gateway address, with the whole address
+  in it. A request for another host than the gateway is taken as a typed address:
+  the station loads that page over its own internet connection and passes on
+  **text, links and forms**. Links and forms of such a page lead on to any web
+  site, and so do redirects.
+- Pictures of such pages are left out, and pages that need scripts do not work.
+  Sites made for WAP or for old phones work best.
+- Only public addresses are loaded. Private, loopback and link-local addresses,
+  and names that lead there, are refused with "Address not allowed", also after
+  a redirect. So radios do not reach your own network this way.
+- The page you chose stays the start page, and `Home` on every such page leads
+  back to it. The homepage in the radio has to be the gateway address
+  (`http://10.0.0.1:9200/`): with the switch on, any other host in it would be
+  taken as a typed address.
+- Think before you switch it on: every radio that uses packet data on the cell
+  can then load web pages, and they are requested from the internet address of
+  your station.
+- Tested with simulated radios. Not yet confirmed on a radio: whether a browser
+  has an entry for typing an address depends on the radio.
 
 ## Pages of the Brew server
 

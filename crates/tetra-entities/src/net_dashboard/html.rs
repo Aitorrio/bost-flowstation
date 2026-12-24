@@ -6712,6 +6712,16 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
         </div>
       </div>
       <div class="card">
+        <div class="card-head">
+          <div class="card-title" data-i18n="pd_open">Web addresses typed on the radio</div>
+          <label class="mn-switch" title="Web addresses from the radio on / off" data-i18n-title="pd_open_title"><input type="checkbox" id="pd-open" role="switch" aria-label="Web addresses typed on the radio" data-i18n-aria-label="pd_open" onchange="pdToggleOpen(this)"><span class="mn-slider"></span><span id="pd-open-state">—</span></label>
+        </div>
+        <div class="card-body">
+          <div class="help-text" data-i18n="pd_open_help">With the switch on, a radio can open any web page of the internet: in its browser, choose the entry for going to an address and type it in. The station loads the page over its own internet connection and passes on text, links and forms. Addresses in your own network stay out of reach. The page chosen above stays the start page. The switch works at once.</div>
+          <div class="config-msg" id="pd-open-msg" role="status"></div>
+        </div>
+      </div>
+      <div class="card">
         <div class="card-head"><div class="card-title" data-i18n="pd_radios">Radios with packet data</div></div>
         <div class="card-body">
           <div class="table-wrap">
@@ -8796,6 +8806,11 @@ const LANGS={
     pd_url_bad:'This is not a usable web address. It begins with http:// or https:// and has no user name in it.',
     pd_url_missing:'Enter the address of the web page.',
     pd_page_saved:'Saved. It applies from the next request on.',
+    pd_open:'Web addresses typed on the radio',
+    pd_open_title:'Web addresses from the radio on / off',
+    pd_open_help:'With the switch on, a radio can open any web page of the internet: in its browser, choose the entry for going to an address and type it in. The station loads the page over its own internet connection and passes on text, links and forms. Addresses in your own network stay out of reach. The page chosen above stays the start page. The switch works at once.',
+    pd_open_on:'Radios may now open web addresses.',
+    pd_open_off:'Radios open only the page chosen above again.',
     pd_service:'WAP gateway',
     pd_channel:'Packet channel',
     pd_channel_sub:'Radios on timeslot {ts}',
@@ -10002,6 +10017,11 @@ const LANGS={
     pd_url_bad:'Das ist keine brauchbare Webadresse. Sie beginnt mit http:// oder https:// und enthält keinen Benutzernamen.',
     pd_url_missing:'Bitte die Adresse der Webseite eintragen.',
     pd_page_saved:'Gespeichert. Gilt ab der nächsten Anfrage.',
+    pd_open:'Am Funkgerät eingetippte Webadressen',
+    pd_open_title:'Webadressen vom Funkgerät ein / aus',
+    pd_open_help:'Ist der Schalter ein, kann ein Funkgerät jede Webseite im Internet öffnen: im Browser den Punkt zum Aufrufen einer Adresse wählen und sie eintippen. Die Station holt die Seite über ihre eigene Internetverbindung und gibt Text, Links und Formulare weiter. Adressen im eigenen Netz bleiben unerreichbar. Die oben gewählte Seite bleibt die Startseite. Der Schalter gilt sofort.',
+    pd_open_on:'Funkgeräte dürfen jetzt Webadressen öffnen.',
+    pd_open_off:'Funkgeräte öffnen wieder nur die oben gewählte Seite.',
     pd_service:'WAP-Gateway',
     pd_channel:'Paketdatenkanal',
     pd_channel_sub:'Funkgeräte auf Zeitschlitz {ts}',
@@ -10867,6 +10887,11 @@ const LANGS={
     pd_url_bad:'No es una dirección web válida. Empieza por http:// o https:// y no contiene nombre de usuario.',
     pd_url_missing:'Introduzca la dirección de la página web.',
     pd_page_saved:'Guardado. Vale desde la próxima petición.',
+    pd_open:'Direcciones web escritas en el terminal',
+    pd_open_title:'Direcciones web desde el terminal: activar / desactivar',
+    pd_open_help:'Con el interruptor activo, un terminal puede abrir cualquier página web de internet: en su navegador, elija la opción para ir a una dirección y escríbala. La estación carga la página por su propia conexión a internet y entrega texto, enlaces y formularios. Las direcciones de su propia red quedan fuera de alcance. La página elegida arriba sigue siendo la de inicio. El interruptor actúa al momento.',
+    pd_open_on:'Los terminales ya pueden abrir direcciones web.',
+    pd_open_off:'Los terminales vuelven a abrir solo la página elegida arriba.',
     pd_service:'Pasarela WAP',
     pd_channel:'Canal de paquetes',
     pd_channel_sub:'Radios en la ranura {ts}',
@@ -13159,6 +13184,11 @@ const LANGS={
     "pd_url_bad": "Não é um endereço web válido. Começa por http:// ou https:// e não contém nome de utilizador.",
     "pd_url_missing": "Introduza o endereço da página web.",
     "pd_page_saved": "Guardado. Vale a partir do próximo pedido.",
+    "pd_open": "Endereços web escritos no terminal",
+    "pd_open_title": "Endereços web a partir do terminal: ligar / desligar",
+    "pd_open_help": "Com o interruptor ligado, um terminal pode abrir qualquer página web da internet: no navegador, escolha a opção para ir para um endereço e escreva-o. A estação carrega a página pela sua própria ligação à internet e entrega texto, ligações e formulários. Os endereços da sua própria rede ficam fora de alcance. A página escolhida acima continua a ser a inicial. O interruptor atua de imediato.",
+    "pd_open_on": "Os terminais já podem abrir endereços web.",
+    "pd_open_off": "Os terminais voltam a abrir apenas a página escolhida acima.",
     "pd_service": "Gateway WAP",
     "pd_channel": "Canal de pacotes",
     "pd_channel_sub": "Rádios no timeslot {ts}",
@@ -15133,6 +15163,11 @@ const LANGS={
     "pd_url_bad": "Ce n’est pas une adresse web utilisable. Elle commence par http:// ou https:// et ne contient pas de nom d’utilisateur.",
     "pd_url_missing": "Saisissez l’adresse de la page web.",
     "pd_page_saved": "Enregistré. Valable dès la prochaine requête.",
+    "pd_open": "Adresses web saisies sur le terminal",
+    "pd_open_title": "Adresses web depuis le terminal : activer / désactiver",
+    "pd_open_help": "Avec l’interrupteur activé, un terminal peut ouvrir n’importe quelle page web d’internet : dans son navigateur, choisissez l’entrée pour aller à une adresse et saisissez-la. La station charge la page par sa propre connexion internet et transmet le texte, les liens et les formulaires. Les adresses de votre propre réseau restent hors d’atteinte. La page choisie ci-dessus reste la page d’accueil. L’interrupteur agit tout de suite.",
+    "pd_open_on": "Les terminaux peuvent maintenant ouvrir des adresses web.",
+    "pd_open_off": "Les terminaux n’ouvrent à nouveau que la page choisie ci-dessus.",
     "pd_service": "Passerelle WAP",
     "pd_channel": "Canal de paquets",
     "pd_channel_sub": "Radios sur le timeslot {ts}",
@@ -23498,6 +23533,21 @@ async function pdSavePage(){
 // The switch of the gateway: saved in the config and applied at once. A config that holds other
 // changes waiting for a restart keeps the switch as set until then.
 let pdSwitchSet=null,pdSwitchBusy=false;
+// Web addresses that are typed in on the radio: saved with the page as it is saved now, at once
+let pdOpenBusy=false;
+async function pdToggleOpen(el){
+  const open=!!el.checked,msg=document.getElementById('pd-open-msg'),p=pdData&&pdData.page;
+  const say=(text,ok)=>{msg.textContent=text;msg.style.color=ok?'var(--accent)':'var(--danger)';};
+  if(!p){el.checked=!open;return;}
+  pdOpenBusy=true;el.disabled=true;say('',true);
+  try{
+    const r=await fetch('/api/wap-page',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({brew:p.brew,custom:p.custom,url:p.url,open})});
+    if(!r.ok)throw new Error(await r.text());
+    say(t(open?'pd_open_on':'pd_open_off'),true);
+  }catch(e){el.checked=!open;say(e.message||t('pd_failed'),false);}
+  pdOpenBusy=false;el.disabled=false;
+  await loadPacketData();
+}
 async function pdToggle(el){
   const on=!!el.checked,msg=document.getElementById('pd-switch-msg');
   const say=(text,ok)=>{msg.textContent=text;msg.style.color=ok?'var(--accent)':'var(--danger)';};
@@ -23552,6 +23602,9 @@ function renderPacketData(){
     document.querySelector('input[name="pd-source"][value="'+(d.page.brew?'brew':d.page.custom?'custom':'station')+'"]').checked=true;
     document.getElementById('pd-url').value=d.page.url;
   }
+  const op=document.getElementById('pd-open');
+  if(!pdOpenBusy)op.checked=!!d.page.open;
+  set('open-state',op.checked?t('pd_on'):t('pd_off'));
   // Without a login at a Brew server there is nothing to show from it
   document.querySelector('input[name="pd-source"][value="brew"]').disabled=!d.page.brew_host&&!d.page.brew;
   set('brew-host',d.page.brew_host||t('pd_brew_none'));

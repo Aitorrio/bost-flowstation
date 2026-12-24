@@ -8,9 +8,11 @@ const SECTION: &str = "[cell_info.wap_ip]";
 
 const URL_MAX: usize = 300;
 
-/// The setting that `{"brew": bool, "custom": bool, "url": string}` asks for
-fn requested(json: &serde_json::Value) -> Result<CfgWapPage, String> {
+/// The setting that `{"brew": bool, "custom": bool, "url": string, "open": bool}` asks for. Without
+/// `open` it stays as it is in `current`.
+fn requested(json: &serde_json::Value, current: &CfgWapPage) -> Result<CfgWapPage, String> {
     let brew = json.get("brew").and_then(|v| v.as_bool()).unwrap_or(false);
+    let open = json.get("open").and_then(|v| v.as_bool()).unwrap_or(current.open);
     let custom = json.get("custom").and_then(|v| v.as_bool()).ok_or("\"custom\" is missing")?;
     let url = json.get("url").and_then(|v| v.as_str()).ok_or("\"url\" is missing")?.trim();
     let url = match url {
@@ -34,7 +36,12 @@ fn requested(json: &serde_json::Value) -> Result<CfgWapPage, String> {
             return Err("Addresses with user name and password are not supported".to_string());
         }
     }
-    Ok(CfgWapPage { brew, custom: custom && !brew, url })
+    Ok(CfgWapPage {
+        brew,
+        custom: custom && !brew,
+        url,
+        open,
+    })
 }
 
 /// `[cell_info.wap_ip]` of a config as plain values, `None` without the section
@@ -145,10 +152,16 @@ fn set(wap: &mut dyn TableLike, key: &str, new: Item) {
 fn with_page(config: &str, page: &CfgWapPage) -> Result<String, String> {
     // Versions before `brew_page` do not start with it, so it is only written where it matters
     let brew_known = toml::from_str::<toml::Table>(config).ok().is_some_and(|c| section_of(&c).is_some_and(|wap| wap.contains_key("brew_page")));
-    let keys: &[&str] = if page.brew || brew_known { &["brew_page", "custom_page", "custom_url"] } else { &["custom_page", "custom_url"] };
+    // Nor do versions before `open_web`
+    let open_known = toml::from_str::<toml::Table>(config).ok().is_some_and(|c| section_of(&c).is_some_and(|wap| wap.contains_key("open_web")));
+    let mut keys: Vec<&str> = if page.brew || brew_known { vec!["brew_page", "custom_page", "custom_url"] } else { vec!["custom_page", "custom_url"] };
+    if page.open || open_known {
+        keys.push("open_web");
+    }
+    let keys = keys.as_slice();
     let mut doc: DocumentMut = with_section(config, keys)?.parse().map_err(|e| format!("config does not parse: {e}"))?;
     let wap = section(&mut doc)?;
-    for (key, new) in [("brew_page", value(page.brew)), ("custom_page", value(page.custom)), ("custom_url", value(&page.url))] {
+    for (key, new) in [("brew_page", value(page.brew)), ("custom_page", value(page.custom)), ("custom_url", value(&page.url)), ("open_web", value(page.open))] {
         if keys.contains(&key) {
             set(wap, key, new);
         }
@@ -206,7 +219,7 @@ pub fn switch(config: &SharedConfig, config_path: &str, body: &str) -> Result<bo
 /// Saves the setting and applies it to every cell. The error comes with its HTTP status.
 pub fn save(config: &SharedConfig, config_path: &str, body: &str) -> Result<(), (u16, String)> {
     let json = serde_json::from_str(body.trim()).map_err(|e| (400, format!("Invalid JSON: {e}")))?;
-    let page = requested(&json).map_err(|e| (400, e))?;
+    let page = requested(&json, &config.effective_wap_page()).map_err(|e| (400, e))?;
     let not_saved = |e: String| {
         tracing::warn!("Dashboard: could not save the WAP page: {e}");
         (500, "Could not write the configuration. No changes applied.".to_string())
@@ -221,7 +234,8 @@ pub fn save(config: &SharedConfig, config_path: &str, body: &str) -> Result<(), 
         cell.state_write().wap_page_override = Some(page.clone());
     }
     let shown = if page.brew { "the pages of the Brew server" } else { page.active_url().unwrap_or("the status page") };
-    tracing::info!("Dashboard: WAP page set to {shown}");
+    let typed = if page.open { ", radios may open web addresses that are typed in" } else { "" };
+    tracing::info!("Dashboard: WAP page set to {shown}{typed}");
     Ok(())
 }
 
@@ -235,12 +249,13 @@ mod tests {
             brew: false,
             custom,
             url: url.to_string(),
+            open: false,
         }
     }
 
     #[test]
     fn only_web_addresses_are_taken() {
-        let ask = |custom: bool, url: &str| requested(&json!({ "custom": custom, "url": url }));
+        let ask = |custom: bool, url: &str| requested(&json!({ "custom": custom, "url": url }), &CfgWapPage::default());
         assert_eq!(ask(true, " https://example.org/wap "), Ok(page(true, "https://example.org/wap")));
         assert_eq!(ask(true, "example.org"), Ok(page(true, "http://example.org")));
         assert_eq!(ask(true, "http://192.168.1.10:8080/"), Ok(page(true, "http://192.168.1.10:8080/")));
@@ -249,16 +264,36 @@ mod tests {
             assert!(ask(true, url).is_err(), "{url}");
         }
         assert!(ask(true, &format!("http://example.org/{}", "a".repeat(300))).is_err());
-        assert!(requested(&json!({ "url": "http://example.org/" })).is_err());
+        assert!(requested(&json!({ "url": "http://example.org/" }), &CfgWapPage::default()).is_err());
+    }
+
+    #[test]
+    fn web_addresses_from_the_radio_are_a_setting_of_their_own() {
+        let off = CfgWapPage::default();
+        let on = CfgWapPage { open: true, ..off.clone() };
+        let ask = |json: serde_json::Value, current: &CfgWapPage| requested(&json, current).unwrap().open;
+        assert!(ask(json!({ "custom": false, "url": "", "open": true }), &off));
+        assert!(!ask(json!({ "custom": false, "url": "", "open": false }), &on));
+        // Saving the page leaves it as it is
+        assert!(ask(json!({ "custom": true, "url": "example.org" }), &on));
+        assert!(!ask(json!({ "custom": true, "url": "example.org" }), &off));
+
+        let config = "[cell_info]\nmcc = 232\n\n[cell_info.wap_ip]\nenabled = true\n";
+        let saved = with_page(config, &on).unwrap();
+        assert!(saved.contains("custom_url = \"\"\nopen_web = true\n"), "{saved}");
+        assert!(tetra_config::bluestation::parsing::from_toml_str(&with_page(EXAMPLE, &on).unwrap()).unwrap().cell.wap_page.open);
+        // A config from before the setting gets no line for it while it is off, afterwards it keeps the line
+        assert!(!with_page(config, &off).unwrap().contains("open_web"));
+        assert!(with_page(&saved, &off).unwrap().contains("open_web = false\n"));
     }
 
     #[test]
     fn pages_of_the_brew_server_go_before_the_web_page() {
-        let page = requested(&json!({ "brew": true, "custom": true, "url": "https://example.org/" })).unwrap();
+        let page = requested(&json!({ "brew": true, "custom": true, "url": "https://example.org/" }), &CfgWapPage::default()).unwrap();
         assert_eq!((page.brew, page.custom, page.url.as_str(), page.active_url()), (true, false, "https://example.org/", None));
         let config = with_page("[cell_info]\nmcc = 232\n\n[cell_info.wap_ip]\nenabled = true\n", &page).unwrap();
         assert!(config.contains("enabled = true\nbrew_page = true\ncustom_page = false\ncustom_url = \"https://example.org/\"\n"), "{config}");
-        let off = requested(&json!({ "brew": false, "custom": true, "url": "https://example.org/" })).unwrap();
+        let off = requested(&json!({ "brew": false, "custom": true, "url": "https://example.org/" }), &CfgWapPage::default()).unwrap();
         assert!(with_page(&config, &off).unwrap().contains("brew_page = false\ncustom_page = true\ncustom_url = \"https://example.org/\"\n"));
     }
 
@@ -288,7 +323,12 @@ mod tests {
 
     #[test]
     fn a_new_section_is_the_one_the_config_documents() {
-        let brew = CfgWapPage { brew: true, custom: false, url: String::new() };
+        let brew = CfgWapPage {
+            brew: true,
+            custom: false,
+            url: String::new(),
+            open: false,
+        };
         let saved = with_page(EXAMPLE, &brew).unwrap();
         // The documented block became the section, its own lines the settings
         let changed = changed_lines(EXAMPLE, &saved);
