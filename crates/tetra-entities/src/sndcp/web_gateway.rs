@@ -15,8 +15,9 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENT
 use reqwest::{Certificate, StatusCode, Url};
 use tetra_config::bluestation::{CfgBrew, SecretField};
 
-use super::wap_ip::{WSP_CT_GIF, WSP_CT_JPEG, WSP_CT_PNG, WSP_CT_WBMP, WSP_CT_XHTML, WSP_LIVE_OCTETS};
+use super::wap_ip::{Markup, WSP_CT_GIF, WSP_CT_JPEG, WSP_CT_PNG, WSP_CT_WBMP, WSP_CT_XHTML, WSP_LIVE_OCTETS};
 use super::web_page::{Document, STYLED_FRAME_OCTETS, decode_text, escape};
+use super::wml;
 use crate::network::transports::websocket::{build_digest_response, parse_digest_challenge};
 use crate::packet_data;
 
@@ -33,6 +34,11 @@ const ROOM_HEADER: &str = "X-Brew-Wap-Room";
 /// the room: its markup is passed on
 const PAGE_HEADER: &str = "X-Brew-Wap-Page";
 const PAGE_READY: &str = "ready";
+/// With it the Brew server names the markup that all pages go to the radios as, whatever their browsers
+/// ask for: `wml` or `xhtml`
+const MARKUP_HEADER: &str = "X-Brew-Wap-Markup";
+/// What a page of XHTML has around its content
+const XHTML_FRAME_OCTETS: usize = "<html><body></body></html>".len();
 /// What is read of a web page
 const MAX_OCTETS: u64 = 512 * 1024;
 const MAX_LOADS: usize = 8;
@@ -157,6 +163,18 @@ impl Reply {
             is_live,
         }
     }
+
+    /// A page of text, links and line breaks, as the browser takes it. For WML as text `content` has
+    /// every dollar sign twice.
+    fn framed(content: &str, markup: Markup, is_live: bool) -> Reply {
+        let deck = wml::deck(content);
+        let (content_type, body) = match markup {
+            Markup::Xhtml => return Reply::page(format!("<html><body>{content}</body></html>"), is_live),
+            Markup::Wml => (super::wap_ip::WSP_CT_WML, wml::text(&deck)),
+            Markup::Wmlc => wml::encode(&deck, markup),
+        };
+        Reply { content_type, body, is_live }
+    }
 }
 
 pub enum Answer {
@@ -185,6 +203,8 @@ pub struct WebGateway {
     documents: BTreeMap<Key, Kept>,
     loading: BTreeMap<Key, Receiver<Loaded>>,
     links: Links,
+    /// What the Brew server has named with its last page, see [`MARKUP_HEADER`]
+    forced: Option<Markup>,
 }
 
 /// Short paths for the addresses of web pages. They follow from the address alone, so they stay valid
@@ -279,9 +299,22 @@ fn is_public(ip: IpAddr) -> bool {
 }
 
 impl WebGateway {
+    /// The markup for a browser that has asked for `asked` in its Accept headers. What the Brew server
+    /// names goes first; a browser that names none gets XHTML. WML goes out in its binary form, unless
+    /// the browser takes it as text only.
+    pub fn markup(&self, asked: Option<Markup>) -> Markup {
+        match self.forced {
+            Some(Markup::Xhtml) => Markup::Xhtml,
+            Some(_) if asked == Some(Markup::Wml) => Markup::Wml,
+            Some(_) => Markup::Wmlc,
+            None => asked.unwrap_or_default(),
+        }
+    }
+
     /// Answers the request for `uri` of a radio with at most `max` octets. A page that the Brew server
-    /// has built for the radio may have `large` octets, which is not less.
-    pub fn request(&mut self, source: &Source, uri: &str, max: usize, large: usize) -> Answer {
+    /// has built for the radio may have `large` octets, which is not less. `asked`: the markup its
+    /// browser has asked for.
+    pub fn request(&mut self, source: &Source, uri: &str, max: usize, large: usize, asked: Option<Markup>) -> Answer {
         self.collect();
         let start = &source.start;
         let (url, site, page) = self
@@ -296,19 +329,21 @@ impl WebGateway {
             site,
             page,
         };
-        if let Some(page) = self.page(source, &target, max, large) {
+        if let Some(page) = self.page(source, &target, max, large, asked) {
             return Answer::Page(page);
         }
+        let markup = self.markup(asked);
         if !self.loading.contains_key(&target.key) {
             if self.loading.len() >= MAX_LOADS {
-                return Answer::Page(self.failure(source, &target, &LoadError::Busy));
+                return Answer::Page(self.failure(source, &target, &LoadError::Busy, markup));
             }
             let (tx, rx) = channel();
             let (site, url) = (target.site.clone(), target.key.url.clone());
             // The operator of the station has chosen the address of the web page. A link comes from
             // whoever writes the pages of the Brew server.
             let is_linked = source.login.is_some();
-            let room = large.saturating_sub(WSP_LIVE_OCTETS + STYLED_FRAME_OCTETS);
+            // A browser of WAP 1 takes none of what the server builds for a radio
+            let room = if markup == Markup::Xhtml { large.saturating_sub(WSP_LIVE_OCTETS + STYLED_FRAME_OCTETS) } else { 0 };
             let spawned = std::thread::Builder::new().name("wap-page".into()).spawn(move || {
                 let _ = tx.send(match login {
                     Some(login) => load_brew_page(&url, &login, room),
@@ -317,7 +352,7 @@ impl WebGateway {
                 });
             });
             if spawned.is_err() {
-                return Answer::Page(self.failure(source, &target, &LoadError::Busy));
+                return Answer::Page(self.failure(source, &target, &LoadError::Busy, markup));
             }
             self.loading.insert(target.key.clone(), rx);
         }
@@ -326,7 +361,7 @@ impl WebGateway {
 
     /// Takes over what has been loaded meanwhile
     pub fn collect(&mut self) {
-        let documents = &mut self.documents;
+        let (documents, forced) = (&mut self.documents, &mut self.forced);
         let mut opened = Vec::new();
         self.loading.retain(|key, rx| {
             let content = match rx.try_recv() {
@@ -338,8 +373,12 @@ impl WebGateway {
                 Ok(_) => tracing::info!("WAP: loaded {}", key.url),
                 Err(e) => tracing::info!("WAP: {} not available: {e}", key.url),
             }
-            if let (Ok(Content::Document(_)), Some(issi)) = (&content, key.issi) {
+            if let (Ok(Content::Document(document)), Some(issi)) = (&content, key.issi) {
                 opened.push(issi);
+                if *forced != document.markup {
+                    tracing::info!("WAP: the Brew server asks for pages as {:?}", document.markup);
+                }
+                *forced = document.markup;
             }
             packet_data::on_web_page(content.as_ref().err().map(ToString::to_string));
             documents.insert(
@@ -375,16 +414,17 @@ impl WebGateway {
     }
 
     /// `None` as long as it is being loaded
-    pub fn page(&mut self, source: &Source, target: &Target, max: usize, large: usize) -> Option<Reply> {
+    pub fn page(&mut self, source: &Source, target: &Target, max: usize, large: usize, asked: Option<Markup>) -> Option<Reply> {
+        let markup = self.markup(asked);
         let kept = self.documents.get_mut(&target.key)?;
         kept.is_shown = true;
         let document = match &kept.content {
             Ok(Content::Document(document)) => document,
             Ok(Content::Picture(picture)) if picture.body.len() <= max => return Some(picture.clone()),
-            Ok(Content::Picture(_)) => return Some(self.failure(source, target, &LoadError::PictureTooLarge)),
+            Ok(Content::Picture(_)) => return Some(self.failure(source, target, &LoadError::PictureTooLarge, markup)),
             Err(e) => {
                 let e = e.clone();
-                return Some(self.failure(source, target, &e));
+                return Some(self.failure(source, target, &e, markup));
             }
         };
         let links = &mut self.links;
@@ -393,7 +433,10 @@ impl WebGateway {
         // A page of the Brew server tells the browser not to keep it, which comes out of the same answer
         let max = max - if is_brew_page { WSP_LIVE_OCTETS } else { 0 };
         let mut path_of = |url: &Url, is_picture: bool| {
-            if source.is_brew_page(url) {
+            if is_picture && markup != Markup::Xhtml {
+                // A browser of WAP 1 takes none of the picture formats of the pages
+                None
+            } else if source.is_brew_page(url) {
                 is_brew_page.then(|| links.path(url, start, start))
             } else if is_picture {
                 // Those of web sites are too large
@@ -407,14 +450,17 @@ impl WebGateway {
         };
         // A page that the Brew server has built for the radio goes out with its own markup, if it fits.
         // The server has the ways on in it, and it comes in one part.
-        if let Some(styled) = document.styled.as_ref().filter(|_| is_brew_page && target.page == 0) {
+        if let Some(styled) = document.styled.as_ref().filter(|_| is_brew_page && target.page == 0 && markup == Markup::Xhtml) {
             let markup = styled.markup(&mut path_of);
             if markup.len() <= large.saturating_sub(WSP_LIVE_OCTETS) {
                 return Some(Reply::page(markup, true));
             }
             tracing::info!("WAP: {} is built for {} octets too many, sending its text", target.key.url, markup.len() + WSP_LIVE_OCTETS - large);
         }
-        let pages = document.paginate(max.saturating_sub(FRAME_OCTETS), path_of);
+        // A deck of WML as text has more around it than a page of XHTML. In its binary form it is never
+        // larger than the page of XHTML with the same content.
+        let frame = FRAME_OCTETS + if markup == Markup::Wml { wml::TEXT_FRAME_OCTETS - XHTML_FRAME_OCTETS } else { 0 };
+        let pages = document.paginate_as(max.saturating_sub(frame), markup == Markup::Wml, path_of);
         let index = target.page.min(pages.len() - 1);
         let own = links.path(&target.key.url, site, start);
         let mut nav = Vec::new();
@@ -434,18 +480,16 @@ impl WebGateway {
         }
         let text = if pages[index].is_empty() { "(empty page)" } else { &pages[index] };
         let line = if nav.is_empty() { "" } else { "<br/>" };
-        Some(Reply::page(format!("<html><body>{text}{line}{}</body></html>", nav.join(" ")), is_brew_page))
+        Some(Reply::framed(&format!("{text}{line}{}", nav.join(" ")), markup, is_brew_page))
     }
 
-    fn failure(&mut self, source: &Source, target: &Target, error: &LoadError) -> Reply {
+    fn failure(&mut self, source: &Source, target: &Target, error: &LoadError, markup: Markup) -> Reply {
         let retry = self.links.path(&target.key.url, &target.site, &source.start);
         let error: String = escape(&error.to_string()).chars().take(100).collect();
         // From a page behind the first one that is the way back; the first one itself is the one to try again
         let home = if target.key.url == source.start { "" } else { "<a href=\"/\">Home</a> " };
-        let markup = format!(
-            "<html><body>Page not available<br/>{error}<br/><a href=\"{retry}\">Retry</a> {home}<a href=\"/status.wml?s=1\">Station</a></body></html>"
-        );
-        Reply::page(markup, true)
+        let content = format!("Page not available<br/>{error}<br/><a href=\"{retry}\">Retry</a> {home}<a href=\"/status.wml?s=1\">Station</a>");
+        Reply::framed(&content, markup, true)
     }
 }
 
@@ -554,6 +598,12 @@ fn read(response: Response, keep_errors: bool) -> Loaded {
     // Only the Brew server, behind the login of the station, has a say in the markup
     let page_header = response.headers().get(PAGE_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
     let is_ready = keep_errors && status.is_success() && page_header.eq_ignore_ascii_case(PAGE_READY);
+    let markup_header = response.headers().get(MARKUP_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
+    let markup = match markup_header.to_ascii_lowercase().as_str() {
+        "wml" if keep_errors => Some(Markup::Wmlc),
+        "xhtml" if keep_errors => Some(Markup::Xhtml),
+        _ => None,
+    };
     if !status.is_success() && !is_page {
         return Err(LoadError::Status(status.as_u16()));
     }
@@ -586,13 +636,14 @@ fn read(response: Response, keep_errors: bool) -> Loaded {
         }));
     }
     let text = decode_text(&octets);
-    Ok(Content::Document(if plain {
+    let document = if plain {
         Document::from_plain_text(&text)
     } else if is_ready {
         Document::parse_styled(&text, &base)
     } else {
         Document::parse(&text, &base)
-    }))
+    };
+    Ok(Content::Document(Document { markup, ..document }))
 }
 
 #[cfg(test)]
@@ -654,12 +705,17 @@ mod tests {
 
     /// For a radio whose browser takes answers of `large` octets
     fn large_reply_from(web: &mut WebGateway, source: &Source, uri: &str, large: usize) -> Reply {
-        let reply = match web.request(source, uri, MAX, large) {
+        reply_as(web, source, uri, large, None)
+    }
+
+    /// For a radio whose browser has asked for `asked`
+    fn reply_as(web: &mut WebGateway, source: &Source, uri: &str, large: usize, asked: Option<Markup>) -> Reply {
+        let reply = match web.request(source, uri, MAX, large, asked) {
             Answer::Page(reply) => reply,
             Answer::Loading(target) => loop {
                 std::thread::sleep(Duration::from_millis(2));
                 web.collect();
-                if let Some(reply) = web.page(source, &target, MAX, large) {
+                if let Some(reply) = web.page(source, &target, MAX, large, asked) {
                     break reply;
                 }
             },
@@ -675,7 +731,6 @@ mod tests {
         page[..end].rsplit('"').next().unwrap().to_string()
     }
 
-    /// TEMPORARY, not to be committed: every page of a real Brew server as a radio gets it.
     #[test]
     fn links_of_the_page_lead_through_the_gateway() {
         let (start, requests) = serve(|path| match path {
@@ -995,6 +1050,140 @@ mod tests {
         let page = get(&mut WebGateway::default(), &start, "/");
         assert_eq!(page, "<html><body>Text more</body></html>");
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// What is between the frame of a page of XHTML
+    fn content(page: &str) -> &str {
+        page.strip_prefix("<html><body>").and_then(|page| page.strip_suffix("</body></html>")).unwrap_or_else(|| panic!("no page: {page}"))
+    }
+
+    #[test]
+    fn browser_of_wap_1_gets_its_pages_as_wml() {
+        let (start, requests) = serve(|path| match path {
+            "/" => html("<p>Start 5 $ gr&uuml;n</p><a href=/two>Two</a>"),
+            "/two" => html(&"word ".repeat(300)),
+            _ => ("404 Not Found".to_string(), Vec::new()),
+        });
+        let mut web = WebGateway::default();
+        let source = Source::web(start.clone());
+        let page = get(&mut web, &start, "/");
+        let content = content(&page);
+        assert!(content.starts_with("Start 5 $ gr&#252;n<br/><a href=\"/u/"), "{content}");
+        // In its binary form the same content is a deck of one card
+        let reply = reply_as(&mut web, &source, "/", MAX, Some(Markup::Wmlc));
+        assert_eq!((reply.content_type, &reply.body), (0x94, &wml::compile(&wml::deck(content)).unwrap()));
+        assert!(reply.body.starts_with(&[0x01, 0x04, 0x6A, 0x00, 0x7F, 0x67, 0x60, 0x03]) && reply.body.len() < page.len(), "{:02x?}", reply.body);
+        // As text it has its prologue, and the dollar sign twice
+        let reply = reply_as(&mut web, &source, "/", MAX, Some(Markup::Wml));
+        let deck = String::from_utf8(reply.body).unwrap();
+        assert_eq!(reply.content_type, 0x88);
+        assert!(deck.starts_with("<?xml version=\"1.0\"?><!DOCTYPE wml PUBLIC \"-//WAPFORUM//DTD WML 1.1//EN\""), "{deck}");
+        assert!(deck.ends_with(&format!("<wml><card><p>{}</p></card></wml>", content.replace('$', "$$"))), "{deck}");
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "the page is loaded once for all of them");
+
+        // A long page: every part fits the answer. The binary form carries what a part of XHTML
+        // carries, the text with its prologue less.
+        let two = link(&page, "Two");
+        let words = |part: &[u8]| String::from_utf8_lossy(part).matches("word").count();
+        let xhtml = reply_as(&mut web, &source, &two, MAX, None);
+        let binary = reply_as(&mut web, &source, &two, MAX, Some(Markup::Wmlc));
+        assert_eq!(binary.content_type, 0x94);
+        assert!(binary.body.len() <= xhtml.body.len() && words(&binary.body) == words(&xhtml.body), "{} octets", binary.body.len());
+        let (mut uri, mut seen, mut parts) = (two, 0, 0);
+        loop {
+            let part = reply_as(&mut web, &source, &uri, MAX, Some(Markup::Wml));
+            assert_eq!(part.content_type, 0x88);
+            assert!(words(&part.body) < words(&xhtml.body), "{} octets", part.body.len());
+            (seen, parts) = (seen + words(&part.body), parts + 1);
+            let deck = String::from_utf8(part.body).unwrap();
+            if !deck.contains("&gt;&gt;</a>") {
+                assert!(deck.contains("<a href=\"/\">Home</a></p></card></wml>"), "{deck}");
+                break;
+            }
+            uri = link(&deck, "&gt;&gt;");
+        }
+        assert_eq!((seen, parts > 3), (300, true), "{parts} parts");
+    }
+
+    #[test]
+    fn browser_of_wap_1_is_told_what_went_wrong() {
+        let (start, _) = serve(|_| ("404 Not Found".to_string(), Vec::new()));
+        let reply = reply_as(&mut WebGateway::default(), &Source::web(start), "/", MAX, Some(Markup::Wmlc));
+        assert_eq!(reply.content_type, 0x94);
+        let text = String::from_utf8_lossy(&reply.body).to_string();
+        assert!(text.contains("Page not available") && text.contains("Retry") && text.contains("/status.wml?s=1"), "{text}");
+    }
+
+    #[test]
+    fn browser_of_wap_1_gets_no_pictures_and_no_built_page() {
+        let (server, _) = brew_server();
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        let menu = get_from(&mut web, &source, "/");
+        for name in ["map", "styled"] {
+            let reply = reply_as(&mut web, &source, &link(&menu, name), 1396, Some(Markup::Wml));
+            let deck = String::from_utf8(reply.body).unwrap();
+            assert!(reply.is_live && reply.content_type == 0x88 && deck.len() + WSP_LIVE_OCTETS <= MAX, "{} octets", deck.len());
+            assert!(!deck.contains("<img") && !deck.contains("style") && !deck.contains("class"), "{deck}");
+            // The Brew server is told that there is no room for a page built for the radio
+            assert!(name != "styled" || deck.contains("<wml><card><p>Room 0<br/><a href=\"/u/"), "{deck}");
+        }
+    }
+
+    /// A Brew server whose operator has chosen the markup for all radios
+    fn brew_server_with_markup(markup: &'static std::sync::Mutex<&'static str>) -> Url {
+        let (server, _) = serve_heads(move |head| {
+            if !head.to_ascii_lowercase().contains("authorization: ") {
+                return ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n1\", qop=\"auth\"".to_string(), Vec::new());
+            }
+            let header = match *markup.lock().unwrap() {
+                "" => "200 OK\r\nContent-Type: text/html".to_string(),
+                markup => format!("200 OK\r\nContent-Type: text/html\r\nX-Brew-Wap-Markup: {markup}"),
+            };
+            match head.split(' ').nth(1).unwrap() {
+                "/brew/wap" => (header, b"Menu<br><a href=/brew/wap/one>One</a><a href=http://127.0.0.1:1/>router</a>".to_vec()),
+                _ => (header, b"One<br><a href=/brew/wap>Menu</a>".to_vec()),
+            }
+        });
+        server
+    }
+
+    #[test]
+    fn brew_server_names_the_markup_for_all_radios() {
+        static MARKUP: std::sync::Mutex<&str> = std::sync::Mutex::new("wml");
+        let server = brew_server_with_markup(&MARKUP);
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        assert_eq!(web.markup(None), Markup::Xhtml);
+        assert_eq!(web.markup(Some(Markup::Wmlc)), Markup::Wmlc);
+        // A browser that asks for XHTML, as that of the Motorola MTP6650 does, gets WML in its binary form
+        let menu = reply_as(&mut web, &source, "/", 1396, Some(Markup::Xhtml));
+        assert_eq!(menu.content_type, 0x94, "{:02x?}", menu.body);
+        assert_eq!((web.markup(None), web.markup(Some(Markup::Xhtml)), web.markup(Some(Markup::Wml))), (Markup::Wmlc, Markup::Wmlc, Markup::Wml));
+        // And so does the page that tells it what went wrong
+        let text = String::from_utf8_lossy(&menu.body).to_string();
+        let router = text.split("/u/").nth(2).unwrap().split('\0').next().unwrap();
+        assert_eq!(reply_as(&mut web, &source, &format!("/u/{router}"), 1396, Some(Markup::Xhtml)).content_type, 0x94);
+
+        // The other way round: XHTML for a browser that asks for WML
+        *MARKUP.lock().unwrap() = "xhtml";
+        let other = brew_source(&server, 2320973);
+        let menu = reply_as(&mut web, &other, "/", 1396, Some(Markup::Wmlc));
+        assert_eq!(menu.content_type, WSP_CT_XHTML);
+        assert_eq!(web.markup(Some(Markup::Wmlc)), Markup::Xhtml);
+        // Without the header every browser gets what it asks for again
+        *MARKUP.lock().unwrap() = "";
+        let page = String::from_utf8(menu.body).unwrap();
+        assert_eq!(reply_as(&mut web, &other, &link(&page, "One"), 1396, Some(Markup::Wmlc)).content_type, 0x94);
+        assert_eq!(web.markup(None), Markup::Xhtml);
+    }
+
+    #[test]
+    fn only_the_brew_server_names_the_markup() {
+        let (start, _) = serve(|_| ("200 OK\r\nContent-Type: text/html\r\nX-Brew-Wap-Markup: wml".to_string(), b"Site".to_vec()));
+        let mut web = WebGateway::default();
+        let reply = reply_as(&mut web, &Source::web(start), "/", MAX, None);
+        assert_eq!((reply.content_type, web.markup(None)), (WSP_CT_XHTML, Markup::Xhtml));
     }
 
     #[test]

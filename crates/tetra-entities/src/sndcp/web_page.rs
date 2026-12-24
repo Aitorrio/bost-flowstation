@@ -3,6 +3,8 @@
 
 use reqwest::Url;
 
+use super::wap_ip::Markup;
+
 /// Elements whose content is not text to read
 const SKIPPED: [&str; 13] = [
     "script", "style", "template", "svg", "math", "select", "textarea", "iframe", "object", "video", "audio", "canvas", "datalist",
@@ -49,6 +51,8 @@ pub struct Document {
     pub pieces: Vec<Piece>,
     /// For a page that is built for the browser of a radio: its own markup
     pub styled: Option<Styled>,
+    /// What the Brew server wants its pages to go to the radios as
+    pub markup: Option<Markup>,
 }
 
 /// The markup of a page that is built for the browser of a radio, with its colours and its layout. Only
@@ -426,6 +430,7 @@ impl Document {
         Document {
             pieces: tidy(pieces),
             styled: None,
+            markup: None,
         }
     }
 
@@ -446,13 +451,21 @@ impl Document {
         Document {
             pieces: tidy(pieces),
             styled: None,
+            markup: None,
         }
     }
 
     /// The document in parts of at most `max` octets of markup. `path_of` gives the path under which
     /// the radio gets the target of a link or a picture (`true`), or `None` where it is not offered.
-    pub fn paginate(&self, max: usize, mut path_of: impl FnMut(&Url, bool) -> Option<String>) -> Vec<String> {
+    pub fn paginate(&self, max: usize, path_of: impl FnMut(&Url, bool) -> Option<String>) -> Vec<String> {
+        self.paginate_as(max, false, path_of)
+    }
+
+    /// As [`Document::paginate`]. `is_wml_text`: for a deck of WML as text, where a dollar sign has to
+    /// be written twice (WAP-191-WML clause 10.3.3).
+    pub fn paginate_as(&self, max: usize, is_wml_text: bool, mut path_of: impl FnMut(&Url, bool) -> Option<String>) -> Vec<String> {
         const BR: &str = "<br/>";
+        let escape = |text: &str| if is_wml_text { escape(text).replace('$', "$$") } else { escape(text) };
         let mut pages = vec![String::new()];
         let mut add = |markup: &str| {
             let page = pages.last_mut().expect("there is always one");
@@ -625,7 +638,7 @@ fn skip_element<'a>(text: &'a str, name: &str) -> &'a str {
     ""
 }
 
-fn decode_entities(text: &str) -> String {
+pub(super) fn decode_entities(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {

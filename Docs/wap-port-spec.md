@@ -202,6 +202,8 @@ GET: `[0x04, 0x20, 0x01, content_type, body…]` (Reply, OK, HeadersLen=1, conte
 | WTP Abort of type USER / WSP reason DISCONNECT | 0x21 / 0xE1 | no session of this MS | wap_ip.rs |
 | WSP_STATUS_OK | 0x20 | | wap_ip.rs:31 |
 | WSP_CT WML / XHTML | 0x88 (0x80\|0x08) / 0xC5 (0x80\|0x45) | content-type short-int | wap_ip.rs:33-36 |
+| WSP_CT WMLC | 0x94 (0x80\|0x14) | `application/vnd.wap.wmlc`, for a browser that names no XHTML in its Accept headers | wap_ip.rs |
+| WBXML header of a deck | `01 04 6A 00` | WBXML 1.1, WML 1.1, UTF-8, no string table | wml.rs |
 | WSP cap ids | 0x80,0x81,0x82,0x83,0x85,0x86 | | wap_ip.rs:37-42 |
 | WSP server session id | 0x01 | hardcoded | wap_ip.rs:633 |
 | WSP_CONNECT_REPLY_CLIENT/SERVER_SDU | 545 / 545 | the "545 cap" | wap_ip.rs:45-46 |
@@ -300,6 +302,7 @@ Attached for **SN-DATA TRANSMIT RESPONSE** (not the UNITDATA status path), built
 - **Lifetime.** The MS is taken to be on the PDCH from the allocation until it is heard on the MCCH again, an end-of-data release is sent, or 12 s pass without hearing it there (the 10 s READY timer plus margin).
 - **Voice wins.** A circuit opened on the slot ends packet data on it at once, and no MS is sent to a slot that carries a circuit: the allocation is withheld and the MS asks again.
 - **Cell change.** **SN-RECONNECT** (SN type 9) is answered like a transmit request, with an accepting SN-DATA TRANSMIT RESPONSE and this cell's PDCH. Contexts are not tied to a cell, so a session carries on after reselection or handover.
+- **Markup.** The Accept headers of the WSP Connect (and of a Get, which goes first) name what the browser shows (WAP-230-WSP clause 8.4.2.7). XHTML named: XHTML, as before. Else `application/vnd.wap.wmlc` named: a deck of WML as WBXML (WAP-192-WBXML clause 5; tags and attribute starts of WAP-191-WML clause 14.3). Else `text/vnd.wap.wml` named: the deck as text with its prologue (clause 11.1), a dollar sign written twice (clause 10.3.3). None named: XHTML. The response header `X-Brew-Wap-Markup: wml` or `xhtml` of the Brew server, behind the login of the station, overrides this for all radios until a page of the server comes without it. A deck has one card with text, line breaks and links; pictures and pages built for a radio are left out, and the server is told a room of 0.
 - **WSP session.** A WSP Get from an MS without a session on this cell, or a Resume for a session the cell does not have (station restarted, MS came from another cell), is answered with a WTP Abort of type USER with the WSP reason DISCONNECT, `21 <tid|0x8000> e1` (WAP-230-WSP clause 7.1.5 and table 35, WAP-224-WTP clause 8.3.4). The browser then connects again and the answer size is agreed anew. The session outlasts the PDP context, so a Resume under a new context is answered OK; WSP Disconnect (0x05) ends it.
 
 ---

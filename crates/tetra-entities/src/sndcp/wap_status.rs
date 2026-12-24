@@ -14,6 +14,9 @@
 //! [`escape_xhtml_text_limited`] before it ever reaches the markup. The body is
 //! byte-for-byte ASCII with no trailing newline.
 
+use super::wap_ip::Markup;
+use super::wml;
+
 /// Raw-UDP page cap: 576-octet one-slot N-PDU minus the 28-byte IPv4+UDP header.
 pub const DEFAULT_WAP_STATUS_MAX_BYTES: usize = 548;
 
@@ -23,7 +26,7 @@ pub const WSP_OPENWAVE_XHTML_SECTOR_MAX: usize = 144;
 pub const WSP_OPENWAVE_WML_PAGE_MAX: usize = 144;
 
 /// WSP content-type short-integers (never a textual MIME string).
-pub const WSP_CT_WML: u8 = 0x88; // application/vnd.wap.wmlc
+pub const WSP_CT_WML: u8 = 0x88; // text/vnd.wap.wml
 pub const WSP_CT_XHTML: u8 = 0xC5; // application/vnd.wap.xhtml+xml
 
 // Escaped-byte caps per field (§4.4).
@@ -367,11 +370,14 @@ fn render_tiny(snap: &WapStatusSnapshot, max_bytes: usize) -> String {
 // ---- WSP browser family (§4.5, §7.4) ----------------------------------------
 
 /// Serve a WSP browser GET: map the request path to a content-type short-integer
-/// and a rendered body, hard-clamped to the Openwave browser budgets.
-pub fn serve_wsp_path(path: &str, snap: &WapStatusSnapshot, max_bytes: usize) -> (u8, Vec<u8>) {
+/// and a rendered body, hard-clamped to the Openwave browser budgets. A browser of WAP 1 (`markup`
+/// is not XHTML) gets every page as a deck of WML.
+pub fn serve_wsp_path(path: &str, snap: &WapStatusSnapshot, max_bytes: usize, markup: Markup) -> (u8, Vec<u8>) {
     let is_wml = path.contains(".wml");
     let sector = parse_sector(path);
-    if is_wml {
+    if markup != Markup::Xhtml {
+        wml::encode(&browser_wml_deck(snap, sector), markup)
+    } else if is_wml {
         let cap = max_bytes.min(WSP_OPENWAVE_WML_PAGE_MAX);
         (WSP_CT_WML, browser_wml_sector(snap, sector.unwrap_or(0), cap).into_bytes())
     } else if let Some(s) = sector {
@@ -445,6 +451,28 @@ fn browser_xhtml_sector(snap: &WapStatusSnapshot, sector: usize, _cap: usize) ->
     p.push_str("<a href=\"/\">H</a>");
     p.push_str("</body></html>");
     p
+}
+
+/// The status page for a browser of WAP 1: the start page without a sector, else the sector with the
+/// ways to the ones before and after it
+fn browser_wml_deck(snap: &WapStatusSnapshot, sector: Option<usize>) -> String {
+    let Some(sector) = sector else {
+        let title = escape_xhtml_text_limited(&snap.title, CAP_BROWSER_INLINE);
+        return wml::deck(&format!("Welcome to {title}!<br/><a href=\"/status.wml?s=0\">Status</a>"));
+    };
+    let sectors = sector_labels(snap);
+    let count = sectors.len().max(1);
+    let idx = sector.min(count - 1);
+    let (label, body) = sectors.get(idx).cloned().unwrap_or(("Summary", String::new()));
+    let mut nav = Vec::new();
+    if idx > 0 {
+        nav.push(format!("<a href=\"/status.wml?s={}\">&lt;&lt;</a>", idx - 1));
+    }
+    if idx + 1 < count {
+        nav.push(format!("<a href=\"/status.wml?s={}\">&gt;&gt;</a>", idx + 1));
+    }
+    nav.push("<a href=\"/\">Home</a>".to_string());
+    wml::deck(&format!("{label} {}/{count}<br/>{body}<br/>{}", idx + 1, nav.join(" ")))
 }
 
 fn browser_wml_sector(snap: &WapStatusSnapshot, sector: usize, _cap: usize) -> String {
@@ -604,7 +632,7 @@ mod tests {
 
     #[test]
     fn wsp_xhtml_index() {
-        let (ct, body) = serve_wsp_path("/status.xhtml", &sample(), 541);
+        let (ct, body) = serve_wsp_path("/status.xhtml", &sample(), 541, Markup::Xhtml);
         assert_eq!(ct, WSP_CT_XHTML); // payload[6] after WTP+WSP framing
         assert!(body.len() <= WSP_OPENWAVE_XHTML_INDEX_MAX, "index clamped to 104");
         let s = String::from_utf8(body).unwrap();
@@ -614,7 +642,7 @@ mod tests {
 
     #[test]
     fn wsp_xhtml_sector_health() {
-        let (ct, body) = serve_wsp_path("/status.xhtml?s=1", &sample(), 541);
+        let (ct, body) = serve_wsp_path("/status.xhtml?s=1", &sample(), 541, Markup::Xhtml);
         assert_eq!(ct, WSP_CT_XHTML);
         assert!(body.len() <= WSP_OPENWAVE_XHTML_SECTOR_MAX, "sector clamped to 144");
         let s = String::from_utf8(body).unwrap();
@@ -625,7 +653,7 @@ mod tests {
 
     #[test]
     fn wsp_wml_sector() {
-        let (ct, body) = serve_wsp_path("/status.wml?s=1", &sample(), 541);
+        let (ct, body) = serve_wsp_path("/status.wml?s=1", &sample(), 541, Markup::Xhtml);
         assert_eq!(ct, WSP_CT_WML);
         assert!(body.len() <= WSP_OPENWAVE_WML_PAGE_MAX);
         let s = String::from_utf8(body).unwrap();
@@ -633,10 +661,38 @@ mod tests {
         assert!(s.contains("Health OK"));
     }
 
+    /// A browser of WAP 1 gets every page of the station as WML, whatever the path: in its binary form
+    /// (`application/vnd.wap.wmlc`), or as text with its prologue.
+    #[test]
+    fn wsp_pages_for_a_browser_of_wap_1() {
+        let (ct, body) = serve_wsp_path("/", &sample(), 541, Markup::Wml);
+        let deck = String::from_utf8(body).unwrap();
+        assert_eq!(ct, WSP_CT_WML);
+        assert!(deck.starts_with("<?xml version=\"1.0\"?><!DOCTYPE wml PUBLIC"), "{deck}");
+        assert!(deck.ends_with("<wml><card><p>Welcome to Nexus-BS!<br/><a href=\"/status.wml?s=0\">Status</a></p></card></wml>"), "{deck}");
+
+        let (ct, body) = serve_wsp_path("/status.xhtml?s=1", &sample(), 541, Markup::Wml);
+        let deck = String::from_utf8(body).unwrap();
+        assert_eq!(ct, WSP_CT_WML);
+        assert!(deck.contains("<wml><card><p>Health 2/") && deck.contains("<br/>Health OK<br/><a href=\"/status.wml?s=0\">&lt;&lt;</a> "), "{deck}");
+        assert!(deck.contains("<a href=\"/status.wml?s=2\">&gt;&gt;</a> <a href=\"/\">Home</a></p></card></wml>"), "{deck}");
+
+        let (ct, body) = serve_wsp_path("/status.wml?s=1", &sample(), 541, Markup::Wmlc);
+        assert_eq!(ct, 0x94);
+        // WBXML 1.1, WML 1.1, UTF-8, no string table; wml, card and p with content; an inline string
+        assert!(body.starts_with(&[0x01, 0x04, 0x6A, 0x00, 0x7F, 0x67, 0x60, 0x03]), "{body:02x?}");
+        assert!(body.ends_with(&[0x01, 0x01, 0x01, 0x01]), "the link, p, card and wml end: {body:02x?}");
+        assert!(body.len() <= 541 && String::from_utf8_lossy(&body).contains("Health OK"));
+        // The last sector has no way on
+        let (_ct, body) = serve_wsp_path("/?s=99", &sample(), 541, Markup::Wml);
+        let deck = String::from_utf8(body).unwrap();
+        assert!(!deck.contains("&gt;&gt;") && deck.contains("&lt;&lt;</a> <a href=\"/\">Home</a>"), "{deck}");
+    }
+
     #[test]
     fn wsp_sector_index_clamps_to_last() {
         // An out-of-range sector request clamps to the last available page.
-        let (_ct, body) = serve_wsp_path("/status.xhtml?s=99", &sample(), 541);
+        let (_ct, body) = serve_wsp_path("/status.xhtml?s=99", &sample(), 541, Markup::Xhtml);
         let s = String::from_utf8(body).unwrap();
         assert!(s.contains("href=\"/\""));
     }

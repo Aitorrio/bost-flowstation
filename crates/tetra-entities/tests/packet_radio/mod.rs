@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use tetra_core::{BitBuffer, PhyBlockNum, TdmaTime};
 use tetra_saps::tmv::TmvUnitdataReqSlot;
 
-pub use browser::Browser;
+pub use browser::{Browser, read_deck};
 use llc::{AdvancedLink, BasicLink};
 use mac::Mac;
 

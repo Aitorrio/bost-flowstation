@@ -36,7 +36,8 @@ const WSP_PDU_RESUME: u8 = 0x09;
 const WSP_PDU_GET: u8 = 0x40; // Get method family 0x40..=0x5f
 const WSP_STATUS_OK: u8 = 0x20;
 /// Content-type short-integers (never a textual MIME string).
-pub const WSP_CT_WML: u8 = 0x88; // 0x80 | 0x08
+pub const WSP_CT_WML: u8 = 0x88; // 0x80 | 0x08, text/vnd.wap.wml
+pub const WSP_CT_WMLC: u8 = 0x94; // 0x80 | 0x14, application/vnd.wap.wmlc (WAP-230-WSP appendix B.1.1)
 pub const WSP_CT_XHTML: u8 = 0xC5; // 0x80 | 0x45
 pub const WSP_CT_GIF: u8 = 0x9D; // 0x80 | 0x1D
 pub const WSP_CT_JPEG: u8 = 0x9E; // 0x80 | 0x1E
@@ -103,23 +104,122 @@ pub fn decode_uintvar(buf: &[u8]) -> Option<(u32, usize)> {
     None
 }
 
+// ---- What the browser takes -------------------------------------------------------------------
+
+/// The markup a page goes to a browser in
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Markup {
+    /// XHTML Mobile Profile, the pages of WAP 2
+    #[default]
+    Xhtml,
+    /// WML in its binary form, as the browsers of WAP 1 get it from a gateway
+    Wmlc,
+    /// WML as text
+    Wml,
+}
+
+/// The markup a browser asks for in the Accept headers of `headers` (WAP-230-WSP clauses 8.4.1 and
+/// 8.4.2.7): XHTML if it takes that, else WML in its binary form, else WML as text. `None` if it names
+/// none of them.
+pub fn accepted_markup(headers: &[u8]) -> Option<Markup> {
+    const ACCEPT: u8 = 0x80; // Well-known field name 0x00, on the default header code page
+    let (mut xhtml, mut wmlc, mut wml) = (false, false, false);
+    let mut page = 1;
+    let mut rest = headers;
+    while let Some((&first, after)) = rest.split_first() {
+        let (is_accept, value) = match first {
+            // Shift sequences (clause 8.4.2.6): the fields that follow are of another header code page
+            127 => {
+                let (&identity, after) = after.split_first()?;
+                (page, rest) = (identity, after);
+                continue;
+            }
+            1..=31 => {
+                (page, rest) = (first, after);
+                continue;
+            }
+            0x80.. => (page == 1 && first == ACCEPT, after),
+            // A field name as text, ended by a zero
+            _ => {
+                let end = rest.iter().position(|&octet| octet == 0)?;
+                (rest[..end].eq_ignore_ascii_case(b"accept"), &rest[end + 1..])
+            }
+        };
+        // Clause 8.4.1.2: the first octet of a value tells its length
+        let (&start, data) = value.split_first()?;
+        let (media, after) = match start {
+            0..=31 => {
+                let (length, used) = if start == 31 { decode_uintvar(data)? } else { (u32::from(start), 0) };
+                let data = data.get(used..)?;
+                let (general, after) = (data.get(..length as usize)?, &data[length as usize..]);
+                // Accept-general-form: the media range first, then its parameters
+                let media = match general.first() {
+                    Some(&code) if code >= 0x80 => Some(Media::Code(code & 0x7f)),
+                    Some(32..=127) => Some(Media::Name(general.split(|&octet| octet == 0).next().unwrap_or_default())),
+                    _ => None,
+                };
+                (media, after)
+            }
+            32..=127 => {
+                let end = value.iter().position(|&octet| octet == 0)?;
+                (Some(Media::Name(&value[..end])), &value[end + 1..])
+            }
+            0x80.. => (Some(Media::Code(start & 0x7f)), data),
+        };
+        rest = after;
+        if !is_accept {
+            continue;
+        }
+        match media {
+            // application/vnd.wap.xhtml+xml, the type the station sends its XHTML pages as
+            Some(Media::Code(0x45)) => xhtml = true,
+            Some(Media::Code(0x14)) => wmlc = true,
+            Some(Media::Code(0x08)) => wml = true,
+            Some(Media::Name(name)) => match name.to_ascii_lowercase().as_slice() {
+                b"application/vnd.wap.xhtml+xml" | b"application/xhtml+xml" => xhtml = true,
+                b"application/vnd.wap.wmlc" => wmlc = true,
+                b"text/vnd.wap.wml" => wml = true,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if xhtml {
+        Some(Markup::Xhtml)
+    } else if wmlc {
+        Some(Markup::Wmlc)
+    } else {
+        wml.then_some(Markup::Wml)
+    }
+}
+
+/// A media type in an Accept header: its number in the content type assignments, or its name
+enum Media<'a> {
+    Code(u8),
+    Name(&'a [u8]),
+}
+
 // ---- Request classification -------------------------------------------------------------------
 
 /// A classified WAP request (output of [`classify`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WapRequest {
-    /// WTP Invoke wrapping WSP Connect. `retransmission` = WTP RID bit.
+    /// WTP Invoke wrapping WSP Connect. `retransmission` = WTP RID bit. `markup`: what the browser
+    /// asks for in the headers of the session, see [`accepted_markup`].
     WtpWspConnect {
         tid: u16,
         retransmission: bool,
         client_sdu: u32,
         server_sdu: u32,
+        markup: Option<Markup>,
     },
-    /// WTP Invoke wrapping WSP GET of `path`.
+    /// WTP Invoke wrapping WSP GET of `path`. `markup`: what the browser asks for in the headers of
+    /// this request.
     WtpWspGet {
         tid: u16,
         retransmission: bool,
         path: String,
+        markup: Option<Markup>,
     },
     /// WTP Invoke wrapping WSP Resume of the session `session_id` (WAP-230-WSP 8.2.5.2).
     WtpWspResume {
@@ -216,15 +316,17 @@ pub fn classify(payload: &[u8]) -> WapRequest {
                     let mut o = 2;
                     let (cap_len, u1) = decode_uintvar(&wsp[o..]).unwrap_or((0, 0));
                     o += u1;
-                    let (_hdr_len, u2) = decode_uintvar(&wsp[o..]).unwrap_or((0, 0));
+                    let (hdr_len, u2) = decode_uintvar(&wsp[o..]).unwrap_or((0, 0));
                     o += u2;
                     let cap_end = (o + cap_len as usize).min(wsp.len());
                     let (client_sdu, server_sdu) = parse_connect_sdus(&wsp[o..cap_end]);
+                    let hdr_end = (cap_end + hdr_len as usize).min(wsp.len());
                     return WapRequest::WtpWspConnect {
                         tid,
                         retransmission,
                         client_sdu,
                         server_sdu,
+                        markup: accepted_markup(&wsp[cap_end..hdr_end]),
                     };
                 }
                 // [0x09][SessionId uintvar][CapLen uintvar][Caps][Headers]
@@ -243,18 +345,16 @@ pub fn classify(payload: &[u8]) -> WapRequest {
                 }
                 m if (WSP_PDU_GET..=0x5f).contains(&m) => {
                     // [method][uintvar URILen][URI][headers]
-                    let path = decode_uintvar(&wsp[1..])
-                        .and_then(|(len, used)| {
-                            let start = 1 + used;
-                            let end = start + len as usize;
-                            wsp.get(start..end.min(wsp.len()))
-                        })
-                        .map(|u| String::from_utf8_lossy(u).into_owned())
-                        .unwrap_or_default();
+                    let uri = decode_uintvar(&wsp[1..]).map(|(len, used)| {
+                        let start = (1 + used).min(wsp.len());
+                        wsp[start..].split_at((len as usize).min(wsp.len() - start))
+                    });
+                    let (uri, headers) = uri.unwrap_or_default();
                     return WapRequest::WtpWspGet {
                         tid,
                         retransmission,
-                        path,
+                        path: String::from_utf8_lossy(uri).into_owned(),
+                        markup: accepted_markup(headers),
                     };
                 }
                 _ => return WapRequest::Unsupported { len: payload.len() },
@@ -436,6 +536,7 @@ mod tests {
                 retransmission: true,
                 client_sdu: 327680,
                 server_sdu: 327680,
+                markup: None,
             }
         );
     }
@@ -507,6 +608,62 @@ mod tests {
         assert_eq!(classify(&hex("0a 1c 8b 00 05 01")), WapRequest::WtpWspDisconnect { session_id: Some(1) });
     }
 
+    /// A browser of WAP 2 as the Motorola MTP6650 names its formats (field log 2026-12-23, shortened):
+    /// a header as text first, the binary WML types as numbers, the XHTML types as text, one of them in
+    /// the general form with a parameter. Then a field of another header code page, which is no Accept.
+    #[test]
+    fn browser_of_wap_2_asks_for_xhtml() {
+        let mut headers = b"Encoding-version\x001.3\x00".to_vec();
+        headers.extend(hex("80 94 80 95 80 83 80 9d 80 a0"));
+        headers.extend(b"\x80application/vnd.wap.xhtml+xml\x00");
+        let general = b"application/xhtml+xml\x00profile\x00\"http://www.wapforum.org/xhtml\"\x00";
+        headers.extend([&[0x80, 31, general.len() as u8][..], general].concat());
+        headers.extend(hex("83 02 83 99"));
+        assert_eq!(accepted_markup(&headers), Some(Markup::Xhtml));
+        // Without the XHTML types it is a browser of WAP 1
+        assert_eq!(accepted_markup(&headers[..headers.len() - general.len() - 3 - 31 - 4]), Some(Markup::Wmlc));
+    }
+
+    #[test]
+    fn browser_of_wap_1_asks_for_wml() {
+        // WAP-230-WSP appendix B.1.1: Accept: application/vnd.wap.wmlc
+        assert_eq!(accepted_markup(&hex("80 94")), Some(Markup::Wmlc));
+        assert_eq!(accepted_markup(&hex("80 94 80 88 80 a1")), Some(Markup::Wmlc));
+        assert_eq!(accepted_markup(&hex("80 88")), Some(Markup::Wml));
+        assert_eq!(accepted_markup(b"Accept\x00text/vnd.wap.wml\x00"), Some(Markup::Wml));
+        // The general form with a quality: length 3, the type, Q-value
+        assert_eq!(accepted_markup(&hex("80 03 94 80 05")), Some(Markup::Wmlc));
+    }
+
+    #[test]
+    fn browser_that_names_no_markup() {
+        assert_eq!(accepted_markup(&[]), None);
+        assert_eq!(accepted_markup(&hex("80 9d 80 a0 83 99")), None);
+        // On another header code page 0x80 is not Accept: short cut shift, and shift with its delimiter
+        assert_eq!(accepted_markup(&hex("10 80 94")), None);
+        assert_eq!(accepted_markup(&hex("7f 10 80 94")), None);
+        // Cut off in the middle of a value
+        assert_eq!(accepted_markup(&hex("80 1f")), None);
+        assert_eq!(accepted_markup(b"\x80text/vnd.wap"), None);
+    }
+
+    #[test]
+    fn requests_carry_what_the_browser_asks_for() {
+        // WSP Connect with two octets of headers behind the capabilities, WSP Get with headers behind the URI
+        let connect = classify(&hex("0a 13 cc 12 01 10 05 02 04 80 94 80 00 80 94"));
+        assert!(matches!(connect, WapRequest::WtpWspConnect { client_sdu: 327680, markup: Some(Markup::Wmlc), .. }), "{connect:?}");
+        let get = classify(&hex("0a 13 cd 12 40 01 2f 80 88"));
+        assert_eq!(
+            get,
+            WapRequest::WtpWspGet {
+                tid: 0x13cd,
+                retransmission: false,
+                path: "/".to_string(),
+                markup: Some(Markup::Wml),
+            }
+        );
+    }
+
     /// WAP-224-WTP table 17: Abort (PDU type 4) of the user (abort type 1), the TID with the
     /// direction bit, then the reason: here DISCONNECT of WSP.
     #[test]
@@ -546,6 +703,7 @@ mod tests {
                 tid: 0x1234,
                 retransmission: false,
                 path: "/status.xhtml".to_string(),
+                markup: None,
             }
         );
     }

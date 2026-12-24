@@ -128,6 +128,24 @@ page over its own internet connection.
   dashboard page shows the same under "Last loaded".
 - The status page stays available under `/status.wml`.
 
+## Old radios: WML instead of XHTML
+
+A browser tells the station which kinds of pages it shows. A radio with a browser
+of WAP 2, such as the Motorola MTP6650, takes XHTML and gets its pages as before.
+A radio whose browser takes WML only (WAP 1) gets every page as WML: the status
+page, the pages of the Brew server and web pages. Nothing has to be set for it.
+
+- The station sends WML in its binary form (`application/vnd.wap.wmlc`), as a
+  WAP gateway does, or as text if the browser asks for WML as text only.
+- Such a radio gets text and links. Pictures and the pages in colour of the Brew
+  server are left out.
+- The Brew server can name WML or XHTML for all radios of the station, whatever
+  their browsers ask for. The station follows it from the next page of the server
+  on.
+- The journal names what a browser has asked for: `WSP session of ...: answers
+  of up to ... octets, pages as WML in its binary form`.
+- Not yet confirmed on a radio with a WAP 1 browser.
+
 ## Pages of the Brew server
 
 With the choice **Brew server** (`brew_page = true`) the station shows the WAP
@@ -223,6 +241,12 @@ the slot carries a call. The radio retries by itself once the slot is free.
   returns, at most about 10 seconds after its last page request.
 - A radio that moves to another cell of a multi-cell station mid-session carries
   on there without activating a new context.
+- The browser names the kinds of pages it shows in the Accept headers of its
+  session (WAP-230-WSP clause 8.4.2.7). Without XHTML among them the station
+  answers with WML: a deck of one card as WBXML (WAP-192-WBXML clause 5, tokens of
+  WAP-191-WML clause 14.3), or as text with its prologue (WAP-191-WML clause
+  11.1). The deck names WML 1.1. Its tokens are read in the text of WML 1.3 and taken to
+  be unchanged since WML 1.1, which is not checked against the text of WML 1.1.
 - The browser of a radio opens a session with the station and agrees there how
   large an answer may be. The session stays when the radio ends packet data and
   starts it again. A station that does not have the session of a radio, after

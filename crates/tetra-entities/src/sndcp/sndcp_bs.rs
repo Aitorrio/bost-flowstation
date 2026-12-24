@@ -1,5 +1,6 @@
 use super::session::Sessions;
 use super::web_gateway::{self, Source, WebGateway};
+use super::wap_ip::Markup;
 use super::{ip, wap_ip, wap_status};
 use crate::{MessageQueue, TetraEntityTrait, packet_data};
 use std::collections::BTreeMap;
@@ -123,6 +124,16 @@ struct WebRequest {
     /// WTP transaction
     tid: u16,
     uri: String,
+    /// What the browser has asked for, in this request or else at its WSP Connect
+    markup: Option<Markup>,
+}
+
+/// What the station knows of the WSP session of a browser
+struct WspSession {
+    /// The largest WSP SDU the station has said at the Connect that it sends to the browser
+    client_sdu: usize,
+    /// The markup the browser has asked for in the headers of the session
+    markup: Option<Markup>,
 }
 
 struct Waiting {
@@ -138,9 +149,8 @@ pub struct Sndcp {
     sessions: Sessions,
     web: WebGateway,
     waiting: Vec<Waiting>,
-    /// The WSP sessions, by ISSI: the largest WSP SDU the station has said at the Connect that it
-    /// sends to the browser of this MS. A session outlasts the PDP context: the browser resumes it.
-    client_sdus: BTreeMap<u32, usize>,
+    /// The WSP sessions, by ISSI. A session outlasts the PDP context: the browser resumes it.
+    wsp_sessions: BTreeMap<u32, WspSession>,
 }
 
 impl Sndcp {
@@ -151,7 +161,7 @@ impl Sndcp {
             sessions: Sessions::default(),
             web: WebGateway::default(),
             waiting: Vec::new(),
-            client_sdus: BTreeMap::new(),
+            wsp_sessions: BTreeMap::new(),
         }
     }
 
@@ -334,7 +344,7 @@ impl Sndcp {
 
         let endpoint = self.wap_endpoint();
         let client_max = client_sdu_max(ind);
-        match session_event(&endpoint, &npdu, self.client_sdus.contains_key(&addr.ssi)) {
+        match session_event(&endpoint, &npdu, self.wsp_sessions.contains_key(&addr.ssi)) {
             // A browser that goes on with a session the station does not have, as after a restart of
             // the station or on another cell: it is told so and connects again.
             Some(SessionEvent::Unknown(datagram)) => {
@@ -344,30 +354,42 @@ impl Sndcp {
             }
             // The link may carry less than it did when the session began
             Some(SessionEvent::Resumed) => {
-                if let Some(sdu) = self.client_sdus.get_mut(&addr.ssi) {
-                    *sdu = (*sdu).min(client_max as usize);
+                if let Some(session) = self.wsp_sessions.get_mut(&addr.ssi) {
+                    session.client_sdu = session.client_sdu.min(client_max as usize);
                 }
             }
             Some(SessionEvent::Ended) => {
                 tracing::info!("SNDCP: WSP session of {:?} ended by the browser", addr);
-                self.client_sdus.remove(&addr.ssi);
+                self.wsp_sessions.remove(&addr.ssi);
                 return;
             }
             None => {}
         }
+        let session_markup = self.wsp_sessions.get(&addr.ssi).and_then(|session| session.markup);
         if let Some(source) = self.page_source(addr.ssi)
-            && let Some(request) = web_request(&endpoint, &npdu, ind, nsapi)
+            && let Some(mut request) = web_request(&endpoint, &npdu, ind, nsapi)
         {
+            request.markup = request.markup.or(session_markup);
             self.handle_web_request(queue, source, request);
             return;
         }
-        if let Some(offered) = connect_offer(&endpoint, &npdu) {
-            let agreed = wap_ip::agreed_client_sdu(offered, client_max);
-            tracing::info!("SNDCP: WSP session of {:?}: answers of up to {} octets", addr, agreed);
-            self.client_sdus.insert(addr.ssi, agreed as usize);
+        let mut session_markup = session_markup;
+        if let Some((offered, markup)) = connect_offer(&endpoint, &npdu) {
+            let agreed = wap_ip::agreed_client_sdu(offered, client_max) as usize;
+            let pages = match markup {
+                Some(Markup::Xhtml) => "XHTML",
+                Some(Markup::Wmlc) => "WML in its binary form",
+                Some(Markup::Wml) => "WML as text",
+                None => "XHTML, the browser names no markup",
+            };
+            tracing::info!("SNDCP: WSP session of {:?}: answers of up to {} octets, pages as {}", addr, agreed, pages);
+            self.wsp_sessions.insert(addr.ssi, WspSession { client_sdu: agreed, markup });
+            session_markup = markup;
         }
         let snapshot = self.build_snapshot();
-        let Some(datagram) = build_wap_response(&endpoint, &npdu, &snapshot, client_max) else {
+        let web = &self.web;
+        let markup_of = |asked: Option<Markup>| web.markup(asked.or(session_markup));
+        let Some(datagram) = build_wap_response(&endpoint, &npdu, &snapshot, client_max, markup_of) else {
             return; // not UDP, not for the gateway port, a WTP control PDU, or unsupported
         };
         self.send_datagram(queue, ind.into(), ind.advanced_link, nsapi, &datagram);
@@ -393,7 +415,7 @@ impl Sndcp {
             return;
         }
         let large = self.page_octets(request.route.addr.ssi);
-        match self.web.request(&source, &request.uri, WAP_WSP_STATUS_MAX_BYTES, large) {
+        match self.web.request(&source, &request.uri, WAP_WSP_STATUS_MAX_BYTES, large, request.markup) {
             web_gateway::Answer::Page(page) => self.send_web_page(queue, &request, &page),
             web_gateway::Answer::Loading(target) => self.waiting.push(Waiting { request, source, target }),
         }
@@ -402,7 +424,7 @@ impl Sndcp {
     /// What a page for the browser of the MS `issi` may have, when it is built to fill one answer: the
     /// SDU agreed at its WSP Connect without the Reply header. Without a Connect the 545 of old.
     fn page_octets(&self, issi: u32) -> usize {
-        let sdu = self.client_sdus.get(&issi).copied().unwrap_or(wap_ip::WSP_CONNECT_REPLY_SDU_MAX as usize);
+        let sdu = self.wsp_sessions.get(&issi).map_or(wap_ip::WSP_CONNECT_REPLY_SDU_MAX as usize, |session| session.client_sdu);
         sdu.saturating_sub(wap_ip::WSP_REPLY_OCTETS).max(WAP_WSP_STATUS_MAX_BYTES)
     }
 
@@ -426,7 +448,8 @@ impl Sndcp {
         self.web.collect();
         for waiting in std::mem::take(&mut self.waiting) {
             let large = self.page_octets(waiting.request.route.addr.ssi);
-            let Some(page) = self.web.page(&waiting.source, &waiting.target, WAP_WSP_STATUS_MAX_BYTES, large) else {
+            let asked = waiting.request.markup;
+            let Some(page) = self.web.page(&waiting.source, &waiting.target, WAP_WSP_STATUS_MAX_BYTES, large, asked) else {
                 self.waiting.push(waiting);
                 continue;
             };
@@ -579,11 +602,11 @@ fn client_sdu_max(ind: &LtpdMleUnitdataInd) -> u32 {
 }
 
 /// The Client-SDU a browser names in its WSP Connect, when `npdu` is one for the gateway
-fn connect_offer(endpoint: &wap_ip::WapEndpoint, npdu: &[u8]) -> Option<u32> {
+fn connect_offer(endpoint: &wap_ip::WapEndpoint, npdu: &[u8]) -> Option<(u32, Option<Markup>)> {
     let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
     let udp = ip::parse_udp(ipv4.payload).ok().filter(|udp| udp.dst_port == endpoint.port)?;
     match wap_ip::classify(udp.payload) {
-        wap_ip::WapRequest::WtpWspConnect { client_sdu, .. } => Some(client_sdu),
+        wap_ip::WapRequest::WtpWspConnect { client_sdu, markup, .. } => Some((client_sdu, markup)),
         _ => None,
     }
 }
@@ -621,7 +644,7 @@ fn session_event(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], has_session: bool)
 fn web_request(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], ind: &LtpdMleUnitdataInd, nsapi: u64) -> Option<WebRequest> {
     let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
     let udp = ip::parse_udp(ipv4.payload).ok().filter(|udp| udp.dst_port == endpoint.port)?;
-    let wap_ip::WapRequest::WtpWspGet { tid, path, .. } = wap_ip::classify(udp.payload) else {
+    let wap_ip::WapRequest::WtpWspGet { tid, path, markup, .. } = wap_ip::classify(udp.payload) else {
         return None;
     };
     (!web_gateway::is_status_page(&path)).then(|| WebRequest {
@@ -633,18 +656,21 @@ fn web_request(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], ind: &LtpdMleUnitdat
         ip_id: ipv4.id,
         tid,
         uri: path,
+        markup,
     })
 }
 
 /// The WAP gateway core: validate and parse an uplink N-PDU, classify the WAP request, render the
 /// response, and return the downlink IPv4/UDP datagram — or `None` when the request must be dropped
 /// (not UDP, not addressed to the gateway port, a WTP control PDU, or unsupported). Pure and
-/// side-effect-free so the conformance vectors can exercise it directly.
+/// side-effect-free so the conformance vectors can exercise it directly. `markup_of` gives the markup
+/// of a page for a browser that asks for this in the headers of its request.
 fn build_wap_response(
     endpoint: &wap_ip::WapEndpoint,
     npdu: &[u8],
     snapshot: &wap_status::WapStatusSnapshot,
     client_sdu_max: u32,
+    markup_of: impl Fn(Option<Markup>) -> Markup,
 ) -> Option<Vec<u8>> {
     let ipv4 = ip::parse_ipv4(npdu).ok()?;
     if ipv4.protocol != ip::IPV4_PROTOCOL_UDP {
@@ -658,8 +684,8 @@ fn build_wap_response(
         wap_ip::WapRequest::WtpWspConnect { tid, client_sdu, server_sdu, .. } => {
             wap_ip::wtp_result(tid, &wap_ip::wsp_connect_reply(client_sdu, server_sdu, client_sdu_max))
         }
-        wap_ip::WapRequest::WtpWspGet { tid, path, .. } => {
-            let (content_type, body) = wap_status::serve_wsp_path(&path, snapshot, WAP_WSP_STATUS_MAX_BYTES);
+        wap_ip::WapRequest::WtpWspGet { tid, path, markup, .. } => {
+            let (content_type, body) = wap_status::serve_wsp_path(&path, snapshot, WAP_WSP_STATUS_MAX_BYTES, markup_of(markup));
             wap_ip::wtp_result(tid, &wap_ip::wsp_reply(content_type, &body))
         }
         wap_ip::WapRequest::WtpWspResume { tid, .. } => wap_ip::wtp_result(tid, &wap_ip::wsp_resume_ok()),
@@ -1177,7 +1203,7 @@ mod tests {
     fn wap_response_renders_text_get_and_swaps_endpoints() {
         // Uplink IPv4/UDP from the MS (10.0.0.226:49152) to the gateway (10.0.0.1:9200).
         let npdu = ip::build_ipv4_udp([10, 0, 0, 226], [10, 0, 0, 1], 49152, 9200, 7, 32, b"GET /status.xhtml");
-        let datagram = build_wap_response(&test_endpoint(), &npdu, &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX).expect("rendered");
+        let datagram = build_wap_response(&test_endpoint(), &npdu, &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX, Option::unwrap_or_default).expect("rendered");
 
         let resp = ip::parse_ipv4(&datagram).unwrap();
         assert_eq!(resp.src, [10, 0, 0, 1], "response source = gateway");
@@ -1193,18 +1219,18 @@ mod tests {
     #[test]
     fn wap_response_drops_wrong_port() {
         let npdu = ip::build_ipv4_udp([10, 0, 0, 226], [10, 0, 0, 1], 49152, 8080, 7, 32, b"GET /");
-        assert!(build_wap_response(&test_endpoint(), &npdu, &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX).is_none());
+        assert!(build_wap_response(&test_endpoint(), &npdu, &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX, Option::unwrap_or_default).is_none());
     }
 
     #[test]
     fn wap_response_drops_non_udp() {
         let npdu = ip::build_ipv4_tcp([10, 0, 0, 226], [10, 0, 0, 1], 49152, 9200, 0, 0, 0x002, 0x1000, 7, 32, b"");
-        assert!(build_wap_response(&test_endpoint(), &npdu, &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX).is_none());
+        assert!(build_wap_response(&test_endpoint(), &npdu, &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX, Option::unwrap_or_default).is_none());
     }
 
     #[test]
     fn wap_response_drops_garbage_npdu() {
-        assert!(build_wap_response(&test_endpoint(), &[0xff; 4], &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX).is_none());
+        assert!(build_wap_response(&test_endpoint(), &[0xff; 4], &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX, Option::unwrap_or_default).is_none());
     }
 
     #[test]

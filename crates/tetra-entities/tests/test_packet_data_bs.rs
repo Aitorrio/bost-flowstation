@@ -546,7 +546,7 @@ fn styled_brew_server() -> u16 {
                 (Some(issi), Some(room)) => {
                     let style = ".t{color:#fff}";
                     let content = format!("<div class=\"t\">Radio {issi} room {room}</div>");
-                    let rest = room.parse::<usize>().unwrap() - style.len() - content.len();
+                    let rest = room.parse::<usize>().unwrap().saturating_sub(style.len() + content.len());
                     let page = format!("<html><head><style>{style}</style></head><body>{content}{}</body></html>", "x".repeat(rest));
                     ("200 OK\r\nX-Brew-Wap-Page: ready", page)
                 }
@@ -610,6 +610,85 @@ fn radio_with_a_shorter_link_gets_a_page_that_fits_it() {
     let page = String::from_utf8_lossy(&browser.pages[0]);
     assert_eq!((browser.client_sdu, page.len()), (1024 - 38, 1024 - 38 - 4 - 2));
     assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
+}
+
+/// A radio with a browser of WAP 1 beside one with a browser of WAP 2, at a Brew server that builds
+/// its menu for the radio: the first gets the text of the menu as a deck of WML in its binary form, the
+/// other the page that is built for it, as before.
+#[test]
+fn radio_with_a_browser_of_wap_1_gets_its_pages_as_wml() {
+    let habits = Habits { max_tl_sdu_len: 6, ..Habits::field() };
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, habits.clone(), 1, 1), Radio::new(2320973, habits, 1, 2)]);
+    show_brew_server(&mut cell, styled_brew_server(), 100001, "secret");
+    cell.radios[0].browser.of_wap_1();
+    for radio in &mut cell.radios {
+        radio.browser.path = "/".to_string();
+    }
+    cell.run_until(40, Cell::all_pages_arrived);
+    let (old, new) = (&cell.radios[0].browser, &cell.radios[1].browser);
+    assert_eq!((old.failures, new.failures), (0, 0));
+    // The Brew server was told that there is no room for a page built for this radio
+    assert_eq!((old.content_types[0], old.kept[0]), (0x94, false));
+    assert_eq!(packet_radio::read_deck(&old.pages[0]), ("Radio 2320972 room 0".to_string(), Vec::new()));
+    let page = String::from_utf8_lossy(&new.pages[0]);
+    assert_eq!((new.content_types[0], page.len()), (0xC5, 1400 - 4 - 2));
+    assert!(page.contains("<div class=\"t\">Radio 2320973 room "), "{page}");
+
+    // The status page of the station comes as WML too
+    cell.radios[0].browser.path = "/status.wml?s=1".to_string();
+    cell.radios[0].browser.open(1);
+    cell.run_until(30, Cell::all_pages_arrived);
+    let old = &cell.radios[0].browser;
+    let (text, links) = packet_radio::read_deck(&old.pages[1]);
+    assert_eq!(old.content_types[1], 0x94);
+    assert!(text.starts_with("Health 2/") && text.contains("\nHealth "), "{text}");
+    assert_eq!(links, ["/status.wml?s=0", "/status.wml?s=2", "/"]);
+}
+
+/// A Brew server whose operator has chosen WML for all radios. Its pages are plain ones.
+fn wml_brew_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 2048];
+            let length = stream.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
+            let path = head.split(' ').nth(1).unwrap();
+            let issi = head.lines().find_map(|line| line.strip_prefix("x-brew-issi: "));
+            let (status, body) = match issi {
+                Some(issi) if path == "/brew/wap" => ("200 OK\r\nX-Brew-Wap-Markup: wml", format!("Radio {issi}<br><a href=/brew/wap/two>Two</a>")),
+                Some(_) => ("200 OK\r\nX-Brew-Wap-Markup: wml", "Gr&uuml;&szlig;e<br><a href=/brew/wap>Menu</a>".to_string()),
+                None => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", String::new()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.into_bytes(), body.into_bytes()].concat());
+        }
+    });
+    port
+}
+
+/// The operator of the Brew server has chosen WML: a browser that names no markup, which would get
+/// XHTML, gets decks of WML, and its links lead on through the station.
+#[test]
+fn brew_server_has_the_station_send_wml() {
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    show_brew_server(&mut cell, wml_brew_server(), 100001, "secret");
+    cell.radios[0].browser.path = "/".to_string();
+    cell.run_until(30, Cell::all_pages_arrived);
+    let browser = &cell.radios[0].browser;
+    let (text, links) = packet_radio::read_deck(&browser.pages[0]);
+    assert_eq!((browser.content_types[0], text.as_str(), links.len()), (0x94, "Radio 2320972\nTwo", 1), "{links:?}");
+    assert!(links[0].starts_with("/u/"), "{links:?}");
+
+    cell.radios[0].browser.path = links[0].clone();
+    cell.radios[0].browser.open(1);
+    cell.run_until(30, Cell::all_pages_arrived);
+    let browser = &cell.radios[0].browser;
+    let (text, links) = packet_radio::read_deck(&browser.pages[1]);
+    assert_eq!((browser.content_types[1], text.as_str(), links.len()), (0x94, "Grüße\nMenu", 1), "{links:?}");
+    assert_eq!(browser.failures, 0);
 }
 
 /// As large as one answer to a radio can be

@@ -43,6 +43,8 @@ pub struct Browser {
     pub failures: u32,
     /// How often the gateway has told it that its session is gone, and it has connected again
     pub reconnects: u32,
+    /// The headers of its session: the Accept headers that name what it shows
+    pub accept: Vec<u8>,
 }
 
 impl Browser {
@@ -63,7 +65,14 @@ impl Browser {
             client_sdu: 1400,
             failures: 0,
             reconnects: 0,
+            accept: Vec::new(),
         }
+    }
+
+    /// A browser of WAP 1: it shows WML, which it gets in its binary form, and says so with
+    /// Accept: application/vnd.wap.wmlc (WAP-230-WSP appendix B.1.1)
+    pub fn of_wap_1(&mut self) {
+        self.accept = vec![0x80, 0x94];
     }
 
     /// It has a session from before, as after a restart of the station, and goes on with it
@@ -123,7 +132,10 @@ impl Browser {
         match self.step {
             // WSP Connect: version 1.0, capabilities Client-SDU and Server-SDU of 327 680 octets, as the
             // radio in the field log names them
-            Step::Connect => payload.extend([0x01, 0x10, 0x0a, 0x00, 0x04, 0x80, 0x94, 0x80, 0x00, 0x04, 0x81, 0x94, 0x80, 0x00]),
+            Step::Connect => {
+                payload.extend([0x01, 0x10, 0x0a, self.accept.len() as u8, 0x04, 0x80, 0x94, 0x80, 0x00, 0x04, 0x81, 0x94, 0x80, 0x00]);
+                payload.extend(&self.accept);
+            }
             // WSP Resume of session 1 without capabilities, as the radio in the field log sends it
             Step::Resume => payload.extend([0x09, 0x01, 0x00]),
             _ => {
@@ -200,4 +212,58 @@ impl Browser {
             _ => panic!("unexpected WSP PDU {wsp:02x?}"),
         }
     }
+}
+
+/// What a browser of WAP 1 reads in a deck of WBXML (WAP-192-WBXML clause 5, with the tokens of
+/// WAP-191-WML clause 14.3): the text of its card, with a new line for a line break, and the targets of
+/// its links. It knows the elements `wml`, `card`, `p`, `br`, `a` and `img`.
+pub fn read_deck(deck: &[u8]) -> (String, Vec<String>) {
+    fn string(body: &[u8], at: &mut usize) -> String {
+        assert_eq!(body[*at], 0x03, "an inline string at {at}: {body:02x?}");
+        let end = *at + 1 + body[*at + 1..].iter().position(|&octet| octet == 0).expect("the end of the string");
+        let text = String::from_utf8(body[*at + 1..end].to_vec()).expect("UTF-8, as the deck says");
+        *at = end + 1;
+        text
+    }
+    // WBXML 1.1, WML 1.1, UTF-8, an empty string table
+    let [0x01, 0x04, 0x6A, 0x00, body @ ..] = deck else {
+        panic!("no deck of WML: {deck:02x?}");
+    };
+    assert!(body.starts_with(&[0x7F, 0x67, 0x60]), "wml, card and p with content: {body:02x?}");
+    let (mut text, mut links, mut open, mut at) = (String::new(), Vec::new(), Vec::new(), 0);
+    while at < body.len() {
+        match body[at] {
+            0x01 => {
+                open.pop().expect("an element to end");
+                at += 1;
+            }
+            0x03 => text.push_str(&string(body, &mut at)),
+            token => {
+                let tag = token & 0x3F;
+                assert!([0x1C, 0x20, 0x26, 0x27, 0x2E, 0x3F].contains(&tag), "unknown element {token:02x} in {body:02x?}");
+                at += 1;
+                if token & 0x80 != 0 {
+                    while body[at] != 0x01 {
+                        let attribute = body[at];
+                        at += 1;
+                        let value = string(body, &mut at);
+                        match attribute {
+                            0x4A => links.push(value),
+                            0x0C | 0x32 | 0x36 | 0x55 => {}
+                            _ => panic!("unknown attribute {attribute:02x} in {body:02x?}"),
+                        }
+                    }
+                    at += 1;
+                }
+                if tag == 0x26 {
+                    text.push('\n');
+                }
+                if token & 0x40 != 0 {
+                    open.push(tag);
+                }
+            }
+        }
+    }
+    assert!(open.is_empty(), "elements left open: {open:02x?}");
+    (text, links)
 }
