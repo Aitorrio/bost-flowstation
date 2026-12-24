@@ -194,6 +194,13 @@ error; read the message on the dashboard Config page.)
 Confirm the browser homepage host/port exactly match `address`/`port`, and that
 the radio has an active packet-data (PDP) context.
 
+**The pages of the Brew server stay text only after a restart of the station**
+A radio keeps the session of its browser when the station restarts. Earlier
+versions did not notice and answered with text pages until the radio was
+switched off and on. The station now tells the browser that it has no such
+session (WAP-230-WSP clause 7.1.5), and the browser connects again. If a radio
+still shows text only, or an error, switch it off and on once.
+
 **Only one of two radios gets packet data**
 Both are programmed with the same fixed IP address. The station gives an
 address to one PDP context only and rejects the second radio. Give each radio
@@ -216,6 +223,11 @@ the slot carries a call. The radio retries by itself once the slot is free.
   returns, at most about 10 seconds after its last page request.
 - A radio that moves to another cell of a multi-cell station mid-session carries
   on there without activating a new context.
+- The browser of a radio opens a session with the station and agrees there how
+  large an answer may be. The session stays when the radio ends packet data and
+  starts it again. A station that does not have the session of a radio, after
+  its restart or when the radio comes from another cell or station, tells the
+  browser so, and it connects again.
 
 See also: [install-and-setup.md](install-and-setup.md).
 

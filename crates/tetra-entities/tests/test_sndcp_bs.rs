@@ -262,6 +262,115 @@ fn uplink_wap_get(link_id: u32) -> SapMsg {
     })
 }
 
+/// A WTP Invoke of the given class with a WSP PDU, from the browser of `address` to the gateway
+fn uplink_wsp(address: TetraAddress, tid: u16, class: u8, wsp: &[u8]) -> SapMsg {
+    let [high, low] = tid.to_be_bytes();
+    let payload = [&[0x0a, high, low, 0x10 | class][..], wsp].concat();
+    let npdu = ip::build_ipv4_udp([10, 0, 0, 226], [10, 0, 0, 1], 49152, 9200, 7, 32, &payload);
+    uplink_from(address, 1, |sdu| {
+        sdu.write_bits(SN_UNITDATA, 4);
+        sdu.write_bits(1, 4); // NSAPI
+        sdu.write_bits(0, 4); // PCOMP
+        sdu.write_bits(0, 4); // DCOMP
+        for byte in npdu {
+            sdu.write_bits(u64::from(byte), 8);
+        }
+    })
+}
+
+/// What the gateway answers to `request`: the UDP payload of its datagram, if it sends one
+fn wap_answer(test: &mut ComponentTest, request: SapMsg) -> Option<Vec<u8>> {
+    test.submit_message(request);
+    test.run_stack(Some(1));
+    let mut answers = test.dump_sinks().into_iter().filter_map(|m| match m.msg {
+        SapMsgInner::TlaTlDataReqBl(req) => Some(sn_pdu_bits(&req)),
+        _ => None,
+    });
+    let pdu = answers.next()?;
+    assert!(answers.next().is_none(), "one answer at most");
+    assert_eq!(&pdu[..16], "0100000100000000", "SN-UNITDATA, NSAPI 1, no compression");
+    let npdu: Vec<u8> = (16..pdu.len()).step_by(8).map(|i| u8::from_str_radix(&pdu[i..i + 8], 2).unwrap()).collect();
+    let ipv4 = ip::parse_ipv4(&npdu).unwrap();
+    Some(ip::parse_udp(ipv4.payload).unwrap().payload.to_vec())
+}
+
+/// WSP Connect with the capabilities Client-SDU and Server-SDU of 327 680 octets
+const WSP_CONNECT: [u8; 14] = [0x01, 0x10, 0x0a, 0x00, 0x04, 0x80, 0x94, 0x80, 0x00, 0x04, 0x81, 0x94, 0x80, 0x00];
+/// WSP Resume of session 1, without capabilities
+const WSP_RESUME: [u8; 3] = [0x09, 0x01, 0x00];
+/// WSP Disconnect of session 1
+const WSP_DISCONNECT: [u8; 2] = [0x05, 0x01];
+
+/// WSP Get of the status page
+fn wsp_get() -> Vec<u8> {
+    [&[0x40, 13][..], b"/status.xhtml"].concat()
+}
+
+/// WTP Abort of the user (WAP-224-WTP table 17) with the reason DISCONNECT of WSP (WAP-230-WSP table
+/// 35), for the transaction `tid`
+fn abort(tid: u16) -> Option<Vec<u8>> {
+    let [high, low] = (tid | 0x8000).to_be_bytes();
+    Some(vec![0x21, high, low, 0xE1])
+}
+
+/// The start of a WTP Result with a WSP PDU
+fn result(tid: u16, wsp: &[u8]) -> Vec<u8> {
+    let [high, low] = (tid | 0x8000).to_be_bytes();
+    [&[0x12, high, low][..], wsp].concat()
+}
+
+/// WAP-230-WSP clause 7.1.5: a browser that goes on with a session the station does not have, as
+/// after a restart of the station, is told that it is gone. It then connects again.
+#[test]
+fn request_without_a_wsp_session_is_aborted() {
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    assert_eq!(wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c89, 2, &wsp_get())), abort(0x1c89));
+    assert_eq!(wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8a, 2, &WSP_RESUME)), abort(0x1c8a));
+
+    let reply = wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8b, 2, &WSP_CONNECT)).unwrap();
+    assert_eq!(reply[..5], result(0x1c8b, &[0x02, 0x01]), "ConnectReply with session 1");
+    let page = wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8c, 2, &wsp_get())).unwrap();
+    assert_eq!(page[..5], result(0x1c8c, &[0x04, 0x20]), "Reply, OK");
+
+    // The session of one MS is not that of another
+    assert_eq!(wap_answer(&mut test, uplink_wsp(other_ms(), 0x0001, 2, &wsp_get())), abort(0x0001));
+}
+
+/// The session outlasts the PDP context: the browser resumes it under the next one.
+#[test]
+fn wsp_session_is_resumed_under_a_new_pdp_context() {
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    assert_eq!(activate(&mut test, ms_address(), 1, None), Activation::Accept { tia: TIA_DYNAMIC, ipv4: OWN });
+    wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8b, 2, &WSP_CONNECT)).expect("a ConnectReply");
+
+    // SN-DEACTIVATE PDP CONTEXT DEMAND (table 28.32) for all NSAPIs, then a new context
+    test.submit_message(uplink(1, |sdu| {
+        sdu.write_bits(2, 4);
+        sdu.write_bits(0, 8);
+        sdu.write_bits(0, 1);
+    }));
+    test.run_stack(Some(1));
+    test.dump_sinks();
+    assert_eq!(activate(&mut test, ms_address(), 1, None), Activation::Accept { tia: TIA_DYNAMIC, ipv4: OWN });
+
+    let resumed = wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8c, 2, &WSP_RESUME));
+    assert_eq!(resumed, Some(result(0x1c8c, &[0x04, 0x20, 0x00])), "Reply, OK, no headers");
+    let page = wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8d, 2, &wsp_get())).unwrap();
+    assert_eq!(page[..5], result(0x1c8d, &[0x04, 0x20]), "Reply, OK");
+
+    // A session with another number is none of the station
+    assert_eq!(wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8e, 2, &[0x09, 0x02, 0x00])), abort(0x1c8e));
+}
+
+/// WSP Disconnect (WAP-230-WSP 8.2.2.4) ends the session; it is not answered.
+#[test]
+fn wsp_session_ends_with_the_disconnect_of_the_browser() {
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8b, 2, &WSP_CONNECT)).expect("a ConnectReply");
+    assert_eq!(wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8c, 0, &WSP_DISCONNECT)), None);
+    assert_eq!(wap_answer(&mut test, uplink_wsp(ms_address(), 0x1c8d, 2, &wsp_get())), abort(0x1c8d));
+}
+
 /// The MS's LLC acknowledgement of a downlink BL-DATA, as the MAC delivers it to LLC. LLC sends one
 /// acknowledged message per MS at a time, so nothing further goes out until this arrives.
 fn uplink_bl_ack(nr: u8, link_id: u32) -> SapMsg {

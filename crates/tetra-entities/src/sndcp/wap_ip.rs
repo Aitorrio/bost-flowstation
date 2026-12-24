@@ -19,6 +19,8 @@ const WTP_PDU_INVOKE: u8 = 1;
 const WTP_PDU_RESULT: u8 = 2;
 const WTP_PDU_ACK: u8 = 3;
 const WTP_PDU_ABORT: u8 = 4;
+/// Abort type USER: the abort comes from the WTP user, here WSP (WAP-224-WTP 8.3.4.1, table 18)
+const WTP_ABORT_USER: u8 = 0x01;
 /// Result PDU, last-packet trailer, RID clear: `(2 << 3) | 0x02`.
 const WTP_RESULT_LAST_PACKET: u8 = 0x12;
 const WTP_TID_RESPONSE_FLAG: u16 = 0x8000;
@@ -29,6 +31,7 @@ const WTP_TID_VALUE_MASK: u16 = 0x7fff;
 const WSP_PDU_CONNECT: u8 = 0x01;
 const WSP_PDU_CONNECT_REPLY: u8 = 0x02;
 const WSP_PDU_REPLY: u8 = 0x04;
+const WSP_PDU_DISCONNECT: u8 = 0x05;
 const WSP_PDU_RESUME: u8 = 0x09;
 const WSP_PDU_GET: u8 = 0x40; // Get method family 0x40..=0x5f
 const WSP_STATUS_OK: u8 = 0x20;
@@ -48,7 +51,9 @@ const WSP_NO_CACHE: [u8; 2] = [0x88, 0x80]; // 0x80 | 0x08, No-cache = <Octet 12
 /// What [`wsp_live_reply`] takes of the answer on top of [`wsp_reply`]
 pub const WSP_LIVE_OCTETS: usize = WSP_NO_CACHE.len();
 /// Hardcoded server session id in a Connect-Reply.
-const WSP_SERVER_SESSION_ID: u8 = 0x01;
+pub const WSP_SERVER_SESSION_ID: u8 = 0x01;
+/// Abort reason DISCONNECT: the session has been disconnected (WAP-230-WSP table 35)
+pub const WSP_ABORT_DISCONNECT: u8 = 0xE1;
 /// The "545 cap": what fits into an N-PDU of 576 octets. The Server-SDU is clamped to this in the
 /// Connect-Reply, and the Client-SDU of an MS whose link takes no more.
 pub const WSP_CONNECT_REPLY_SDU_MAX: u32 = 545;
@@ -116,8 +121,15 @@ pub enum WapRequest {
         retransmission: bool,
         path: String,
     },
-    /// WTP Invoke wrapping WSP Resume.
-    WtpWspResume { tid: u16, retransmission: bool },
+    /// WTP Invoke wrapping WSP Resume of the session `session_id` (WAP-230-WSP 8.2.5.2).
+    WtpWspResume {
+        tid: u16,
+        retransmission: bool,
+        session_id: Option<u32>,
+    },
+    /// WTP Invoke wrapping WSP Disconnect (WAP-230-WSP 8.2.2.4): the browser ends the session
+    /// `session_id`. No datagram is returned.
+    WtpWspDisconnect { session_id: Option<u32> },
     /// WTP control PDU (ACK / ABORT): no datagram is returned.
     WtpControlNoResponse { pdu: u8 },
     /// Plain-text `GET /path` carried directly in UDP (raw-UDP path, no WTP/WSP).
@@ -215,7 +227,20 @@ pub fn classify(payload: &[u8]) -> WapRequest {
                         server_sdu,
                     };
                 }
-                WSP_PDU_RESUME => return WapRequest::WtpWspResume { tid, retransmission },
+                // [0x09][SessionId uintvar][CapLen uintvar][Caps][Headers]
+                WSP_PDU_RESUME => {
+                    return WapRequest::WtpWspResume {
+                        tid,
+                        retransmission,
+                        session_id: decode_uintvar(&wsp[1..]).map(|(id, _)| id),
+                    };
+                }
+                // [0x05][ServerSessionId uintvar]
+                WSP_PDU_DISCONNECT => {
+                    return WapRequest::WtpWspDisconnect {
+                        session_id: decode_uintvar(&wsp[1..]).map(|(id, _)| id),
+                    };
+                }
                 m if (WSP_PDU_GET..=0x5f).contains(&m) => {
                     // [method][uintvar URILen][URI][headers]
                     let path = decode_uintvar(&wsp[1..])
@@ -263,6 +288,16 @@ pub fn wtp_result(req_tid: u16, wsp: &[u8]) -> Vec<u8> {
     out.push(WTP_RESULT_LAST_PACKET);
     out.extend_from_slice(&resp_tid.to_be_bytes());
     out.extend_from_slice(wsp);
+    out
+}
+
+/// A WTP Abort of the WTP user (WAP-224-WTP 8.3.4, table 17): `[0x21, respTID_be16, reason]`, with
+/// the TID as in a Result.
+pub fn wtp_abort(req_tid: u16, reason: u8) -> Vec<u8> {
+    let resp_tid = (req_tid & WTP_TID_VALUE_MASK) | WTP_TID_RESPONSE_FLAG;
+    let mut out = vec![(WTP_PDU_ABORT << 3) | WTP_ABORT_USER];
+    out.extend_from_slice(&resp_tid.to_be_bytes());
+    out.push(reason);
     out
 }
 
@@ -444,6 +479,40 @@ mod tests {
     #[test]
     fn resume_ok_vector() {
         assert_eq!(wtp_result(0x13f5, &wsp_resume_ok()), hex("12 93 f5 04 20 00"));
+    }
+
+    /// The Resume of a Motorola MTP6650 (field log 2026-12-24): session 1, no capabilities.
+    #[test]
+    fn classify_wsp_resume() {
+        assert_eq!(
+            classify(&hex("0a 1c 8a 12 09 01 00")),
+            WapRequest::WtpWspResume {
+                tid: 0x1c8a,
+                retransmission: false,
+                session_id: Some(1),
+            }
+        );
+        assert_eq!(
+            classify(&hex("0b 1c 8a 12 09 82 2c 00")),
+            WapRequest::WtpWspResume {
+                tid: 0x1c8a,
+                retransmission: true,
+                session_id: Some(300),
+            }
+        );
+    }
+
+    #[test]
+    fn classify_wsp_disconnect() {
+        assert_eq!(classify(&hex("0a 1c 8b 00 05 01")), WapRequest::WtpWspDisconnect { session_id: Some(1) });
+    }
+
+    /// WAP-224-WTP table 17: Abort (PDU type 4) of the user (abort type 1), the TID with the
+    /// direction bit, then the reason: here DISCONNECT of WSP.
+    #[test]
+    fn abort_vector() {
+        assert_eq!(wtp_abort(0x1c8a, WSP_ABORT_DISCONNECT), hex("21 9c 8a e1"));
+        assert_eq!(classify(&wtp_abort(0x1c8a, WSP_ABORT_DISCONNECT)), WapRequest::WtpControlNoResponse { pdu: 4 });
     }
 
     // §7.4 control PDUs -> no datagram.

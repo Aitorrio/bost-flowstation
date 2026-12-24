@@ -561,10 +561,16 @@ fn styled_brew_server() -> u16 {
 
 /// The menu of [`styled_brew_server`] on a radio whose link takes TL-SDUs of N.271 `max_tl_sdu_len`
 fn open_styled_page(max_tl_sdu_len: u8) -> Browser {
+    open_styled_page_as(max_tl_sdu_len, |_| {})
+}
+
+/// The same with a browser that `prepare` has changed before
+fn open_styled_page_as(max_tl_sdu_len: u8, prepare: impl FnOnce(&mut Browser)) -> Browser {
     let habits = Habits { max_tl_sdu_len, ..Habits::field() };
     let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, habits, 1, 1)]);
     show_brew_server(&mut cell, styled_brew_server(), 100001, "secret");
     cell.radios[0].browser.path = "/".to_string();
+    prepare(&mut cell.radios[0].browser);
     cell.run_until(40, Cell::all_pages_arrived);
     assert_eq!(cell.radios[0].browser.failures, 0);
     cell.radios.remove(0).browser
@@ -580,6 +586,21 @@ fn radio_opens_a_page_that_the_brew_server_has_built_for_it() {
     let start = "<html><head><style type=\"text/css\">.t{color:#fff}</style></head><body><div class=\"t\">Radio 2320972 room ";
     assert!(page.starts_with(start) && page.ends_with("x</body></html>"), "{page}");
     assert_eq!((browser.content_types[0], browser.kept[0]), (0xC5, false));
+    assert_eq!(browser.reconnects, 0);
+}
+
+/// A radio keeps the session of its browser when the station restarts. The station has no such
+/// session and says so (WAP-230-WSP clause 7.1.5): the browser connects again and gets the page that
+/// is made for it, not the text of a browser the station knows nothing about.
+#[test]
+fn radio_with_a_session_from_before_a_restart_connects_again() {
+    for resumes in [false, true] {
+        let browser = open_styled_page_as(6, |browser| if resumes { browser.resume_session() } else { browser.keep_session() });
+        assert_eq!(browser.reconnects, 1, "resumes: {resumes}");
+        let page = String::from_utf8_lossy(&browser.pages[0]);
+        assert_eq!((browser.client_sdu, page.len()), (1400, 1400 - 4 - 2), "resumes: {resumes}");
+        assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
+    }
 }
 
 #[test]

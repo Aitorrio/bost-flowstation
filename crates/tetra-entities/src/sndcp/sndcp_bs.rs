@@ -138,7 +138,8 @@ pub struct Sndcp {
     sessions: Sessions,
     web: WebGateway,
     waiting: Vec<Waiting>,
-    /// By ISSI: the largest WSP SDU the station has said it sends to the browser of this MS
+    /// The WSP sessions, by ISSI: the largest WSP SDU the station has said at the Connect that it
+    /// sends to the browser of this MS. A session outlasts the PDP context: the browser resumes it.
     client_sdus: BTreeMap<u32, usize>,
 }
 
@@ -332,13 +333,34 @@ impl Sndcp {
         packet_data::on_npdu_received(addr.ssi, npdu.len());
 
         let endpoint = self.wap_endpoint();
+        let client_max = client_sdu_max(ind);
+        match session_event(&endpoint, &npdu, self.client_sdus.contains_key(&addr.ssi)) {
+            // A browser that goes on with a session the station does not have, as after a restart of
+            // the station or on another cell: it is told so and connects again.
+            Some(SessionEvent::Unknown(datagram)) => {
+                tracing::info!("SNDCP: WSP: no session of {:?}; -> abort (DISCONNECT)", addr);
+                self.send_datagram(queue, ind.into(), ind.advanced_link, nsapi, &datagram);
+                return;
+            }
+            // The link may carry less than it did when the session began
+            Some(SessionEvent::Resumed) => {
+                if let Some(sdu) = self.client_sdus.get_mut(&addr.ssi) {
+                    *sdu = (*sdu).min(client_max as usize);
+                }
+            }
+            Some(SessionEvent::Ended) => {
+                tracing::info!("SNDCP: WSP session of {:?} ended by the browser", addr);
+                self.client_sdus.remove(&addr.ssi);
+                return;
+            }
+            None => {}
+        }
         if let Some(source) = self.page_source(addr.ssi)
             && let Some(request) = web_request(&endpoint, &npdu, ind, nsapi)
         {
             self.handle_web_request(queue, source, request);
             return;
         }
-        let client_max = client_sdu_max(ind);
         if let Some(offered) = connect_offer(&endpoint, &npdu) {
             let agreed = wap_ip::agreed_client_sdu(offered, client_max);
             tracing::info!("SNDCP: WSP session of {:?}: answers of up to {} octets", addr, agreed);
@@ -566,6 +588,35 @@ fn connect_offer(endpoint: &wap_ip::WapEndpoint, npdu: &[u8]) -> Option<u32> {
     }
 }
 
+/// What a request of a browser means for its WSP session
+enum SessionEvent {
+    /// There is no such session: the datagram that tells the browser so
+    Unknown(Vec<u8>),
+    /// The browser goes on with its session after a change of the bearer
+    Resumed,
+    /// The browser has ended its session
+    Ended,
+}
+
+/// WAP-230-WSP clause 7.1.5: the invoke of a method without a session for its peer, and a Resume for
+/// a session that does not exist, is aborted with the reason DISCONNECT. The browser then has no
+/// session any more (client state tables: "Disconnect the session") and has to connect again.
+/// `has_session`: the browser of this MS has connected since the station started.
+fn session_event(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], has_session: bool) -> Option<SessionEvent> {
+    let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
+    let udp = ip::parse_udp(ipv4.payload).ok().filter(|udp| udp.dst_port == endpoint.port)?;
+    let is_ours = |id: Option<u32>| has_session && id == Some(u32::from(wap_ip::WSP_SERVER_SESSION_ID));
+    let tid = match wap_ip::classify(udp.payload) {
+        wap_ip::WapRequest::WtpWspGet { tid, .. } if !has_session => tid,
+        wap_ip::WapRequest::WtpWspResume { tid, session_id, .. } if !is_ours(session_id) => tid,
+        wap_ip::WapRequest::WtpWspResume { .. } => return Some(SessionEvent::Resumed),
+        wap_ip::WapRequest::WtpWspDisconnect { session_id } if is_ours(session_id) => return Some(SessionEvent::Ended),
+        _ => return None,
+    };
+    let abort = wap_ip::wtp_abort(tid, wap_ip::WSP_ABORT_DISCONNECT);
+    Some(SessionEvent::Unknown(wap_ip::build_response_datagram(endpoint, &ipv4, udp.src_port, ipv4.id, &abort)))
+}
+
 /// The request of a browser for a page that is not the status page of the station
 fn web_request(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], ind: &LtpdMleUnitdataInd, nsapi: u64) -> Option<WebRequest> {
     let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
@@ -616,7 +667,9 @@ fn build_wap_response(
             // Raw-UDP path: the rendered page is the UDP payload directly (no WTP/WSP framing).
             wap_status::render_wml2_status(snapshot, wap_status::DEFAULT_WAP_STATUS_MAX_BYTES).ok()?
         }
-        wap_ip::WapRequest::WtpControlNoResponse { .. } | wap_ip::WapRequest::Unsupported { .. } => return None,
+        wap_ip::WapRequest::WtpControlNoResponse { .. }
+        | wap_ip::WapRequest::WtpWspDisconnect { .. }
+        | wap_ip::WapRequest::Unsupported { .. } => return None,
     };
     Some(wap_ip::build_response_datagram(endpoint, &ipv4, udp.src_port, ipv4.id, &udp_payload))
 }
@@ -936,7 +989,6 @@ impl TetraEntityTrait for Sndcp {
                 };
                 tracing::info!("SNDCP: -> SN-DEACTIVATE PDP CONTEXT ACCEPT to {addr:?}: NSAPI={nsapi:?}");
                 self.sessions.deactivate(addr.ssi, nsapi.map(|n| n as u8));
-                self.client_sdus.remove(&addr.ssi);
                 self.send_sndcp_downlink(queue, ind.into(), build_deactivate_accept_sdu(nsapi), None, None);
             }
             _ => {}

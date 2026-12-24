@@ -198,6 +198,8 @@ GET: `[0x04, 0x20, 0x01, content_type, body…]` (Reply, OK, HeadersLen=1, conte
 | WTP_RESULT_LAST_PACKET | 0x12 | =(2<<3)\|0x02 | wap_ip.rs:23 |
 | WTP_TID_RESPONSE_FLAG / VALUE_MASK | 0x8000 / 0x7fff | | wap_ip.rs:24-25 |
 | WSP PDU CONNECT/CONNECT_REPLY/REPLY/RESUME/GET | 0x01/0x02/0x04/0x09/0x40 | GET also 0x50..0x5f | wap_ip.rs:26-30,478 |
+| WSP PDU DISCONNECT | 0x05 | ends the session, not answered | wap_ip.rs |
+| WTP Abort of type USER / WSP reason DISCONNECT | 0x21 / 0xE1 | no session of this MS | wap_ip.rs |
 | WSP_STATUS_OK | 0x20 | | wap_ip.rs:31 |
 | WSP_CT WML / XHTML | 0x88 (0x80\|0x08) / 0xC5 (0x80\|0x45) | content-type short-int | wap_ip.rs:33-36 |
 | WSP cap ids | 0x80,0x81,0x82,0x83,0x85,0x86 | | wap_ip.rs:37-42 |
@@ -298,6 +300,7 @@ Attached for **SN-DATA TRANSMIT RESPONSE** (not the UNITDATA status path), built
 - **Lifetime.** The MS is taken to be on the PDCH from the allocation until it is heard on the MCCH again, an end-of-data release is sent, or 12 s pass without hearing it there (the 10 s READY timer plus margin).
 - **Voice wins.** A circuit opened on the slot ends packet data on it at once, and no MS is sent to a slot that carries a circuit: the allocation is withheld and the MS asks again.
 - **Cell change.** **SN-RECONNECT** (SN type 9) is answered like a transmit request, with an accepting SN-DATA TRANSMIT RESPONSE and this cell's PDCH. Contexts are not tied to a cell, so a session carries on after reselection or handover.
+- **WSP session.** A WSP Get from an MS without a session on this cell, or a Resume for a session the cell does not have (station restarted, MS came from another cell), is answered with a WTP Abort of type USER with the WSP reason DISCONNECT, `21 <tid|0x8000> e1` (WAP-230-WSP clause 7.1.5 and table 35, WAP-224-WTP clause 8.3.4). The browser then connects again and the answer size is agreed anew. The session outlasts the PDP context, so a Resume under a new context is answered OK; WSP Disconnect (0x05) ends it.
 
 ---
 

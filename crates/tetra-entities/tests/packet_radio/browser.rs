@@ -12,6 +12,7 @@ const MAX_REPEATS: u32 = 4;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Connect,
+    Resume,
     Get,
     Done,
 }
@@ -40,6 +41,8 @@ pub struct Browser {
     pub client_sdu: usize,
     /// How often the user has read "Server not responding" and has tried again
     pub failures: u32,
+    /// How often the gateway has told it that its session is gone, and it has connected again
+    pub reconnects: u32,
 }
 
 impl Browser {
@@ -59,6 +62,21 @@ impl Browser {
             kept: Vec::new(),
             client_sdu: 1400,
             failures: 0,
+            reconnects: 0,
+        }
+    }
+
+    /// It has a session from before, as after a restart of the station, and goes on with it
+    pub fn keep_session(&mut self) {
+        if self.step == Step::Connect {
+            self.step = Step::Get;
+        }
+    }
+
+    /// The same, but it resumes the session first, as a radio does under a new PDP context
+    pub fn resume_session(&mut self) {
+        if self.step == Step::Connect {
+            self.step = Step::Resume;
         }
     }
 
@@ -106,6 +124,8 @@ impl Browser {
             // WSP Connect: version 1.0, capabilities Client-SDU and Server-SDU of 327 680 octets, as the
             // radio in the field log names them
             Step::Connect => payload.extend([0x01, 0x10, 0x0a, 0x00, 0x04, 0x80, 0x94, 0x80, 0x00, 0x04, 0x81, 0x94, 0x80, 0x00]),
+            // WSP Resume of session 1 without capabilities, as the radio in the field log sends it
+            Step::Resume => payload.extend([0x09, 0x01, 0x00]),
             _ => {
                 payload.extend([0x40, self.path.len() as u8]);
                 payload.extend(self.path.as_bytes());
@@ -120,6 +140,18 @@ impl Browser {
         assert_eq!((packet.src, packet.dst), (GATEWAY, self.address));
         let udp = ip::parse_udp(packet.payload).expect("a valid UDP datagram");
         assert_eq!((udp.src_port, udp.dst_port), (PORT, 49152));
+        // WTP Abort of the user with the reason DISCONNECT of WSP (WAP-224-WTP table 17, WAP-230-WSP
+        // table 35): the session is gone (client state tables), so the browser connects again. An
+        // Abort is not acknowledged.
+        if let [0x21, high, low, 0xE1] = udp.payload {
+            let tid = u16::from_be_bytes([*high, *low]);
+            assert_ne!(tid & 0x8000, 0, "the responder sets the top bit");
+            if tid & 0x7fff == self.tid && matches!(self.step, Step::Get | Step::Resume) {
+                self.reconnects += 1;
+                self.next(Step::Connect);
+            }
+            return;
+        }
         let [0x12, high, low, wsp @ ..] = udp.payload else {
             panic!("no WTP Result: {:02x?}", udp.payload);
         };
@@ -142,6 +174,8 @@ impl Browser {
                 }
                 self.next(Step::Get);
             }
+            // Reply PDU without headers and body: the session is resumed
+            (Step::Resume, [0x04, 0x20, 0x00]) => self.next(Step::Get),
             (Step::Get, [0x04, 0x20, headers_len, rest @ ..]) => {
                 // A larger one a browser refuses (MRUEXCEEDED, WAP-230-WSP 7.1.5)
                 assert!(wsp.len() <= self.client_sdu, "an SDU of {} octets, {} are agreed", wsp.len(), self.client_sdu);
