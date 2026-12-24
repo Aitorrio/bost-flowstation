@@ -470,6 +470,11 @@ impl Sndcp {
     /// Where the page that the radio `issi` asks for comes from. `None` for the status page of the
     /// station. An address that was typed in on the radio becomes the first page of its own source.
     fn page_source(&self, issi: u32, request: &mut WebRequest) -> Option<Source> {
+        let is_open = self.config.effective_wap_page().open;
+        self.source_of(issi, request).map(|source| source.open_web(is_open))
+    }
+
+    fn source_of(&self, issi: u32, request: &mut WebRequest) -> Option<Source> {
         let page = self.config.effective_wap_page();
         if page.open {
             let gateway = self.config.config().cell.wap_ip.map_or(Ipv4Addr::UNSPECIFIED, |wap| Ipv4Addr::from(wap.address));

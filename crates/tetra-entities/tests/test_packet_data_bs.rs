@@ -746,6 +746,66 @@ fn address_typed_on_the_radio_needs_the_switch_and_stays_out_of_the_network() {
     });
 }
 
+/// A web site whose page links to another web site, as the results of a search do. Returns its address.
+fn web_site_with_results() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 1024];
+            let _ = stream.read(&mut head).unwrap();
+            let body = "<html><body><p>Treffer</p><a href=\"http://192.0.2.7/seite\">Funkseite</a> <a href=\"mehr\">Mehr</a></body></html>";
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    address
+}
+
+/// The results of a search lead to other web sites. A radio follows them only while it may open web
+/// addresses, and never into the network of the station.
+#[test]
+fn link_to_another_web_site_needs_the_switch_and_stays_out_of_the_network() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+            brew: false,
+            custom: true,
+            url: web_site_with_results(),
+            open: false,
+        });
+        cell.radios[0].browser.path = "/".to_string();
+        cell.run_until(10, Cell::all_pages_arrived);
+        let ask = |cell: &mut Cell, address: &str| {
+            cell.radios[0].browser.path = address.to_string();
+            cell.radios[0].browser.open(1);
+            cell.run_until(10, Cell::all_pages_arrived);
+            String::from_utf8_lossy(cell.radios[0].browser.pages.last().unwrap()).to_string()
+        };
+        let switch = |cell: &mut Cell, is_open: bool| {
+            let mut page = cell.test.config.effective_wap_page();
+            page.open = is_open;
+            cell.test.config.state_write().wap_page_override = Some(page);
+        };
+        // Switched off, the link to the other web site is text
+        let page = String::from_utf8_lossy(&cell.radios[0].browser.pages[0]).to_string();
+        assert!(page.contains("Treffer") && page.contains("Funkseite <a href=\"/u/") && page.contains(">Mehr</a>"), "{page}");
+        // Switched on, it is a link. 192.0.2.7 is no address of the internet (RFC 5737), so the station
+        // does not ask there.
+        switch(&mut cell, true);
+        let page = ask(&mut cell, "http://10.0.0.1:9200/");
+        let end = page.find("\">Funkseite</a>").unwrap_or_else(|| panic!("no link: {page}"));
+        let link = format!("http://10.0.0.1:9200{}", page[..end].rsplit('"').next().unwrap());
+        let answer = ask(&mut cell, &link);
+        assert!(answer.contains("Address not allowed") && answer.contains("<a href=\"/\">Home</a>"), "{answer}");
+        // Switched off again, the path of the link leads to the start page
+        switch(&mut cell, false);
+        let page = ask(&mut cell, &link);
+        assert!(page.contains("Treffer") && !page.contains(">Funkseite</a>"), "{page}");
+        assert_eq!(cell.radios[0].browser.failures, 0);
+    });
+}
+
 #[test]
 fn radio_opens_a_web_page_of_the_operator() {
     Warnings::none_in(|| {

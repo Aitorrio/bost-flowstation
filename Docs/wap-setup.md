@@ -70,7 +70,7 @@ custom_url                = "https://example.org/"
 | `brew_page` | bool | `false` | Show the WAP pages of the Brew server, fetched with the login of `[brew]`. Goes before `custom_page`. |
 | `custom_page` | bool | `false` | Show the web page `custom_url` instead of the status page. |
 | `custom_url` | string | `""` | Address of that web page, `http://` or `https://`. |
-| `open_web` | bool | `false` | Radios may open any web page of the internet by an address typed in on the radio (see *Web addresses typed on the radio*). |
+| `open_web` | bool | `false` | Radios may open any web page of the internet by an address typed in on the radio, and links of web pages lead on to other web sites (see *Web addresses typed on the radio*). |
 
 `[cell_info.wap_ip]` is a sub-table of `[cell_info]`: it stands after the plain
 `[cell_info]` keys, and every line down to the next `[section]` belongs to it.
@@ -218,6 +218,12 @@ works at once, without a restart.
   the station loads that page over its own internet connection and passes on
   **text, links and forms**. Links and forms of such a page lead on to any web
   site, and so do redirects.
+- With the switch on, the links and forms of every other web page lead on to
+  other web sites too: those of the page you chose, of a site the Brew server
+  links to, and the results of a search. Such a link is followed like a typed
+  address. A site the Brew server links to may then also redirect to another
+  site. With the switch off such links are shown as text and such redirects are
+  refused, as before.
 - Pictures of such pages are left out, and pages that need scripts do not work.
   Sites made for WAP or for old phones work best.
 - Only public addresses are loaded. Private, loopback and link-local addresses,

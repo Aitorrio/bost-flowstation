@@ -6717,7 +6717,7 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
           <label class="mn-switch" title="Web addresses from the radio on / off" data-i18n-title="pd_open_title"><input type="checkbox" id="pd-open" role="switch" aria-label="Web addresses typed on the radio" data-i18n-aria-label="pd_open" onchange="pdToggleOpen(this)"><span class="mn-slider"></span><span id="pd-open-state">—</span></label>
         </div>
         <div class="card-body">
-          <div class="help-text" data-i18n="pd_open_help">With the switch on, a radio can open any web page of the internet: in its browser, choose the entry for going to an address and type it in. The station loads the page over its own internet connection and passes on text, links and forms. Addresses in your own network stay out of reach. The page chosen above stays the start page. The switch works at once.</div>
+          <div class="help-text" data-i18n="pd_open_help">With the switch on, a radio can open any web page of the internet: in its browser, choose the entry for going to an address and type it in. The station loads the page over its own internet connection and passes on text, links and forms. Links on a web page then lead to other web sites as well, for example the results of a search. Addresses in your own network stay out of reach. The page chosen above stays the start page. The switch works at once.</div>
           <div class="config-msg" id="pd-open-msg" role="status"></div>
         </div>
       </div>
@@ -8808,7 +8808,7 @@ const LANGS={
     pd_page_saved:'Saved. It applies from the next request on.',
     pd_open:'Web addresses typed on the radio',
     pd_open_title:'Web addresses from the radio on / off',
-    pd_open_help:'With the switch on, a radio can open any web page of the internet: in its browser, choose the entry for going to an address and type it in. The station loads the page over its own internet connection and passes on text, links and forms. Addresses in your own network stay out of reach. The page chosen above stays the start page. The switch works at once.',
+    pd_open_help:'With the switch on, a radio can open any web page of the internet: in its browser, choose the entry for going to an address and type it in. The station loads the page over its own internet connection and passes on text, links and forms. Links on a web page then lead to other web sites as well, for example the results of a search. Addresses in your own network stay out of reach. The page chosen above stays the start page. The switch works at once.',
     pd_open_on:'Radios may now open web addresses.',
     pd_open_off:'Radios open only the page chosen above again.',
     pd_service:'WAP gateway',
@@ -10019,7 +10019,7 @@ const LANGS={
     pd_page_saved:'Gespeichert. Gilt ab der nächsten Anfrage.',
     pd_open:'Am Funkgerät eingetippte Webadressen',
     pd_open_title:'Webadressen vom Funkgerät ein / aus',
-    pd_open_help:'Ist der Schalter ein, kann ein Funkgerät jede Webseite im Internet öffnen: im Browser den Punkt zum Aufrufen einer Adresse wählen und sie eintippen. Die Station holt die Seite über ihre eigene Internetverbindung und gibt Text, Links und Formulare weiter. Adressen im eigenen Netz bleiben unerreichbar. Die oben gewählte Seite bleibt die Startseite. Der Schalter gilt sofort.',
+    pd_open_help:'Ist der Schalter ein, kann ein Funkgerät jede Webseite im Internet öffnen: im Browser den Punkt zum Aufrufen einer Adresse wählen und sie eintippen. Die Station holt die Seite über ihre eigene Internetverbindung und gibt Text, Links und Formulare weiter. Links auf einer Webseite führen dann auch zu anderen Webseiten, zum Beispiel die Treffer einer Suche. Adressen im eigenen Netz bleiben unerreichbar. Die oben gewählte Seite bleibt die Startseite. Der Schalter gilt sofort.',
     pd_open_on:'Funkgeräte dürfen jetzt Webadressen öffnen.',
     pd_open_off:'Funkgeräte öffnen wieder nur die oben gewählte Seite.',
     pd_service:'WAP-Gateway',
@@ -10889,7 +10889,7 @@ const LANGS={
     pd_page_saved:'Guardado. Vale desde la próxima petición.',
     pd_open:'Direcciones web escritas en el terminal',
     pd_open_title:'Direcciones web desde el terminal: activar / desactivar',
-    pd_open_help:'Con el interruptor activo, un terminal puede abrir cualquier página web de internet: en su navegador, elija la opción para ir a una dirección y escríbala. La estación carga la página por su propia conexión a internet y entrega texto, enlaces y formularios. Las direcciones de su propia red quedan fuera de alcance. La página elegida arriba sigue siendo la de inicio. El interruptor actúa al momento.',
+    pd_open_help:'Con el interruptor activo, un terminal puede abrir cualquier página web de internet: en su navegador, elija la opción para ir a una dirección y escríbala. La estación carga la página por su propia conexión a internet y entrega texto, enlaces y formularios. Los enlaces de una página web llevan entonces también a otros sitios web, por ejemplo los resultados de una búsqueda. Las direcciones de su propia red quedan fuera de alcance. La página elegida arriba sigue siendo la de inicio. El interruptor actúa al momento.',
     pd_open_on:'Los terminales ya pueden abrir direcciones web.',
     pd_open_off:'Los terminales vuelven a abrir solo la página elegida arriba.',
     pd_service:'Pasarela WAP',
@@ -13186,7 +13186,7 @@ const LANGS={
     "pd_page_saved": "Guardado. Vale a partir do próximo pedido.",
     "pd_open": "Endereços web escritos no terminal",
     "pd_open_title": "Endereços web a partir do terminal: ligar / desligar",
-    "pd_open_help": "Com o interruptor ligado, um terminal pode abrir qualquer página web da internet: no navegador, escolha a opção para ir para um endereço e escreva-o. A estação carrega a página pela sua própria ligação à internet e entrega texto, ligações e formulários. Os endereços da sua própria rede ficam fora de alcance. A página escolhida acima continua a ser a inicial. O interruptor atua de imediato.",
+    "pd_open_help": "Com o interruptor ligado, um terminal pode abrir qualquer página web da internet: no navegador, escolha a opção para ir para um endereço e escreva-o. A estação carrega a página pela sua própria ligação à internet e entrega texto, ligações e formulários. As ligações de uma página web levam então também a outros sítios web, por exemplo os resultados de uma pesquisa. Os endereços da sua própria rede ficam fora de alcance. A página escolhida acima continua a ser a inicial. O interruptor atua de imediato.",
     "pd_open_on": "Os terminais já podem abrir endereços web.",
     "pd_open_off": "Os terminais voltam a abrir apenas a página escolhida acima.",
     "pd_service": "Gateway WAP",
@@ -15165,7 +15165,7 @@ const LANGS={
     "pd_page_saved": "Enregistré. Valable dès la prochaine requête.",
     "pd_open": "Adresses web saisies sur le terminal",
     "pd_open_title": "Adresses web depuis le terminal : activer / désactiver",
-    "pd_open_help": "Avec l’interrupteur activé, un terminal peut ouvrir n’importe quelle page web d’internet : dans son navigateur, choisissez l’entrée pour aller à une adresse et saisissez-la. La station charge la page par sa propre connexion internet et transmet le texte, les liens et les formulaires. Les adresses de votre propre réseau restent hors d’atteinte. La page choisie ci-dessus reste la page d’accueil. L’interrupteur agit tout de suite.",
+    "pd_open_help": "Avec l’interrupteur activé, un terminal peut ouvrir n’importe quelle page web d’internet : dans son navigateur, choisissez l’entrée pour aller à une adresse et saisissez-la. La station charge la page par sa propre connexion internet et transmet le texte, les liens et les formulaires. Les liens d’une page web mènent alors aussi vers d’autres sites web, par exemple les résultats d’une recherche. Les adresses de votre propre réseau restent hors d’atteinte. La page choisie ci-dessus reste la page d’accueil. L’interrupteur agit tout de suite.",
     "pd_open_on": "Les terminaux peuvent maintenant ouvrir des adresses web.",
     "pd_open_off": "Les terminaux n’ouvrent à nouveau que la page choisie ci-dessus.",
     "pd_service": "Passerelle WAP",

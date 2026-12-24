@@ -427,7 +427,7 @@ voice_service = true
 # brew_page                 = false       # show the WAP pages of the Brew server, fetched with the login of [brew] (default: false)
 # custom_page               = false       # show the web page below instead of the station's status page (default: false)
 # custom_url                = "https://example.org/"  # the station loads it and passes on text and links (http or https)
-# open_web                  = false       # radios may open any web address of the internet that is typed in on the radio (default: false)
+# open_web                  = false       # radios may open any web address of the internet that is typed in on the radio, and links of web pages lead on to other web sites (default: false)
 ###############################################################################
 
 ###############################################################################

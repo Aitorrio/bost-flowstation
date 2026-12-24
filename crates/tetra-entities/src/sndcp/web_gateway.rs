@@ -104,6 +104,8 @@ pub struct Source {
     login: Option<Login>,
     /// An address that was typed in on the radio, and what it leads to
     typed: bool,
+    /// The radios may open any web site of the internet, so a link may lead to another one
+    open: bool,
 }
 
 impl Source {
@@ -113,6 +115,7 @@ impl Source {
             start,
             login: None,
             typed: false,
+            open: false,
         }
     }
 
@@ -123,7 +126,15 @@ impl Source {
             start,
             login: None,
             typed: true,
+            open: true,
         }
+    }
+
+    /// With the switch for web addresses on, a link of a web page may lead to another web site of the
+    /// internet, and so may a redirect. Never into the network of the station.
+    pub fn open_web(mut self, is_open: bool) -> Source {
+        self.open = is_open || self.typed;
+        self
     }
 
     /// The pages of the Brew server for the radio `issi`. `None` without a login there.
@@ -139,6 +150,7 @@ impl Source {
                 issi,
             }),
             typed: false,
+            open: false,
         })
     }
 
@@ -420,7 +432,7 @@ impl WebGateway {
             let (site, url, sent) = (target.site.clone(), target.key.url.clone(), target.key.sent.clone());
             // The operator of the station has chosen the address of the web page. A link comes from
             // whoever writes the pages of the Brew server, a typed address from whoever holds the radio.
-            let (is_linked, is_typed) = (source.login.is_some() || source.typed, source.typed);
+            let (is_linked, any_site) = (source.login.is_some() || source.typed, source.open);
             let is_allowed = self.allowed();
             // A browser of WAP 1 takes none of what the server builds for a radio, and no pictures
             let picture = if markup == Markup::Xhtml { room.picture } else { 0 };
@@ -429,7 +441,7 @@ impl WebGateway {
                 let sent = sent.as_deref();
                 let _ = tx.send(match login {
                     Some(login) => load_brew_page(&url, sent, &login, room, picture),
-                    None if is_linked => load_linked(&site, url, sent, is_typed, is_allowed),
+                    None if is_linked => load_linked(&site, url, sent, any_site, is_allowed),
                     None => load(&site, &url, sent),
                 });
             });
@@ -532,7 +544,7 @@ impl WebGateway {
         };
         let links = &mut self.links;
         let (start, site) = (&source.start, &target.site);
-        let is_typed = source.typed;
+        let (is_typed, is_open) = (source.typed, source.open);
         let is_brew_page = target.key.issi.is_some();
         // A page of the Brew server tells the browser not to keep it, which comes out of the same
         // answer. So does the answer to a form.
@@ -550,8 +562,13 @@ impl WebGateway {
             } else if is_brew_page || is_typed {
                 // A web site of its own
                 matches!(url.scheme(), "http" | "https").then(|| links.path(url, url, source))
+            } else if same_site(site, url) {
+                Some(links.path(url, site, source))
             } else {
-                same_site(site, url).then(|| links.path(url, site, source))
+                // With the switch for web addresses on, a link to another web site is followed like an
+                // address that was typed in: the switch decides at the time the radio asks for it
+                let is_web = matches!(url.scheme(), "http" | "https");
+                (is_open && is_web).then(|| links.path(url, url, &Source::typed(url.clone())))
             }
         };
         // A page that the Brew server has built for the radio goes out with its own markup, if it fits.
@@ -1640,6 +1657,81 @@ mod tests {
             panic!("not followed");
         };
         assert!(matches!(error, LoadError::OtherSite(_)), "{error}");
+    }
+
+    /// The results of a search lead to other web sites. With the switch for web addresses on a radio
+    /// follows them, as it follows an address that was typed in.
+    #[test]
+    fn links_to_other_web_sites_follow_the_switch_for_web_addresses() {
+        let (other, other_requests) = serve(|_| html("<p>Other site</p>"));
+        let to_other = other.to_string();
+        let (search, _) = serve(move |path| match path {
+            "/" => html(&format!("<p>Results</p><a href=\"{to_other}\">Hit</a> <a href=/next>Next</a> <a href=\"ftp://files.example/\">Files</a>")),
+            _ => html("<p>Next results</p>"),
+        });
+        let mut web = trusting();
+        let (closed, open) = (Source::web(search.clone()), Source::web(search.clone()).open_web(true));
+        // Switched off, a link to another web site is text
+        let page = get_from(&mut web, &closed, "/");
+        assert!(page.contains("Hit <a href=\"/u/") && !page.contains(">Hit</a>"), "{page}");
+        assert_eq!(web.typed_start(&link(&page, "Next")), None);
+        // Switched on it is a link, if it leads to a web site
+        let page = get_from(&mut web, &open, "/");
+        let hit = link(&page, "Hit");
+        assert!(page.contains(">Next</a>") && !page.contains(">Files</a>"), "{page}");
+        // The station follows it like an address that was typed in on the radio
+        assert_eq!((web.typed_start(&hit), web.typed_start(&link(&page, "Next"))), (Some(other.clone()), None));
+        let arrived = get_from(&mut web, &Source::typed(other.clone()), &hit);
+        assert!(arrived.contains("Other site") && arrived.contains("<a href=\"/\">Home</a>"), "{arrived}");
+        assert!(get_from(&mut web, &open, &link(&page, "Next")).contains("Next results"));
+        // Switched off again the station does not take it as typed, and its path leads to the start
+        let again = get_from(&mut web, &closed, &hit);
+        assert!(again.contains("Results") && !again.contains("Other site"), "{again}");
+        assert_eq!(other_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn link_to_another_web_site_does_not_lead_into_the_network_of_the_station() {
+        let (private, requests) = serve(|_| html("Private"));
+        let to_private = private.to_string();
+        let (site, _) = serve(move |_| html(&format!("<p>Start</p><a href=\"{to_private}\">Router</a>")));
+        let mut web = WebGateway::default();
+        let page = get_from(&mut web, &Source::web(site).open_web(true), "/");
+        let answer = get_from(&mut web, &Source::typed(private), &link(&page, "Router"));
+        assert!(answer.contains("Address not allowed") && answer.contains("<a href=\"/\">Home</a>"), "{answer}");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// A Brew server whose menu links to the web site `to`
+    fn brew_server_with_link(to: &Url) -> Url {
+        let menu = format!("Menu<br><a href=\"{to}\">Web</a>").into_bytes();
+        let (server, _) = serve_heads(move |head| {
+            if !head.to_ascii_lowercase().contains("authorization: ") {
+                return ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n1\", qop=\"auth\"".to_string(), Vec::new());
+            }
+            ("200 OK\r\nContent-Type: text/html".to_string(), menu.clone())
+        });
+        server
+    }
+
+    /// A web site that the Brew server links to stays on its own site. With the switch for web addresses
+    /// on it may send the radio on to another one.
+    #[test]
+    fn web_site_sends_the_radio_on_to_another_one_with_the_switch_for_web_addresses() {
+        let (target, _) = serve(|_| html("Arrived"));
+        let to = target.to_string();
+        let (site, _) = serve(move |_| (format!("302 Found\r\nLocation: {to}"), Vec::new()));
+        let server = brew_server_with_link(&site);
+        let mut web = trusting();
+        let closed = brew_source(&server, 2320972);
+        let menu = get_from(&mut web, &closed, "/");
+        let page = get_from(&mut web, &closed, &link(&menu, "Web"));
+        assert!(page.contains("Redirect to") && !page.contains("Arrived"), "{page}");
+        let mut web = trusting();
+        let open = brew_source(&server, 2320972).open_web(true);
+        let menu = get_from(&mut web, &open, "/");
+        let page = get_from(&mut web, &open, &link(&menu, "Web"));
+        assert!(page.contains("Arrived"), "{page}");
     }
 
     #[test]
