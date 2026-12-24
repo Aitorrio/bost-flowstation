@@ -75,6 +75,14 @@ impl Sessions {
         }
     }
 
+    /// Whether another PDP context has this address: one of another MS, or another one of this MS
+    /// (clause 28.3.3.0)
+    pub fn in_use(&self, ipv4: [u8; 4], issi: u32, nsapi: u8) -> bool {
+        self.by_issi
+            .iter()
+            .any(|(&other, session)| session.contexts.iter().any(|(&n, &address)| address == ipv4 && (other, n) != (issi, nsapi)))
+    }
+
     /// Deactivation of one PDP context, or of all with `None`
     pub fn deactivate(&mut self, issi: u32, nsapi: Option<u8>) {
         if let Some(session) = self.by_issi.get_mut(&issi) {
@@ -291,6 +299,18 @@ mod tests {
 
     fn addr() -> TetraAddress {
         TetraAddress::issi(ISSI)
+    }
+
+    #[test]
+    fn address_is_in_use_while_another_context_has_it() {
+        let mut cell = Cell::with_context();
+        let issi = addr().ssi;
+        assert!(!cell.sessions.in_use(IP, issi, 1), "it is the address of this context");
+        assert!(cell.sessions.in_use(IP, issi, 2));
+        assert!(cell.sessions.in_use(IP, issi + 1, 1));
+        assert!(!cell.sessions.in_use([10, 0, 0, 2], issi + 1, 1));
+        cell.sessions.deactivate(issi, Some(1));
+        assert!(!cell.sessions.in_use(IP, issi + 1, 1));
     }
 
     #[test]

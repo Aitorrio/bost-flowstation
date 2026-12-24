@@ -102,6 +102,8 @@ enum Sndcp {
     Idle,
     /// Waits for the SN-ACTIVATE PDP CONTEXT ACCEPT
     Activating,
+    /// The station has rejected the PDP context, and the radio has told its user
+    Refused,
     Standby,
     /// Waits for the SN-DATA TRANSMIT RESPONSE
     Requesting,
@@ -130,6 +132,10 @@ pub struct Radio {
     pub times_lost: u32,
     /// How often the station had no channel for it
     pub rejections: u32,
+    /// The address it asks for; without one the station chooses
+    static_address: Option<[u8; 4]>,
+    /// Why the station has rejected its PDP context (activation reject cause)
+    pub refused: Option<u8>,
     /// Frames for which the radio neither listens nor sends
     away: u32,
 }
@@ -158,8 +164,16 @@ impl Radio {
             times_on_channel: 0,
             times_lost: 0,
             rejections: 0,
+            static_address: None,
+            refused: None,
             away: 0,
         }
+    }
+
+    /// It is set up with an address of its own, as with the CPS
+    pub fn with_address(mut self, address: [u8; 4]) -> Self {
+        self.static_address = Some(address);
+        self
     }
 
     /// Its user opens the browser after so many frames
@@ -227,8 +241,20 @@ impl Radio {
     /// SN-PDUs of the station (clause 28.4.4)
     fn sn_pdu(&mut self, at: TdmaTime, pdu: &str) {
         match &pdu[..4] {
-            // SN-ACTIVATE PDP CONTEXT ACCEPT
-            "0000" if self.sndcp == Sndcp::Activating => self.sndcp = Sndcp::Standby,
+            // SN-ACTIVATE PDP CONTEXT ACCEPT (table 28.23): NSAPI, PDU priority max, three timers, type
+            // identifier in accept (IPv4 static or dynamic), then the address
+            "0000" if self.sndcp == Sndcp::Activating => {
+                assert_eq!(&pdu[4..8], NSAPI);
+                assert_eq!(&pdu[23..26], if self.static_address.is_some() { "001" } else { "010" });
+                self.browser.address = to_bytes(&pdu[26..58]).try_into().unwrap();
+                self.sndcp = Sndcp::Standby;
+            }
+            // SN-ACTIVATE PDP CONTEXT REJECT (table 28.25): NSAPI, activation reject cause
+            "0011" if self.sndcp == Sndcp::Activating => {
+                assert_eq!(&pdu[4..8], NSAPI);
+                self.refused = Some(u8::from_str_radix(&pdu[8..16], 2).unwrap());
+                self.sndcp = Sndcp::Refused;
+            }
             // SN-DATA TRANSMIT RESPONSE: NSAPI, accepted or rejected, and in the second case why
             "0111" => {
                 assert_eq!(&pdu[4..8], NSAPI);
@@ -292,7 +318,7 @@ impl Radio {
         let waited = now.diff(self.since);
         match self.sndcp {
             Sndcp::Idle => {
-                self.basic.send(&activate_demand());
+                self.basic.send(&activate_demand(self.static_address));
                 self.sndcp = Sndcp::Activating;
                 self.since = now;
             }
@@ -304,7 +330,7 @@ impl Radio {
             }
             _ => {}
         }
-        if !matches!(self.sndcp, Sndcp::Idle | Sndcp::Activating) {
+        if !matches!(self.sndcp, Sndcp::Idle | Sndcp::Activating | Sndcp::Refused) {
             self.packet_data(now);
         }
         self.basic.frame(&mut self.mac);
@@ -345,10 +371,14 @@ impl Radio {
     }
 }
 
-/// SN-ACTIVATE PDP CONTEXT DEMAND for a dynamic IPv4 address, as long as that of a radio that logs in
-/// with CHAP. What follows the first three elements is not looked at.
-fn activate_demand() -> String {
-    let start = format!("{MLE_SNDCP}00000001{NSAPI}001");
+/// SN-ACTIVATE PDP CONTEXT DEMAND for the given IPv4 address or, without one, for a dynamic address,
+/// as long as that of a radio that logs in with CHAP. What follows the address is not looked at.
+fn activate_demand(static_address: Option<[u8; 4]>) -> String {
+    let address = match static_address {
+        Some(address) => format!("000{}", to_bits(&address)),
+        None => "001".to_string(),
+    };
+    let start = format!("{MLE_SNDCP}00000001{NSAPI}{address}");
     let rest: String = (0..427).map(|i| if i % 3 == 0 { '1' } else { '0' }).collect();
     start + &rest
 }

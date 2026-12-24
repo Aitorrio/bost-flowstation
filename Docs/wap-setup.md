@@ -88,6 +88,25 @@ http://10.0.0.1:9200/
 Use the same `address` and `port` you set above. The status page is served at
 `/` (and `/status.wml`); the browser follows the links from there.
 
+## Addresses of the radios
+
+A radio gets its IP address with its PDP context:
+
+- **Dynamic** (the radio leaves the address to the station): every radio gets an
+  address of its own, its ISSI as the three octets behind the 10 in
+  `10.0.0.0/8`, e.g. `10.31.110.225` for ISSI 2060001. It is the same on every
+  cell and station and after a restart.
+- **Static** (an address in the programming of the radio): the radio gets the
+  address it asks for. If another PDP context on the cell already has it, the
+  station rejects the request with "Static address in use" (TS 100 392-2
+  clause 28.3.3.0, table 28.46). What the radio shows then depends on the radio.
+
+A radio has one dynamic address: a second PDP context with a dynamic address is
+rejected with "Dynamic address pool empty", and so is a radio whose address
+another radio has taken as a static one, or whose address is that of the
+gateway (with `10.0.0.1` that is ISSI 1 only). Static addresses are compared
+within a cell, not between the cells of a station.
+
 ## A web page of your choice
 
 On the dashboard page **WAP/Packet data** choose **Custom URL**, enter the
@@ -130,9 +149,9 @@ server's dashboard under Integrations, **WAP**, with rights per ISSI.
   radio not to keep them, and loads a page again once the radio has gone on to
   another one. Until then it keeps a page for 30 seconds, for its further parts.
   Pictures are kept by the station and by the browser.
-- A server that offers the looks **Colours and number keys** or **Symbols** (its
-  page WAP, Settings; brew-server 2.0.15 or newer) builds
-  pages with a title band, lines, number keys and small symbols. The station
+- A server with the look **Colours and number keys** (its page WAP, Settings;
+  brew-server 2.0.15 or newer) builds pages with a title band, lines and number
+  keys; with the look **Text only** the pages are as before. The station
   tells it how much fits into one answer and passes such a page on as it is. The
   answer has up to 1400 octets where the advanced link and the browser of the
   radio take them (TS 100 392-2 clause 28.4.2, WAP-230-WSP 8.3.3), 545 octets as
@@ -174,6 +193,11 @@ error; read the message on the dashboard Config page.)
 **The radio can't reach the page**
 Confirm the browser homepage host/port exactly match `address`/`port`, and that
 the radio has an active packet-data (PDP) context.
+
+**Only one of two radios gets packet data**
+Both are programmed with the same fixed IP address. The station gives an
+address to one PDP context only and rejects the second radio. Give each radio
+its own address, or let the station choose (dynamic address).
 
 **The page loads only sometimes, or stops when a call starts**
 Packet data uses timeslot 4 of the main carrier while a radio is browsing, and

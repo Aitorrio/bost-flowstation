@@ -3,7 +3,6 @@
 use tetra_core::TdmaTime;
 use tetra_entities::sndcp::ip;
 
-const RADIO: [u8; 4] = [192, 168, 1, 180];
 const GATEWAY: [u8; 4] = [10, 0, 0, 1];
 const PORT: u16 = 9200;
 /// A request without an answer is repeated after about 10 seconds, and given up after some repeats
@@ -19,6 +18,8 @@ enum Step {
 
 pub struct Browser {
     step: Step,
+    /// The address the station has given the radio with its PDP context
+    pub address: [u8; 4],
     /// WTP transaction
     tid: u16,
     ip_id: u16,
@@ -45,6 +46,7 @@ impl Browser {
     pub fn new(pages_wanted: usize) -> Self {
         Browser {
             step: if pages_wanted > 0 { Step::Connect } else { Step::Done },
+            address: [0; 4],
             tid: 0x13cc,
             ip_id: 1,
             asked: None,
@@ -79,7 +81,7 @@ impl Browser {
 
     fn datagram(&mut self, payload: &[u8]) -> Vec<u8> {
         self.ip_id = self.ip_id.wrapping_add(1);
-        ip::build_ipv4_udp(RADIO, GATEWAY, 49152, PORT, self.ip_id, 32, payload)
+        ip::build_ipv4_udp(self.address, GATEWAY, 49152, PORT, self.ip_id, 32, payload)
     }
 
     /// The next datagram to send
@@ -115,7 +117,7 @@ impl Browser {
     /// An IP datagram from the station
     pub fn receive(&mut self, datagram: &[u8]) {
         let packet = ip::parse_ipv4(datagram).expect("a valid IPv4 packet");
-        assert_eq!((packet.src, packet.dst), (GATEWAY, RADIO));
+        assert_eq!((packet.src, packet.dst), (GATEWAY, self.address));
         let udp = ip::parse_udp(packet.payload).expect("a valid UDP datagram");
         assert_eq!((udp.src_port, udp.dst_port), (PORT, 49152));
         let [0x12, high, low, wsp @ ..] = udp.payload else {

@@ -14,7 +14,8 @@ use tetra_saps::tla::{TlaTlCancelReqAl, TlaTlDataReqAl, TlaTlDataReqBl};
 use tetra_saps::{SapMsg, SapMsgInner};
 
 // TETRA packet data (SNDCP). Air interface: ETSI EN 300 392-2 clause 28; PDU contents tables 28.23
-// (SN-ACTIVATE PDP CONTEXT ACCEPT) and 28.24 (SN-ACTIVATE PDP CONTEXT DEMAND).
+// (SN-ACTIVATE PDP CONTEXT ACCEPT), 28.24 (SN-ACTIVATE PDP CONTEXT DEMAND) and 28.25
+// (SN-ACTIVATE PDP CONTEXT REJECT).
 
 /// MLE protocol discriminator value for SNDCP (3 bits, 0b100). The MS's MLE routes the downlink SDU
 /// to its SNDCP entity, mirroring the uplink (mle_bs.rs).
@@ -24,6 +25,7 @@ const SN_PDU_ACTIVATE_PDP_CONTEXT: u64 = 0x0;
 // Remaining SN-PDU types handled by the WAP data path (clause 28.4.5, "SN PDU type").
 const SN_PDU_DEACTIVATE_ACCEPT: u8 = 1;
 const SN_PDU_DEACTIVATE_DEMAND: u8 = 2;
+const SN_PDU_ACTIVATE_PDP_CONTEXT_REJECT: u64 = 3;
 const SN_PDU_UNITDATA: u8 = 4;
 const SN_PDU_DATA: u8 = 5;
 const SN_PDU_DATA_TRANSMIT_REQUEST: u8 = 6;
@@ -66,9 +68,17 @@ const MTU_OCTETS: usize = 1500;
 /// In front of the N-PDU in the TL-SDU of an SN-DATA PDU: MLE protocol discriminator and SN-DATA
 /// header, 19 bits
 const SN_DATA_HEADER_OCTETS: usize = 3;
-/// Address handed to a MS that requested a dynamic IPv4 (ATID != 0). Static requests get the address
-/// the MS asked for, echoed back.
-const POOL_IPV4: u64 = 0xC0A8_01B4; // 192.168.1.180
+// Activation reject causes (clause 28.4.5.3, table 28.46).
+const REJECT_DYNAMIC_ADDRESS_POOL_EMPTY: u64 = 7;
+const REJECT_STATIC_ADDRESS_IN_USE: u64 = 9;
+
+/// The address of an MS that requests a dynamic IPv4 address (ATID != 0): its SSI, 24 bits, in
+/// 10.0.0.0/8. So every MS has an address of its own, the same on every cell and station and after a
+/// restart, and no pool has to be kept. A static request gets the address the MS asks for.
+fn dynamic_ipv4(ssi: u32) -> [u8; 4] {
+    let ssi = ssi.to_be_bytes();
+    [10, ssi[1], ssi[2], ssi[3]]
+}
 
 // CHAP authentication carried in the Protocol configuration options (PCO) type-3 element.
 // Motorola/Dimetra radios run PPP CHAP (RFC 1994) inside PDP context activation: the DEMAND's PCO
@@ -150,22 +160,44 @@ impl Sndcp {
     }
 
     /// Reply to an SN-ACTIVATE PDP CONTEXT DEMAND with a spec-conformant SN-ACTIVATE PDP CONTEXT
-    /// ACCEPT (table 28.23): echo the requested NSAPI and grant the IPv4 the MS asked for (or one
-    /// from the pool for a dynamic request), with mandatory timers/MTU and no optional elements.
-    /// `demand` is the SNDCP PDU bit-string (after the 3-bit MLE discriminator).
+    /// ACCEPT (table 28.23): echo the requested NSAPI and grant the IPv4 the MS asked for (or its own
+    /// for a dynamic request), with mandatory timers/MTU and no optional elements. An address that
+    /// another PDP context has is not accepted (clause 28.3.3.0): then the answer is an
+    /// SN-ACTIVATE PDP CONTEXT REJECT. `demand` is the SNDCP PDU bit-string (after the 3-bit MLE
+    /// discriminator).
     fn send_pdp_accept(&mut self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, demand: &str) {
         // Decode the DEMAND mandatory header (table 28.24): type(4) version(4) NSAPI(4) ATID(3)
         // [IPv4(32) when ATID==0].
         let bits = |off: usize, n: usize| -> Option<u64> { demand.get(off..off + n).and_then(|s| u64::from_str_radix(s, 2).ok()) };
         let nsapi = bits(8, 4).unwrap_or(1);
         let atid = bits(12, 3).unwrap_or(0);
-        let (tia, ipv4) = if atid == 0 {
+        let ssi = ind.received_tetra_address.ssi;
+        let own = u64::from(u32::from_be_bytes(dynamic_ipv4(ssi)));
+        let (tia, ipv4, taken) = if atid == 0 {
             // Static: the MS asked for a specific IPv4 (bits 15..47) — grant it.
-            (TIA_IPV4_STATIC, bits(15, 32).unwrap_or(POOL_IPV4))
+            (TIA_IPV4_STATIC, bits(15, 32).unwrap_or(own), REJECT_STATIC_ADDRESS_IN_USE)
         } else {
-            // Dynamic (or other): assign one from the pool.
-            (TIA_IPV4_DYNAMIC, POOL_IPV4)
+            // Dynamic (or other): the address of this MS.
+            (TIA_IPV4_DYNAMIC, own, REJECT_DYNAMIC_ADDRESS_POOL_EMPTY)
         };
+        let address = (ipv4 as u32).to_be_bytes();
+        // Clause 28.3.3.0: a request that names an address which another PDP context has is not
+        // accepted. An MS that leaves the choice to the station has this one address, and the address
+        // of the gateway is none for an MS: if it is taken, there is none for it (table 28.46).
+        if self.sessions.in_use(address, ssi, nsapi as u8) || (atid != 0 && address == self.wap_endpoint().address) {
+            tracing::info!(
+                "SNDCP: -> SN-ACTIVATE PDP CONTEXT REJECT to {:?}: NSAPI={} cause={} ({}.{}.{}.{} is in use)",
+                ind.received_tetra_address,
+                nsapi,
+                taken,
+                address[0],
+                address[1],
+                address[2],
+                address[3],
+            );
+            self.send_sndcp_downlink(queue, ind.into(), build_activate_reject_sdu(nsapi, taken), None, None);
+            return;
+        }
 
         // Build the ACCEPT (table 28.23), prefixed with the 3-bit MLE SNDCP discriminator.
         let mut sdu = BitBuffer::new_autoexpand(16);
@@ -658,6 +690,20 @@ fn build_end_of_data_sdu() -> BitBuffer {
     sdu
 }
 
+/// SN-ACTIVATE PDP CONTEXT REJECT (clause 28.4.4.3, table 28.25), prefixed with the 3-bit MLE SNDCP
+/// discriminator: SN PDU type (4), NSAPI (4), Activation reject cause (8, table 28.46), then the
+/// O-bit = 0 (no protocol configuration options).
+fn build_activate_reject_sdu(nsapi: u64, cause: u64) -> BitBuffer {
+    let mut sdu = BitBuffer::new_autoexpand(20);
+    sdu.write_bits(MLE_DISCRIMINATOR_SNDCP, 3);
+    sdu.write_bits(SN_PDU_ACTIVATE_PDP_CONTEXT_REJECT, 4);
+    sdu.write_bits(nsapi & 0xF, 4);
+    sdu.write_bits(cause, 8);
+    sdu.write_bits(0, 1); // O-bit: no optional elements
+    sdu.seek(0);
+    sdu
+}
+
 /// SN-DEACTIVATE PDP CONTEXT ACCEPT (clause 28.4.4.8, table 28.33), prefixed with the 3-bit MLE SNDCP
 /// discriminator: SN PDU type (4), Deactivation type (8; table 28.68: 0 = all NSAPIs, 1 = the one
 /// given), the NSAPI (4) in the second case, then the O-bit = 0.
@@ -1046,6 +1092,24 @@ mod tests {
         assert_eq!(bits.len(), 19 + 16, "no O-bit after the N-PDU");
         let sdu = build_downlink_data_sdu(SN_PDU_DATA, 2, &[0x45, 0x00]);
         assert_eq!(&sdu.dump_bin_unformatted()[3..7], "0101", "SN-PDU type = 5 (DATA)");
+    }
+
+    /// Table 28.25: type 3, NSAPI, activation reject cause of 8 bits (table 28.46), O-bit 0.
+    #[test]
+    fn activation_reject_names_the_nsapi_and_the_cause() {
+        assert_eq!(build_activate_reject_sdu(1, REJECT_STATIC_ADDRESS_IN_USE).dump_bin_unformatted(), "100".to_string() + "0011" + "0001" + "00001001" + "0");
+        assert_eq!(build_activate_reject_sdu(2, REJECT_DYNAMIC_ADDRESS_POOL_EMPTY).dump_bin_unformatted(), "100".to_string() + "0011" + "0010" + "00000111" + "0");
+    }
+
+    /// Every SSI has its own address in 10.0.0.0/8.
+    #[test]
+    fn dynamic_address_is_the_ssi_of_the_ms() {
+        assert_eq!(dynamic_ipv4(2320972), [10, 35, 106, 76]);
+        assert_eq!(dynamic_ipv4(2320973), [10, 35, 106, 77]);
+        assert_eq!(dynamic_ipv4(1), [10, 0, 0, 1]);
+        assert_eq!(dynamic_ipv4(0xFF_FFFE), [10, 255, 255, 254]);
+        let addresses: std::collections::BTreeSet<_> = (0..70_000).map(dynamic_ipv4).collect();
+        assert_eq!(addresses.len(), 70_000);
     }
 
     /// Table 28.33: type 1, deactivation type of 8 bits, the NSAPI only if one was given, O-bit 0.

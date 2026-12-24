@@ -219,7 +219,7 @@ GET: `[0x04, 0x20, 0x01, content_type, body…]` (Reply, OK, HeadersLen=1, conte
 | WAP_IP_MVP_NONFRAG_MAC_CAPACITY_BITS | 124 | | ltpd_pipeline.rs:26 |
 | **Config WAP defaults** | addr [10,0,0,1], port 9200, ttl 32, pool 10.0.0.2..254, max_req 1024 | | sec_cell.rs:31-37 |
 | SDS text PID default | 0xDC (220) | Motorola/Openwave home-screen | sec_cell.rs:30 |
-| **FlowStation-only** (CHAP path) | MLE_DISCRIMINATOR_SNDCP=0b100; POOL_IPV4=0xC0A801B4 (192.168.1.180); PCO_TYPE34_ID=1; PPP_PROTO_CHAP=0xC223; PPP_CONFIG_PROTOCOL_PPP=0; CHAP_CODE_SUCCESS=3; PCO_CHAP_SUCCESS_BITS=60 | no nexus equivalent | sndcp_bs.rs:14,28,34-40 |
+| **FlowStation-only** (CHAP path) | MLE_DISCRIMINATOR_SNDCP=0b100; dynamic address = SSI in 10.0.0.0/8 (`dynamic_ipv4`); PCO_TYPE34_ID=1; PPP_PROTO_CHAP=0xC223; PPP_CONFIG_PROTOCOL_PPP=0; CHAP_CODE_SUCCESS=3; PCO_CHAP_SUCCESS_BITS=60 | no nexus equivalent | sndcp_bs.rs:14,28,34-40 |
 
 > **Timer-code → seconds note:** nexus stores raw 4-bit codes and validates **range only**; it never maps to seconds. FlowStation's comments "ready 8=10s, standby 5=10min, response-wait 8=10s" (`sndcp_bs.rs:20-22`) are FlowStation annotations, **not** verifiable from nexus and **not** part of the wire contract — only the code values and ranges are.
 
@@ -398,7 +398,7 @@ FlowStation `sndcp_bs.rs send_pdp_accept` (`L56-136`) vs nexus `pdp.rs encode_ac
 | 6 | PDU priority max | **4** (`:19`) | test uses 4 (`pdp.rs:597`) | **Equivalent.** Both ∈ 0..7. |
 | 7 | PCOMP negotiation | **0** (`:83`) | **0** | **Equivalent.** |
 | 8 | NSAPI | echoed from DEMAND | echoed | **Equivalent.** |
-| 9 | Dynamic-IP pool | hardcoded **192.168.1.180** (`POOL_IPV4`, `:28,69`) | config-driven pool **10.0.0.2..254** (`sec_cell.rs:34-36`); test assigns 10.0.0.2 | **nexus is more correct.** Both produce a valid 32-bit IPv4 in the ACCEPT (wire-valid), but FlowStation's `192.168.1.180` is a single hardcoded address with no pool/lease management → collisions with >1 simultaneous MS. **Action:** replace with a config-driven pool. Not a framing bug; an addressing-policy defect. |
+| 9 | Dynamic-IP pool | the SSI of the MS in **10.0.0.0/8** (`dynamic_ipv4`), one address per MS without a lease table; SN-ACTIVATE PDP CONTEXT REJECT when the address is in use (clause 28.3.3.0, table 28.46 causes 7 and 9) | config-driven pool **10.0.0.2..254** (`sec_cell.rs:34-36`); test assigns 10.0.0.2 | **Different policy, both wire-valid.** Earlier FlowStation gave every MS the single address `192.168.1.180`. |
 | 10 | Static IP | echoes MS request bits 15..47 (`:64-66`) | echoes requested static IPv4 | **Equivalent.** |
 | 11 | O-bit / optional elements | writes O-bit=0 **unless CHAP present**, then writes a PCO section (`:90-97`) | **always** O-bit=0; rejects any optional element on decode (`pdp.rs:381-397`) | **See #12 — this is the key divergence.** |
 | 12 | **CHAP-Success PCO** | **present** (`find_chap_response_id` + `chap_success_optional_section`, `:144-192`) | **absent** — nexus has no PCO/CHAP support at all | **FlowStation is correct *for Motorola Dimetra terminals*.** See below. |
@@ -419,7 +419,7 @@ Motorola/Dimetra MS (incl. MXP600) run **PPP CHAP (RFC 1994) inside PDP-context 
 1. **BitBuffer MSB-first engine** → reuse `tetra_core::BitBuffer` (`write_bits`/`read_bits`/`peek_bits`). **VERIFY** round-trip `0xAB,0xCD ⇒ [0xAB,0xCD]`. **REUSE.**
 2. **MLE 3-bit discriminator strip/prepend** → `mle_bs.rs` routing + SNDCP rebase. **CRITICAL:** ensure cursor-advance (drop 3 *bits*, rebase `from_bitbuffer_pos`), never `raw[3..]` byte-slice in a BitBuffer-native path. Current stub's string-domain `raw.get(3..)` is correct only because chars=bits. **VERIFY/REWRITE** when moving off the string domain.
 3. **SN PDU type codes + NSAPI/PCOMP/timer/MTU validation tables** (§3) → new `pdp.rs`/`unitdata.rs`/`transfer.rs` codecs in FlowStation `sndcp/`. **REWRITE** (FlowStation currently only string-slices the DEMAND header; needs full encode/decode for round-trip parity).
-4. **SN-ACTIVATE PDP CONTEXT ACCEPT encoder** → `sndcp_bs.rs send_pdp_accept`. Framing already matches nexus (§8). **REUSE** framing; **EXTEND** to config-driven timers/MTU/IP-pool (replace hardcoded `POOL_IPV4`, item #9).
+4. **SN-ACTIVATE PDP CONTEXT ACCEPT encoder** → `sndcp_bs.rs send_pdp_accept`. Framing already matches nexus (§8). **REUSE** framing; **EXTEND** to config-driven timers/MTU. The dynamic address is the SSI of the MS in 10.0.0.0/8 (item #9).
 5. **CHAP PCO Success path** → `find_chap_response_id` + `chap_success_optional_section`. **REUSE** verbatim behavior; **VERIFY** against §7.6 (`Some(5)`, 81-bit layout). This is FlowStation-unique and must survive the port.
 6. **DEMAND/REJECT/DEACTIVATE/UNITDATA decoders+encoders** → new in FlowStation `sndcp/`. **REWRITE** (gain round-trip parity nexus has; FlowStation only handles type 0 today, `:238`).
 7. **IPv4/UDP/TCP N-PDU build+parse + RFC1071 checksum** → new `sndcp/ip.rs`. Pure `Vec<u8>` functions (not BitBuffer-native); UDP cksum=0, IPv4/TCP cksum computed. **REWRITE.** **VERIFY** §7.3 full-packet hex + checksum=0 re-runs.

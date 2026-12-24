@@ -257,6 +257,35 @@ fn radio_as_in_the_field_log_opens_the_status_page() {
     });
 }
 
+/// Radios that leave their address to the station each get their own, and use it.
+#[test]
+fn every_radio_has_an_address_of_its_own() {
+    let radios = (0..3).map(|i| Radio::new(2320972 + i, Habits::field(), 1, i as u64)).collect();
+    let mut cell = Cell::new(1, 0, radios);
+    cell.run_until(30, Cell::all_pages_arrived);
+    let addresses: Vec<_> = cell.radios.iter().map(|radio| radio.browser.address).collect();
+    assert_eq!(addresses, [[10, 35, 106, 76], [10, 35, 106, 77], [10, 35, 106, 78]]);
+    for radio in &cell.radios {
+        check_pages(&radio.browser, 1);
+        assert_eq!(radio.refused, None);
+    }
+}
+
+/// Two radios that are set up with the same address: the second one is told so (clause 28.3.3.0,
+/// activation reject cause "Static address in use"), the first one works.
+#[test]
+fn radio_with_the_address_of_another_radio_is_turned_down() {
+    let address = [192, 168, 1, 50];
+    let first = Radio::new(2320972, Habits::field(), 1, 1).with_address(address);
+    let second = Radio::new(2320973, Habits::field(), 1, 2).with_address(address).later(90);
+    let mut cell = Cell::new(1, 0, vec![first, second]);
+    cell.run_until(30, |cell| cell.radios[0].browser.is_done() && cell.radios[1].refused.is_some());
+    check_pages(&cell.radios[0].browser, 1);
+    assert_eq!(cell.radios[0].browser.address, address);
+    assert_eq!(cell.radios[1].refused, Some(9));
+    assert!(cell.radios[1].browser.pages.is_empty());
+}
+
 #[test]
 fn pages_arrive_on_a_bad_channel() {
     for seed in 0..12 {

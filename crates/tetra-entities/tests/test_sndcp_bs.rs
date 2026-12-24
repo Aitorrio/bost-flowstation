@@ -21,6 +21,7 @@ const MAIN_CARRIER: u16 = 1521;
 const PDCH_TS: u8 = 4;
 /// MLE protocol discriminator for SNDCP.
 const MLE_PD_SNDCP: u64 = 0b100;
+const SN_ACTIVATE_PDP_CONTEXT_DEMAND: u64 = 0;
 const SN_UNITDATA: u64 = 4;
 const SN_DATA_TRANSMIT_REQUEST: u64 = 6;
 const SN_RECONNECT: u64 = 9;
@@ -28,6 +29,14 @@ const SN_RECONNECT: u64 = 9;
 fn ms_address() -> TetraAddress {
     TetraAddress {
         ssi: 2065022,
+        ssi_type: SsiType::Issi,
+    }
+}
+
+/// Another MS on the cell
+fn other_ms() -> TetraAddress {
+    TetraAddress {
+        ssi: 2065023,
         ssi_type: SsiType::Issi,
     }
 }
@@ -49,6 +58,10 @@ fn wap_stack(components: Vec<TetraEntity>, sinks: Vec<TetraEntity>) -> Component
 
 /// An uplink SN-PDU as MLE delivers it to SNDCP: the 3-bit MLE discriminator, then the PDU.
 fn uplink(link_id: u32, write_pdu: impl FnOnce(&mut BitBuffer)) -> SapMsg {
+    uplink_from(ms_address(), link_id, write_pdu)
+}
+
+fn uplink_from(address: TetraAddress, link_id: u32, write_pdu: impl FnOnce(&mut BitBuffer)) -> SapMsg {
     let mut sdu = BitBuffer::new_autoexpand(32);
     sdu.write_bits(MLE_PD_SNDCP, 3);
     write_pdu(&mut sdu);
@@ -63,11 +76,152 @@ fn uplink(link_id: u32, write_pdu: impl FnOnce(&mut BitBuffer)) -> SapMsg {
             link_id,
             advanced_link: false,
             max_tl_sdu_octets: None,
-            received_tetra_address: ms_address(),
+            received_tetra_address: address,
             chan_change_resp_req: false,
             chan_change_handle: None,
         }),
     }
+}
+
+/// SN-ACTIVATE PDP CONTEXT DEMAND (table 28.24) without optional elements: the MS asks for the
+/// given IPv4 address (static), or leaves the address to the station (dynamic).
+fn uplink_activate(address: TetraAddress, nsapi: u64, static_ipv4: Option<[u8; 4]>) -> SapMsg {
+    uplink_from(address, 1, |sdu| {
+        sdu.write_bits(SN_ACTIVATE_PDP_CONTEXT_DEMAND, 4);
+        sdu.write_bits(1, 4); // SNDCP version
+        sdu.write_bits(nsapi, 4);
+        match static_ipv4 {
+            Some(ipv4) => {
+                sdu.write_bits(0, 3); // Address type identifier in demand: IPv4 static address
+                sdu.write_bits(u64::from(u32::from_be_bytes(ipv4)), 32);
+            }
+            None => sdu.write_bits(1, 3), // IPv4 dynamic address negotiation
+        }
+        sdu.write_bits(0, 4); // Packet data MS type
+        sdu.write_bits(0, 8); // PCOMP negotiation
+        sdu.write_bits(0, 1); // O-bit
+    })
+}
+
+/// What the station answers to an SN-ACTIVATE PDP CONTEXT DEMAND
+#[derive(Debug, PartialEq)]
+enum Activation {
+    /// SN-ACTIVATE PDP CONTEXT ACCEPT (table 28.23) with the type identifier in accept and the address
+    Accept { tia: u8, ipv4: [u8; 4] },
+    /// SN-ACTIVATE PDP CONTEXT REJECT (table 28.25) with the activation reject cause
+    Reject { cause: u8 },
+}
+
+/// The MS asks for a PDP context; the answer has to be for this MS and this NSAPI.
+fn activate(test: &mut ComponentTest, address: TetraAddress, nsapi: u64, static_ipv4: Option<[u8; 4]>) -> Activation {
+    test.submit_message(uplink_activate(address, nsapi, static_ipv4));
+    test.run_stack(Some(1));
+    let reqs: Vec<_> = test
+        .dump_sinks()
+        .into_iter()
+        .filter_map(|m| match m.msg {
+            SapMsgInner::TlaTlDataReqBl(req) => Some(req),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reqs.len(), 1, "one answer to the demand");
+    assert_eq!(reqs[0].main_address, address);
+    let pdu = sn_pdu_bits(&reqs[0]);
+    let field = |from: usize, len: usize| u32::from_str_radix(&pdu[from..from + len], 2).unwrap();
+    assert_eq!(field(4, 4) as u64, nsapi);
+    match field(0, 4) {
+        // Type, NSAPI, PDU priority max (3), READY, STANDBY and RESPONSE_WAIT timer (4 each), type
+        // identifier in accept (3), IPv4 address (32), PCOMP negotiation (8), MTU (3), O-bit
+        0 => {
+            assert_eq!(pdu.len(), 70, "{pdu}");
+            Activation::Accept {
+                tia: field(23, 3) as u8,
+                ipv4: field(26, 32).to_be_bytes(),
+            }
+        }
+        // Type, NSAPI, activation reject cause (8), O-bit
+        3 => {
+            assert_eq!((pdu.len(), &pdu[16..]), (17, "0"), "{pdu}");
+            Activation::Reject { cause: field(8, 8) as u8 }
+        }
+        other => panic!("SN PDU type {other}: {pdu}"),
+    }
+}
+
+const TIA_STATIC: u8 = 1;
+const TIA_DYNAMIC: u8 = 2;
+/// Activation reject causes (table 28.46)
+const DYNAMIC_ADDRESS_POOL_EMPTY: u8 = 7;
+const STATIC_ADDRESS_IN_USE: u8 = 9;
+/// The addresses of `ms_address()` and `other_ms()` when they leave the choice to the station
+const OWN: [u8; 4] = [10, 31, 130, 126];
+const OWN_OF_OTHER: [u8; 4] = [10, 31, 130, 127];
+
+/// Radios that leave the address to the station must not all get the same one.
+#[test]
+fn every_ms_gets_an_address_of_its_own() {
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    assert_eq!(activate(&mut test, ms_address(), 1, None), Activation::Accept { tia: TIA_DYNAMIC, ipv4: OWN });
+    assert_eq!(activate(&mut test, other_ms(), 1, None), Activation::Accept { tia: TIA_DYNAMIC, ipv4: OWN_OF_OTHER });
+    // An MS that asks again, as after it was switched off and on, keeps its address
+    assert_eq!(activate(&mut test, ms_address(), 1, None), Activation::Accept { tia: TIA_DYNAMIC, ipv4: OWN });
+}
+
+/// Clause 28.3.3.0: a request for an address that another PDP context has is not accepted.
+#[test]
+fn static_address_of_another_pdp_context_is_rejected() {
+    let wanted = [192, 168, 1, 50];
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    assert_eq!(activate(&mut test, ms_address(), 1, Some(wanted)), Activation::Accept { tia: TIA_STATIC, ipv4: wanted });
+    assert_eq!(activate(&mut test, other_ms(), 1, Some(wanted)), Activation::Reject { cause: STATIC_ADDRESS_IN_USE });
+    // Also for a second PDP context of the MS that has it
+    assert_eq!(activate(&mut test, ms_address(), 2, Some(wanted)), Activation::Reject { cause: STATIC_ADDRESS_IN_USE });
+    // The MS that has it may ask for it again, and the other one gets another address
+    assert_eq!(activate(&mut test, ms_address(), 1, Some(wanted)), Activation::Accept { tia: TIA_STATIC, ipv4: wanted });
+    let free = [192, 168, 1, 51];
+    assert_eq!(activate(&mut test, other_ms(), 1, Some(free)), Activation::Accept { tia: TIA_STATIC, ipv4: free });
+    // The address of an MS that the station has turned down is not taken
+    assert_eq!(activate(&mut test, other_ms(), 2, Some(OWN)), Activation::Accept { tia: TIA_STATIC, ipv4: OWN });
+}
+
+/// An MS that leaves the address to the station is turned down when the station has none for it.
+#[test]
+fn dynamic_request_is_rejected_when_the_address_of_the_ms_is_taken() {
+    // Another MS has asked for just this address
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    assert_eq!(activate(&mut test, other_ms(), 1, Some(OWN)), Activation::Accept { tia: TIA_STATIC, ipv4: OWN });
+    assert_eq!(activate(&mut test, ms_address(), 1, None), Activation::Reject { cause: DYNAMIC_ADDRESS_POOL_EMPTY });
+
+    // The MS has it for another PDP context
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    assert_eq!(activate(&mut test, ms_address(), 1, None), Activation::Accept { tia: TIA_DYNAMIC, ipv4: OWN });
+    assert_eq!(activate(&mut test, ms_address(), 2, None), Activation::Reject { cause: DYNAMIC_ADDRESS_POOL_EMPTY });
+
+    // It is the address of the WAP gateway
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    let first = TetraAddress { ssi: 1, ssi_type: SsiType::Issi };
+    assert_eq!(activate(&mut test, first, 1, None), Activation::Reject { cause: DYNAMIC_ADDRESS_POOL_EMPTY });
+    let second = TetraAddress { ssi: 2, ssi_type: SsiType::Issi };
+    assert_eq!(activate(&mut test, second, 1, None), Activation::Accept { tia: TIA_DYNAMIC, ipv4: [10, 0, 0, 2] });
+}
+
+/// An address is free again when its PDP context is deactivated.
+#[test]
+fn address_is_free_after_the_deactivation() {
+    let wanted = [192, 168, 1, 50];
+    let mut test = wap_stack(vec![TetraEntity::Sndcp], vec![TetraEntity::Llc]);
+    assert_eq!(activate(&mut test, ms_address(), 1, Some(wanted)), Activation::Accept { tia: TIA_STATIC, ipv4: wanted });
+    assert_eq!(activate(&mut test, other_ms(), 1, Some(wanted)), Activation::Reject { cause: STATIC_ADDRESS_IN_USE });
+
+    // SN-DEACTIVATE PDP CONTEXT DEMAND (table 28.32): deactivate all NSAPIs
+    test.submit_message(uplink(1, |sdu| {
+        sdu.write_bits(2, 4);
+        sdu.write_bits(0, 8);
+        sdu.write_bits(0, 1);
+    }));
+    test.run_stack(Some(1));
+    test.dump_sinks();
+    assert_eq!(activate(&mut test, other_ms(), 1, Some(wanted)), Activation::Accept { tia: TIA_STATIC, ipv4: wanted });
 }
 
 /// SN-DATA TRANSMIT REQUEST (table 28.30) or SN-RECONNECT with data to send (table 28.42): the MS
