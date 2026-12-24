@@ -33,6 +33,8 @@ pub struct Browser {
     pub pages: Vec<Vec<u8>>,
     /// WSP content type of each page
     pub content_types: Vec<u8>,
+    /// Whether it may show each page again without asking the gateway for it
+    pub kept: Vec<bool>,
     /// How often the user has read "Server not responding" and has tried again
     pub failures: u32,
 }
@@ -50,6 +52,7 @@ impl Browser {
             path: "/status.xhtml".to_string(),
             pages: Vec::new(),
             content_types: Vec::new(),
+            kept: Vec::new(),
             failures: 0,
         }
     }
@@ -122,9 +125,21 @@ impl Browser {
         }
         match (self.step, wsp) {
             (Step::Connect, [0x02, ..]) => self.next(Step::Get),
-            (Step::Get, [0x04, 0x20, _, content_type, page @ ..]) => {
+            (Step::Get, [0x04, 0x20, headers_len, rest @ ..]) => {
+                // Reply PDU (WAP-230-WSP 8.2.3.3): the content type and the headers count as the headers
+                let (headers, page) = rest.split_at(usize::from(*headers_len));
+                let [content_type, headers @ ..] = headers else {
+                    panic!("no content type in {wsp:02x?}");
+                };
+                // Cache-Control: no-cache with the numbers of encoding version 1.1, the only header it knows
+                let no_cache = match headers {
+                    [] => false,
+                    [0x88, 0x80] => true,
+                    _ => panic!("unknown headers {headers:02x?}"),
+                };
                 self.pages.push(page.to_vec());
                 self.content_types.push(*content_type);
+                self.kept.push(!no_cache);
                 let more = self.pages.len() < self.pages_wanted;
                 self.next(if more { Step::Get } else { Step::Done });
             }

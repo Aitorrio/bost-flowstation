@@ -41,6 +41,12 @@ pub const WSP_CT_PNG: u8 = 0xA0; // 0x80 | 0x20
 pub const WSP_CT_WBMP: u8 = 0xA1; // 0x80 | 0x21
 const WSP_CAP_CLIENT_SDU: u8 = 0x80;
 const WSP_CAP_SERVER_SDU: u8 = 0x81;
+/// `Cache-Control: no-cache` (WAP-230-WSP 8.4.2.15). The field name has the number of encoding
+/// version 1.1 (table 39): the station names no encoding version, which stands for 1.2 or lower
+/// (8.4.2.70), and such a number may go to every browser (8.4.1.1).
+const WSP_NO_CACHE: [u8; 2] = [0x88, 0x80]; // 0x80 | 0x08, No-cache = <Octet 128>
+/// What [`wsp_live_reply`] takes of the answer on top of [`wsp_reply`]
+pub const WSP_LIVE_OCTETS: usize = WSP_NO_CACHE.len();
 /// Hardcoded server session id in a Connect-Reply.
 const WSP_SERVER_SESSION_ID: u8 = 0x01;
 /// The "545 cap": Client-/Server-SDU are clamped to this in the Connect-Reply.
@@ -285,6 +291,16 @@ pub fn wsp_reply(content_type: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The same for a page that the browser must ask for again each time it is opened, instead of showing
+/// the one it has kept: `[0x04, 0x20, 0x03, content_type, cache_control, no_cache, body…]`.
+pub fn wsp_live_reply(content_type: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + body.len());
+    out.extend_from_slice(&[WSP_PDU_REPLY, WSP_STATUS_OK, 0x03, content_type]);
+    out.extend_from_slice(&WSP_NO_CACHE);
+    out.extend_from_slice(body);
+    out
+}
+
 /// Build a WSP Resume-OK reply: exactly `[0x04, 0x20, 0x00]`.
 pub fn wsp_resume_ok() -> Vec<u8> {
     vec![WSP_PDU_REPLY, WSP_STATUS_OK, 0x00]
@@ -392,6 +408,11 @@ mod tests {
         let out = wtp_result(0x1234, &wsp);
         assert_eq!(&out[..7], &hex("12 92 34 04 20 01 c5")[..]);
         assert_eq!(&out[7..], b"<html/>");
+    }
+
+    #[test]
+    fn live_reply_tells_the_browser_not_to_keep_it() {
+        assert_eq!(wsp_live_reply(WSP_CT_XHTML, b"<html/>"), [&hex("04 20 03 c5 88 80")[..], b"<html/>"].concat());
     }
 
     // §7.4 WSP Resume (TID 0x13f5) -> [0x12, 0x93, 0xf5, 0x04, 0x20, 0x00].

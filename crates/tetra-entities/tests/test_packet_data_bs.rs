@@ -460,6 +460,8 @@ fn radio_opens_a_web_page_of_the_operator() {
         cell.radios[0].browser.open(1);
         cell.run_until(10, Cell::all_pages_arrived);
         assert!(String::from_utf8_lossy(&cell.radios[0].browser.pages[2]).contains("Welcome to FlowStation"));
+        // Only the pages of the Brew server are marked as not to be kept
+        assert_eq!(cell.radios[0].browser.kept, [true, true, true]);
     });
 }
 
@@ -534,6 +536,7 @@ fn radios_open_the_pages_of_the_brew_server() {
         let page = String::from_utf8_lossy(&radio.browser.pages[0]);
         assert!(page.starts_with(&format!("<html><body>Radio {issi}<br/><img src=\"/u/")), "{page}");
         assert!(page.ends_with("\" alt=\"Map\"/></body></html>"), "{page}");
+        assert!(!radio.browser.kept[0], "the browser asks for the page again the next time");
     }
     for radio in &mut cell.radios {
         let path = String::from_utf8_lossy(&radio.browser.pages[0]).split('"').nth(1).unwrap().to_string();
@@ -543,5 +546,6 @@ fn radios_open_the_pages_of_the_brew_server() {
     cell.run_until(30, Cell::all_pages_arrived);
     for radio in &cell.radios {
         assert_eq!((radio.browser.content_types[1], &radio.browser.pages[1]), (0xA0, &picture()));
+        assert!(radio.browser.kept[1], "a picture does not change");
     }
 }

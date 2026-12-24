@@ -118,6 +118,10 @@ server's dashboard under Integrations, **WAP**, with rights per ISSI.
   card **WAP / packet data**). It applies at once and replaces what was set here.
 - Small pictures of these pages (PNG, GIF, JPEG, WBMP, up to 541 octets each) are
   passed on. Whether they appear depends on the radio.
+- The pages show what the server has now: the station tells the browser of the
+  radio not to keep them, and loads a page again once the radio has gone on to
+  another one. Until then it keeps a page for 30 seconds, for its further parts.
+  Pictures are kept by the station and by the browser.
 - An older server has no such pages; the radio then shows "No WAP pages on the
   Brew server".
 

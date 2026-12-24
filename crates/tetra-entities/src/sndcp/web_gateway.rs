@@ -15,7 +15,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENT
 use reqwest::{Certificate, StatusCode, Url};
 use tetra_config::bluestation::{CfgBrew, SecretField};
 
-use super::wap_ip::{WSP_CT_GIF, WSP_CT_JPEG, WSP_CT_PNG, WSP_CT_WBMP, WSP_CT_XHTML};
+use super::wap_ip::{WSP_CT_GIF, WSP_CT_JPEG, WSP_CT_PNG, WSP_CT_WBMP, WSP_CT_XHTML, WSP_LIVE_OCTETS};
 use super::web_page::{Document, decode_text, escape};
 use crate::network::transports::websocket::{build_digest_response, parse_digest_challenge};
 use crate::packet_data;
@@ -138,13 +138,16 @@ pub struct Reply {
     /// WSP short integer
     pub content_type: u8,
     pub body: Vec<u8>,
+    /// The browser of the radio must not keep it
+    pub is_live: bool,
 }
 
 impl Reply {
-    fn page(markup: String) -> Reply {
+    fn page(markup: String, is_live: bool) -> Reply {
         Reply {
             content_type: WSP_CT_XHTML,
             body: markup.into_bytes(),
+            is_live,
         }
     }
 }
@@ -166,6 +169,8 @@ type Loaded = Result<Content, LoadError>;
 struct Kept {
     since: Instant,
     content: Loaded,
+    /// A radio has got it
+    is_shown: bool,
 }
 
 #[derive(Default)]
@@ -313,6 +318,7 @@ impl WebGateway {
     /// Takes over what has been loaded meanwhile
     pub fn collect(&mut self) {
         let documents = &mut self.documents;
+        let mut opened = Vec::new();
         self.loading.retain(|key, rx| {
             let content = match rx.try_recv() {
                 Ok(content) => content,
@@ -323,15 +329,25 @@ impl WebGateway {
                 Ok(_) => tracing::info!("WAP: loaded {}", key.url),
                 Err(e) => tracing::info!("WAP: {} not available: {e}", key.url),
             }
+            if let (Ok(Content::Document(_)), Some(issi)) = (&content, key.issi) {
+                opened.push(issi);
+            }
             packet_data::on_web_page(content.as_ref().err().map(ToString::to_string));
             documents.insert(
                 key.clone(),
                 Kept {
                     since: Instant::now(),
                     content,
+                    is_shown: false,
                 },
             );
             false
+        });
+        // A page of the Brew server is kept for its further parts and for repeated requests. Once the
+        // radio has gone on to another one it is loaded again: what was done there may have changed it.
+        documents.retain(|key, kept| {
+            let is_left = kept.is_shown && key.issi.is_some_and(|issi| opened.contains(&issi));
+            !(is_left && matches!(kept.content, Ok(Content::Document(_))))
         });
         documents.retain(|key, kept| {
             kept.since.elapsed()
@@ -351,7 +367,9 @@ impl WebGateway {
 
     /// `None` as long as it is being loaded
     pub fn page(&mut self, source: &Source, target: &Target, max: usize) -> Option<Reply> {
-        let document = match &self.documents.get(&target.key)?.content {
+        let kept = self.documents.get_mut(&target.key)?;
+        kept.is_shown = true;
+        let document = match &kept.content {
             Ok(Content::Document(document)) => document,
             Ok(Content::Picture(picture)) if picture.body.len() <= max => return Some(picture.clone()),
             Ok(Content::Picture(_)) => return Some(self.failure(source, target, &LoadError::PictureTooLarge)),
@@ -363,6 +381,8 @@ impl WebGateway {
         let links = &mut self.links;
         let (start, site) = (&source.start, &target.site);
         let is_brew_page = target.key.issi.is_some();
+        // A page of the Brew server tells the browser not to keep it, which comes out of the same answer
+        let max = max - if is_brew_page { WSP_LIVE_OCTETS } else { 0 };
         let pages = document.paginate(max.saturating_sub(FRAME_OCTETS), |url, is_picture| {
             if source.is_brew_page(url) {
                 is_brew_page.then(|| links.path(url, start, start))
@@ -395,15 +415,16 @@ impl WebGateway {
         }
         let text = if pages[index].is_empty() { "(empty page)" } else { &pages[index] };
         let line = if nav.is_empty() { "" } else { "<br/>" };
-        Some(Reply::page(format!("<html><body>{text}{line}{}</body></html>", nav.join(" "))))
+        Some(Reply::page(format!("<html><body>{text}{line}{}</body></html>", nav.join(" ")), is_brew_page))
     }
 
     fn failure(&mut self, source: &Source, target: &Target, error: &LoadError) -> Reply {
         let retry = self.links.path(&target.key.url, &target.site, &source.start);
         let error: String = escape(&error.to_string()).chars().take(100).collect();
-        Reply::page(format!(
+        let markup = format!(
             "<html><body>Page not available<br/>{error}<br/><a href=\"{retry}\">Retry</a> <a href=\"/status.wml?s=1\">Station</a></body></html>"
-        ))
+        );
+        Reply::page(markup, true)
     }
 }
 
@@ -534,7 +555,11 @@ fn read(response: Response, keep_errors: bool) -> Loaded {
         }
     })?;
     if let Some(content_type) = picture {
-        return Ok(Content::Picture(Reply { content_type, body: octets }));
+        return Ok(Content::Picture(Reply {
+            content_type,
+            body: octets,
+            is_live: false,
+        }));
     }
     let text = decode_text(&octets);
     Ok(Content::Document(if plain { Document::from_plain_text(&text) } else { Document::parse(&text, &base) }))
@@ -604,7 +629,8 @@ mod tests {
                 }
             },
         };
-        assert!(reply.body.len() <= MAX, "{} octets", reply.body.len());
+        let header = if reply.is_live { WSP_LIVE_OCTETS } else { 0 };
+        assert!(reply.body.len() + header <= MAX, "{} octets", reply.body.len());
         reply
     }
 
@@ -735,8 +761,10 @@ mod tests {
             match path {
                 "/brew/wap" => html(&format!(
                     "Radio {issi}<br><a href=/brew/wap/closed>closed</a><a href=/brew/session>session</a><a href=http://127.0.0.1:1/>router</a>\
-                     <a href=/brew/wap/map>map</a>"
+                     <a href=/brew/wap/map>map</a><a href=/brew/wap/long>long</a>"
                 )),
+                // Fills a part of the answer to the last octet
+                "/brew/wap/long" => html(&format!("ab {}", "a ".repeat(600))),
                 "/brew/wap/map" => html(
                     "Map<br><img src=/brew/wap/map/1.png alt=\"a &amp; b\"><img src=/brew/wap/map/2.wbmp><br>\
                      <img src=/brew/wap/map/big.gif><img src=http://127.0.0.1:1/x.png alt=other>",
@@ -764,7 +792,7 @@ mod tests {
         let page = get_from(&mut web, &one, &closed);
         assert!(page.starts_with("<html><body>Positions<br/><a href=\"/u/") && page.ends_with("\">Menu</a></body></html>"), "{page}");
         assert!(get_from(&mut web, &one, &link(&page, "Menu")).contains("Radio 2320972"));
-        assert_eq!(requests.load(Ordering::SeqCst), 4, "the menu comes from memory");
+        assert_eq!(requests.load(Ordering::SeqCst), 6, "the menu is loaded again");
         // The other radio follows the same links, and never gets what was loaded for the first one
         assert!(get_from(&mut web, &two, "/").contains("Radio 2320973"));
         let page = get_from(&mut web, &two, &closed);
@@ -808,6 +836,54 @@ mod tests {
         let picture = reply_from(&mut web, &source, paths[1]);
         assert_eq!((picture.content_type, picture.body), (0xA1, vec![0, 0, 8, 1, 0xAA]));
         assert!(get_from(&mut web, &source, paths[2]).contains("Picture too large"));
+    }
+
+    #[test]
+    fn page_of_the_brew_server_leaves_room_for_its_header() {
+        let (server, _) = brew_server();
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        let menu = get_from(&mut web, &source, "/");
+        let part = get_from(&mut web, &source, &link(&menu, "long"));
+        let text = part.strip_prefix("<html><body>").unwrap().split("<br/>").next().unwrap();
+        assert!(text.starts_with("ab a a") && part.contains("1/"), "{part}");
+        assert_eq!(text.len() + FRAME_OCTETS + WSP_LIVE_OCTETS, MAX - 1, "one more word would not fit: {}", text.len());
+    }
+
+    #[test]
+    fn what_changed_on_the_brew_server_shows_at_once() {
+        let german = std::sync::atomic::AtomicBool::new(false);
+        let (server, requests) = serve_heads(move |head| {
+            if !head.to_ascii_lowercase().contains("authorization: ") {
+                return ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n1\", qop=\"auth\"".to_string(), Vec::new());
+            }
+            match head.split(' ').nth(1).unwrap() {
+                "/brew/wap/_de" => german.store(true, Ordering::SeqCst),
+                "/brew/wap/1.png" => return ("200 OK\r\nContent-Type: image/png".to_string(), vec![0x89; 9]),
+                _ => {}
+            }
+            let word = if german.load(Ordering::SeqCst) { "Menue" } else { "Menu" };
+            html(&format!("{word}<br><img src=/brew/wap/1.png><a href=/brew/wap/_de>Deutsch</a><br>{}", "word ".repeat(150)))
+        });
+        let mut web = WebGateway::default();
+        let (one, two) = (brew_source(&server, 2320972), brew_source(&server, 2320973));
+        let menu = reply_from(&mut web, &one, "/");
+        assert!(menu.is_live, "the radio must not keep it");
+        let menu = String::from_utf8(menu.body).unwrap();
+        get_from(&mut web, &two, "/");
+        // Pictures and further parts belong to the page
+        let picture = menu.split("<img src=\"").nth(1).unwrap().split('"').next().unwrap();
+        assert!(!reply_from(&mut web, &one, picture).is_live);
+        assert_eq!(requests.load(Ordering::SeqCst), 6);
+        get_from(&mut web, &one, &link(&menu, "&gt;&gt;"));
+        assert!(get_from(&mut web, &one, "/").contains(">Menu<"));
+        assert_eq!(requests.load(Ordering::SeqCst), 6, "all from memory");
+
+        get_from(&mut web, &one, &link(&menu, "Deutsch"));
+        assert!(get_from(&mut web, &one, "/").contains(">Menue<"), "not the menu from before");
+        assert_eq!(requests.load(Ordering::SeqCst), 10);
+        assert!(get_from(&mut web, &two, "/").contains(">Menu<"), "the page of the other radio is still kept");
+        assert_eq!(requests.load(Ordering::SeqCst), 10);
     }
 
     #[test]
