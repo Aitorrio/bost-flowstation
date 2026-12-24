@@ -19,6 +19,27 @@ const WTP_PDU_INVOKE: u8 = 1;
 const WTP_PDU_RESULT: u8 = 2;
 const WTP_PDU_ACK: u8 = 3;
 const WTP_PDU_ABORT: u8 = 4;
+const WTP_PDU_SEGMENTED_RESULT: u8 = 6;
+const WTP_PDU_NACK: u8 = 7;
+/// Group trailer and transmission trailer: the last packet of a packet group, the last packet of the
+/// message (WAP-224-WTP 8.2.2, table 12). Both set in a message that is not segmented stand for
+/// "segmentation and re-assembly not supported".
+const WTP_GTR_FLAG: u8 = 0x04;
+const WTP_TTR_FLAG: u8 = 0x02;
+/// Packet Sequence Number TPI (WAP-224-WTP 8.4.5, table 25)
+const WTP_TPI_PSN: u8 = 0x03;
+/// Abort type PROVIDER and its reasons that tell that the peer takes no segmented message
+/// (WAP-224-WTP 8.3.4.1, tables 18 and 19)
+const WTP_ABORT_PROVIDER: u8 = 0x00;
+const WTP_ABORT_PROTOERR: u8 = 0x01;
+const WTP_ABORT_NOTIMPLEMENTEDSAR: u8 = 0x04;
+const WTP_ABORT_MESSAGETOOLARGE: u8 = 0x09;
+/// More packets than this no segmented message has: the packet sequence number has 8 bits and must
+/// not wrap (WAP-224-WTP 7.14.2)
+const WTP_PACKETS_MAX: usize = 256;
+/// The most data of a packet group that a receiver takes without having said so (WAP-224-WTP 8.4.4,
+/// table 30, option Maximum Group)
+pub const WTP_GROUP_OCTETS_DEFAULT: usize = 1405;
 /// Abort type USER: the abort comes from the WTP user, here WSP (WAP-224-WTP 8.3.4.1, table 18)
 const WTP_ABORT_USER: u8 = 0x01;
 /// Result PDU, last-packet trailer, RID clear: `(2 << 3) | 0x02`.
@@ -58,11 +79,16 @@ pub const WSP_LIVE_OCTETS: usize = WSP_NO_CACHE.len();
 pub const WSP_SERVER_SESSION_ID: u8 = 0x01;
 /// Abort reason DISCONNECT: the session has been disconnected (WAP-230-WSP table 35)
 pub const WSP_ABORT_DISCONNECT: u8 = 0xE1;
+/// Abort reason MRUEXCEEDED: the SDU was larger than the peer takes (WAP-230-WSP table 35)
+const WSP_ABORT_MRUEXCEEDED: u8 = 0xE6;
 /// The "545 cap": what fits into an N-PDU of 576 octets. The Server-SDU is clamped to this in the
 /// Connect-Reply, and the Client-SDU of an MS whose link takes no more.
 pub const WSP_CONNECT_REPLY_SDU_MAX: u32 = 545;
 /// The Client-SDU for an MS whose link takes it: the default of WSP (WAP-230-WSP 8.3.3)
 pub const WSP_CLIENT_SDU_LARGE: u32 = 1400;
+/// The Client-SDU for a browser that takes its answers in segments: what the station sends at most
+/// in one answer of several packets
+pub const WSP_CLIENT_SDU_SEGMENTED: u32 = 8192;
 /// Around a WSP SDU in an N-PDU: IPv4 header, UDP header and WTP Result header
 pub const WSP_SDU_FRAME_OCTETS: usize = 20 + 8 + 3;
 /// In front of the body of a page in a WSP SDU: PDU type, status, headers length and content type
@@ -209,12 +235,15 @@ enum Media<'a> {
 pub enum WapRequest {
     /// WTP Invoke wrapping WSP Connect. `retransmission` = WTP RID bit. `markup`: what the browser
     /// asks for in the headers of the session, see [`accepted_markup`].
+    /// `segments`: its WTP takes messages in segments (WAP-224-WTP 8.2.2: not both trailer flags
+    /// are set in the Invoke).
     WtpWspConnect {
         tid: u16,
         retransmission: bool,
         client_sdu: u32,
         server_sdu: u32,
         markup: Option<Markup>,
+        segments: bool,
     },
     /// WTP Invoke wrapping WSP GET of `path`, or WSP Post of what a form sends to it (`sent`).
     /// `markup`: what the browser asks for in the headers of this request.
@@ -234,8 +263,16 @@ pub enum WapRequest {
     /// WTP Invoke wrapping WSP Disconnect (WAP-230-WSP 8.2.2.4): the browser ends the session
     /// `session_id`. No datagram is returned.
     WtpWspDisconnect { session_id: Option<u32> },
-    /// WTP control PDU (ACK / ABORT): no datagram is returned.
-    WtpControlNoResponse { pdu: u8 },
+    /// WTP Ack of the transaction `tid` (WAP-224-WTP 8.3.3): no datagram is returned. `psn`: the
+    /// packet of a segmented message that it acknowledges (Packet Sequence Number TPI, 8.4.5).
+    WtpAck { tid: u16, psn: Option<u8> },
+    /// WTP Negative Ack (WAP-224-WTP 8.3.7): the packets of the last group that are `missing`, none
+    /// for the whole group.
+    WtpNack { tid: u16, missing: Vec<u8> },
+    /// WTP Abort of the transaction `tid` (WAP-224-WTP 8.3.4): no datagram is returned.
+    /// `refuses_segments`: the reason tells that the browser takes no message of that size or in
+    /// segments.
+    WtpAbort { tid: u16, refuses_segments: bool },
     /// Plain-text `GET /path` carried directly in UDP (raw-UDP path, no WTP/WSP).
     TextGet { path: String },
     /// Unrecognised / unsupported payload of the given length.
@@ -244,24 +281,32 @@ pub enum WapRequest {
 
 /// Advance past any WTP TPIs that follow the Invoke header when the CON flag is set (spec §2.7).
 /// Returns the offset at which the WSP PDU begins.
-fn skip_tpis(buf: &[u8], mut off: usize, con: bool) -> usize {
+fn skip_tpis(buf: &[u8], off: usize, con: bool) -> usize {
+    tpis(buf, off, con).1
+}
+
+/// The WTP TPIs that follow a PDU header at `off` when its CON flag is set, as identity and data
+/// (WAP-224-WTP 8.4.1, tables 23 and 24), and the offset behind them
+fn tpis(buf: &[u8], mut off: usize, con: bool) -> (Vec<(u8, &[u8])>, usize) {
+    let mut found = Vec::new();
     if !con {
-        return off;
+        return (found, off);
     }
     while off < buf.len() {
         let h = buf[off];
         let long = h & 0x04 != 0;
-        let next = if long {
-            off + 2 + buf.get(off + 1).copied().unwrap_or(0) as usize
+        let (data, next) = if long {
+            (off + 2, off + 2 + buf.get(off + 1).copied().unwrap_or(0) as usize)
         } else {
-            off + 1 + (h & 0x03) as usize
+            (off + 1, off + 1 + (h & 0x03) as usize)
         };
+        found.push(((h >> 3) & 0x0f, buf.get(data..next.min(buf.len())).unwrap_or_default()));
         off = next;
         if h & 0x80 == 0 {
             break; // continuation clear: last TPI
         }
     }
-    off
+    (found, off)
 }
 
 /// Extract Client-SDU (0x80) and Server-SDU (0x81) from a WSP Connect capabilities blob.
@@ -314,14 +359,45 @@ pub fn classify(payload: &[u8]) -> WapRequest {
     }
     let pdu_type = (payload[0] >> 3) & 0x0f;
 
-    // WTP control PDUs first: ACK / ABORT get no response.
-    if pdu_type == WTP_PDU_ACK || pdu_type == WTP_PDU_ABORT {
-        return WapRequest::WtpControlNoResponse { pdu: pdu_type };
+    // WTP control PDUs first: Ack, Negative Ack and Abort get no response.
+    if matches!(pdu_type, WTP_PDU_ACK | WTP_PDU_NACK | WTP_PDU_ABORT) {
+        if payload.len() < 3 {
+            return WapRequest::Unsupported { len: payload.len() };
+        }
+        let tid = u16::from_be_bytes([payload[1], payload[2]]) & WTP_TID_VALUE_MASK;
+        return match pdu_type {
+            WTP_PDU_ACK => {
+                // The packet sequence number of a message of at most 256 packets has one octet
+                let (tpis, _) = tpis(payload, 3, payload[0] & WTP_CON_FLAG != 0);
+                let psn = tpis.iter().find(|(identity, _)| *identity == WTP_TPI_PSN).and_then(|(_, data)| data.last().copied());
+                WapRequest::WtpAck { tid, psn }
+            }
+            WTP_PDU_NACK => {
+                // [header][TID][number of missing packets][their sequence numbers]
+                let number = payload.get(3).copied().unwrap_or(0) as usize;
+                let missing = payload.get(4..).unwrap_or_default();
+                WapRequest::WtpNack {
+                    tid,
+                    missing: missing[..number.min(missing.len())].to_vec(),
+                }
+            }
+            _ => {
+                let by_provider = payload[0] & 0x07 == WTP_ABORT_PROVIDER;
+                let reason = payload.get(3).copied().unwrap_or(0);
+                let refuses_segments = if by_provider {
+                    matches!(reason, WTP_ABORT_PROTOERR | WTP_ABORT_NOTIMPLEMENTEDSAR | WTP_ABORT_MESSAGETOOLARGE)
+                } else {
+                    reason == WSP_ABORT_MRUEXCEEDED
+                };
+                WapRequest::WtpAbort { tid, refuses_segments }
+            }
+        };
     }
 
     if pdu_type == WTP_PDU_INVOKE && payload.len() >= 4 {
         let con = payload[0] & WTP_CON_FLAG != 0;
         let retransmission = payload[0] & WTP_RID_FLAG != 0;
+        let segments = payload[0] & (WTP_GTR_FLAG | WTP_TTR_FLAG) != WTP_GTR_FLAG | WTP_TTR_FLAG;
         let tid = u16::from_be_bytes([payload[1], payload[2]]) & WTP_TID_VALUE_MASK;
         // payload[3] = Invoke header (TCL=2, canonical 0x12); WSP follows (after any TPIs).
         let wsp_off = skip_tpis(payload, 4, con);
@@ -344,6 +420,7 @@ pub fn classify(payload: &[u8]) -> WapRequest {
                         client_sdu,
                         server_sdu,
                         markup: accepted_markup(&wsp[cap_end..hdr_end]),
+                        segments,
                     };
                 }
                 // [0x09][SessionId uintvar][CapLen uintvar][Caps][Headers]
@@ -424,6 +501,45 @@ pub fn wtp_result(req_tid: u16, wsp: &[u8]) -> Vec<u8> {
     out.push(WTP_RESULT_LAST_PACKET);
     out.extend_from_slice(&resp_tid.to_be_bytes());
     out.extend_from_slice(wsp);
+    out
+}
+
+/// The packets of a WTP result that does not fit into one of them, each with at most `packet_max`
+/// octets of `wsp` (WAP-224-WTP 7.14.2): a Result PDU, which is packet 0, and Segmented Result PDUs
+/// with their packet sequence numbers (8.3.6, table 21). Every packet is a packet group of its own
+/// (7.14.3) and asks for its acknowledgement with the group trailer; the last one has the
+/// transmission trailer. `None` for a message of more packets than the sequence number counts.
+pub fn wtp_result_packets(req_tid: u16, wsp: &[u8], packet_max: usize) -> Option<Vec<Vec<u8>>> {
+    let resp_tid = ((req_tid & WTP_TID_VALUE_MASK) | WTP_TID_RESPONSE_FLAG).to_be_bytes();
+    let chunks: Vec<&[u8]> = wsp.chunks(packet_max.clamp(1, WTP_GROUP_OCTETS_DEFAULT)).collect();
+    if chunks.len() > WTP_PACKETS_MAX {
+        return None;
+    }
+    let last = chunks.len().saturating_sub(1);
+    let packets = chunks.iter().enumerate().map(|(psn, chunk)| {
+        let trailer = if psn == last { WTP_TTR_FLAG } else { WTP_GTR_FLAG };
+        let mut out = Vec::with_capacity(4 + chunk.len());
+        if psn == 0 {
+            out.push((WTP_PDU_RESULT << 3) | trailer);
+            out.extend_from_slice(&resp_tid);
+        } else {
+            out.push((WTP_PDU_SEGMENTED_RESULT << 3) | trailer);
+            out.extend_from_slice(&resp_tid);
+            out.push(psn as u8);
+        }
+        out.extend_from_slice(chunk);
+        out
+    });
+    Some(packets.collect())
+}
+
+/// A packet of [`wtp_result_packets`] as it is sent again: with the re-transmission indicator
+/// (WAP-224-WTP 8.2.6)
+pub fn wtp_retransmitted(packet: &[u8]) -> Vec<u8> {
+    let mut out = packet.to_vec();
+    if let Some(header) = out.first_mut() {
+        *header |= WTP_RID_FLAG;
+    }
     out
 }
 
@@ -573,6 +689,7 @@ mod tests {
                 client_sdu: 327680,
                 server_sdu: 327680,
                 markup: None,
+                segments: true,
             }
         );
     }
@@ -737,17 +854,117 @@ mod tests {
     #[test]
     fn abort_vector() {
         assert_eq!(wtp_abort(0x1c8a, WSP_ABORT_DISCONNECT), hex("21 9c 8a e1"));
-        assert_eq!(classify(&wtp_abort(0x1c8a, WSP_ABORT_DISCONNECT)), WapRequest::WtpControlNoResponse { pdu: 4 });
+        assert_eq!(
+            classify(&wtp_abort(0x1c8a, WSP_ABORT_DISCONNECT)),
+            WapRequest::WtpAbort {
+                tid: 0x1c8a,
+                refuses_segments: false
+            }
+        );
     }
 
     // §7.4 control PDUs -> no datagram.
     #[test]
     fn control_pdus_no_response() {
-        assert_eq!(classify(&hex("18 13 cc")), WapRequest::WtpControlNoResponse { pdu: 3 }); // ACK
+        assert_eq!(classify(&hex("18 13 cc")), WapRequest::WtpAck { tid: 0x13cc, psn: None });
         assert_eq!(
             classify(&hex("20 13 cc 01")),
-            WapRequest::WtpControlNoResponse { pdu: 4 } // ABORT
+            WapRequest::WtpAbort {
+                tid: 0x13cc,
+                refuses_segments: true
+            }
         );
+    }
+
+    fn wsp_of(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    // WAP-224-WTP 7.14.2, 7.14.3 and tables 15 and 21: packet 0 is a Result PDU, the others are
+    // Segmented Result PDUs with their number, every packet ends its group, the last one the message
+    #[test]
+    fn large_result_goes_out_in_packets() {
+        let wsp = wsp_of(3000);
+        let packets = wtp_result_packets(0x13cd, &wsp, 1399).unwrap();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(packets[0][..3], hex("14 93 cd"), "Result, group trailer");
+        assert_eq!(packets[1][..4], hex("34 93 cd 01"), "Segmented Result 1, group trailer");
+        assert_eq!(packets[2][..4], hex("32 93 cd 02"), "Segmented Result 2, transmission trailer");
+        assert_eq!([packets[0].len(), packets[1].len(), packets[2].len()], [3 + 1399, 4 + 1399, 4 + 202]);
+        let joined: Vec<u8> = [&packets[0][3..], &packets[1][4..], &packets[2][4..]].concat();
+        assert_eq!(joined, wsp);
+        // The re-transmission indicator is the only difference of a packet that is sent again
+        assert_eq!(wtp_retransmitted(&packets[1])[..4], hex("35 93 cd 01"));
+        assert_eq!(wtp_retransmitted(&packets[1])[4..], packets[1][4..]);
+    }
+
+    // Table 30: a receiver that has not said otherwise takes 1405 octets in a packet group
+    #[test]
+    fn packet_group_keeps_to_the_default_of_the_receiver() {
+        let packets = wtp_result_packets(1, &wsp_of(3000), 5000).unwrap();
+        assert_eq!(packets[0].len(), 3 + WTP_GROUP_OCTETS_DEFAULT);
+    }
+
+    // 7.14.2: the packet sequence number must not wrap
+    #[test]
+    fn result_of_too_many_packets_is_not_built() {
+        assert_eq!(wtp_result_packets(1, &wsp_of(256 * 10), 10).map(|packets| packets.len()), Some(256));
+        assert_eq!(wtp_result_packets(1, &wsp_of(256 * 10 + 1), 10), None);
+    }
+
+    // Table 12: an Invoke with both trailer flags comes from a WTP without segmentation
+    #[test]
+    fn connect_tells_whether_the_browser_takes_segments() {
+        let takes = |header: &str| match classify(&hex(&format!("{header} 13 cc 12 01 10 00 00"))) {
+            WapRequest::WtpWspConnect { segments, .. } => segments,
+            other => panic!("{other:?}"),
+        };
+        assert!(takes("0a"), "transmission trailer only");
+        assert!(!takes("0e"), "both trailers");
+    }
+
+    // Tables 16, 25 and 32: the Ack of a packet group names its last packet in a PSN TPI
+    #[test]
+    fn ack_names_the_packet_it_acknowledges() {
+        assert_eq!(classify(&hex("98 13 cd 19 02")), WapRequest::WtpAck { tid: 0x13cd, psn: Some(2) });
+        // Behind another TPI, here an Option TPI with the maximum group
+        assert_eq!(
+            classify(&hex("98 13 cd 93 04 05 7d 19 00")),
+            WapRequest::WtpAck { tid: 0x13cd, psn: Some(0) }
+        );
+    }
+
+    // Table 22
+    #[test]
+    fn nack_names_the_missing_packets() {
+        assert_eq!(
+            classify(&hex("38 13 cd 02 04 06")),
+            WapRequest::WtpNack {
+                tid: 0x13cd,
+                missing: vec![4, 6]
+            }
+        );
+        assert_eq!(
+            classify(&hex("38 13 cd 00")),
+            WapRequest::WtpNack {
+                tid: 0x13cd,
+                missing: vec![]
+            }
+        );
+    }
+
+    // Tables 18 and 19, WAP-230-WSP table 35
+    #[test]
+    fn abort_tells_whether_the_browser_refuses_segments() {
+        let refuses = |abort: &str| match classify(&hex(abort)) {
+            WapRequest::WtpAbort { refuses_segments, .. } => refuses_segments,
+            other => panic!("{other:?}"),
+        };
+        assert!(refuses("20 13 cd 04"), "provider: SAR not implemented");
+        assert!(refuses("20 13 cd 09"), "provider: message too large");
+        assert!(refuses("21 13 cd e6"), "user: MRU exceeded");
+        assert!(!refuses("21 13 cd e4"), "user: the browser has given up the request");
+        assert!(!refuses("20 13 cd 08"), "provider: no response");
     }
 
     // §7.4 `[0x01,0x40,0x00]` (type nibble 0) -> text path -> Unsupported{3}.

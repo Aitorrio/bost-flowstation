@@ -1,5 +1,6 @@
 //! WAP browser: WTP and WSP over UDP, the way the captures in `sndcp::wap_ip` show it
 
+use std::collections::BTreeMap;
 use tetra_core::TdmaTime;
 use tetra_entities::sndcp::ip;
 
@@ -17,6 +18,20 @@ enum Step {
     Done,
 }
 
+/// What a browser does with an answer that comes in several packets (WAP-224-WTP 7.14)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Segments {
+    /// Puts it together and acknowledges every packet group, as its Invoke says (table 12)
+    Takes,
+    /// Says so in its Invoke, but drops what is not a whole answer and goes on asking
+    Ignores,
+    /// Says so in its Invoke, but aborts such an answer: segmentation is not implemented (table 19).
+    /// The user reads an error and tries again.
+    Aborts,
+    /// Says in its Invoke that it takes none (both trailer flags)
+    Refuses,
+}
+
 pub struct Browser {
     step: Step,
     /// The address the station has given the radio with its PDP context
@@ -27,8 +42,30 @@ pub struct Browser {
     /// When the request was last sent
     asked: Option<TdmaTime>,
     repeats: u32,
-    /// WTP ACKs to send
-    acks: Vec<u16>,
+    /// WTP Acks and Aborts to send
+    acks: Vec<Vec<u8>>,
+    pub segments: Segments,
+    /// The packets of the answer that is coming in, by packet sequence number
+    packets: BTreeMap<u8, Vec<u8>>,
+    /// How many answers it has put together from more than one packet
+    pub assembled: u32,
+    /// How many packets have come more than once
+    pub repeated_packets: u32,
+    /// The Ack of the packet with this number, of the answer in several packets with this number, gets
+    /// lost on its way to the station. Both count from 0.
+    pub loses_ack_of: Option<(u32, u8)>,
+    /// How often it has aborted an answer in several packets
+    pub aborts: u32,
+    /// How many packets of such answers it has dropped
+    pub dropped_packets: u32,
+    /// The packet with this number arrives damaged the first time: the browser asks for it again
+    /// with a Negative Ack (WAP-224-WTP table 22)
+    pub nacks_once: Option<u8>,
+    /// After this many timeslots without an answer it repeats its request
+    pub retry_interval: i32,
+    /// A packet of the answer has come since it last looked: the answer is on its way, so it does
+    /// not ask again yet
+    has_news: bool,
     pages_wanted: usize,
     /// What it asks the gateway for
     pub path: String,
@@ -59,6 +96,16 @@ impl Browser {
             asked: None,
             repeats: 0,
             acks: Vec::new(),
+            segments: Segments::Takes,
+            packets: BTreeMap::new(),
+            assembled: 0,
+            repeated_packets: 0,
+            loses_ack_of: None,
+            aborts: 0,
+            dropped_packets: 0,
+            nacks_once: None,
+            retry_interval: RETRY_INTERVAL,
+            has_news: false,
             pages_wanted,
             path: "/status.xhtml".to_string(),
             pages: Vec::new(),
@@ -107,6 +154,7 @@ impl Browser {
         self.tid = self.tid.wrapping_add(1) & 0x7fff;
         self.asked = None;
         self.repeats = 0;
+        self.packets.clear();
     }
 
     fn datagram(&mut self, payload: &[u8]) -> Vec<u8> {
@@ -117,19 +165,25 @@ impl Browser {
     /// The next datagram to send
     pub fn poll(&mut self, now: TdmaTime) -> Option<Vec<u8>> {
         if !self.acks.is_empty() {
-            let [high, low] = self.acks.remove(0).to_be_bytes();
-            return Some(self.datagram(&[0x18, high, low]));
+            let ack = self.acks.remove(0);
+            return Some(self.datagram(&ack));
         }
-        if self.step == Step::Done || self.asked.is_some_and(|asked| now.diff(asked) < RETRY_INTERVAL) {
+        if std::mem::take(&mut self.has_news) && self.asked.is_some() {
+            self.asked = Some(now);
+        }
+        if self.step == Step::Done || self.asked.is_some_and(|asked| now.diff(asked) < self.retry_interval) {
             return None;
         }
         if self.repeats == MAX_REPEATS {
             self.failures += 1;
             self.next(Step::Connect);
         }
-        // WTP Invoke, class 2, with the retransmission bit from the second time on
+        // WTP Invoke, class 2, with the retransmission bit from the second time on. The radio in the
+        // field log sets the transmission trailer only; with the group trailer too it stands for a
+        // WTP without segmentation (WAP-224-WTP table 12).
         let [high, low] = self.tid.to_be_bytes();
-        let mut payload = vec![0x0a | self.asked.is_some() as u8, high, low, 0x12];
+        let trailers = if self.segments == Segments::Refuses { 0x0e } else { 0x0a };
+        let mut payload = vec![trailers | self.asked.is_some() as u8, high, low, 0x12];
         self.repeats += self.asked.is_some() as u32;
         self.asked = Some(now);
         match self.step {
@@ -176,15 +230,80 @@ impl Browser {
             }
             return;
         }
-        let [0x12, high, low, wsp @ ..] = udp.payload else {
-            panic!("no WTP Result: {:02x?}", udp.payload);
+        // Result PDU (WAP-224-WTP table 15) or Segmented Result PDU with its packet sequence number
+        // (table 21), without TPIs
+        let (header, high, low, psn, data) = match udp.payload {
+            [header @ 0x10..=0x17, high, low, data @ ..] => (*header, *high, *low, 0, data),
+            [header @ 0x30..=0x37, high, low, psn, data @ ..] => (*header, *high, *low, *psn, data),
+            _ => panic!("no WTP Result: {:02x?}", udp.payload),
         };
-        let tid = u16::from_be_bytes([*high, *low]);
+        let (is_group_end, is_end, is_repeated) = (header & 0x04 != 0, header & 0x02 != 0, header & 0x01 != 0);
+        let tid = u16::from_be_bytes([high, low]);
         assert_ne!(tid & 0x8000, 0, "the responder sets the top bit");
-        self.acks.push(tid & 0x7fff);
-        if tid & 0x7fff != self.tid {
-            return; // answer to a request that was repeated and answered before
+        let [high, low] = (tid & 0x7fff).to_be_bytes();
+        if header == 0x12 {
+            // The whole answer in one packet
+            self.acks.push(vec![0x18, high, low]);
+            if tid & 0x7fff == self.tid {
+                self.take(data);
+            }
+            return;
         }
+        assert!(self.segments != Segments::Refuses, "an answer in segments for a browser that takes none");
+        assert!(is_end || is_group_end, "every packet is a packet group of its own");
+        assert!(data.len() <= 1405, "a packet group of {} octets", data.len());
+        // Ack with the Packet Sequence Number TPI (WAP-224-WTP tables 16 and 32)
+        let ack = vec![0x98, high, low, 0x19, psn];
+        if tid & 0x7fff != self.tid {
+            // The last packet of an answer that it has: its Ack has got lost
+            self.repeated_packets += 1;
+            self.acks.push(ack);
+            return;
+        }
+        match self.segments {
+            Segments::Ignores => {
+                self.dropped_packets += 1;
+                return;
+            }
+            Segments::Aborts => {
+                // Abort of the provider, NOTIMPLEMENTEDSAR (tables 17 to 19)
+                self.acks.push(vec![0x20, high, low, 0x04]);
+                self.aborts += 1;
+                let step = self.step;
+                self.next(step);
+                return;
+            }
+            _ => {}
+        }
+        self.has_news = true;
+        if self.nacks_once == Some(psn) {
+            self.nacks_once = None;
+            self.acks.push(vec![0x38, high, low, 0x01, psn]);
+            return;
+        }
+        if self.packets.insert(psn, data.to_vec()).is_some() {
+            assert!(is_repeated, "packet {psn} twice without the re-transmission indicator");
+            self.repeated_packets += 1;
+        } else {
+            // The one that it has asked for again comes with the indicator and is new to it all the same
+            self.repeated_packets += u32::from(is_repeated);
+        }
+        // Stop and wait (7.14.3): the packets come in their order
+        assert!((0..=psn).all(|psn| self.packets.contains_key(&psn)), "packet {psn} before the ones in front of it");
+        if self.loses_ack_of == Some((self.assembled, psn)) {
+            self.loses_ack_of = None;
+        } else {
+            self.acks.push(ack);
+        }
+        if is_end {
+            let wsp: Vec<u8> = std::mem::take(&mut self.packets).into_values().flatten().collect();
+            self.assembled += 1;
+            self.take(&wsp);
+        }
+    }
+
+    /// The WSP PDU of an answer
+    fn take(&mut self, wsp: &[u8]) {
         match (self.step, wsp) {
             (Step::Connect, [0x02, _session, caps_len, _headers_len, rest @ ..]) => {
                 // Capabilities (WAP-230-WSP 8.3.2): length, identifier, value; 0x80 is the Client-SDU

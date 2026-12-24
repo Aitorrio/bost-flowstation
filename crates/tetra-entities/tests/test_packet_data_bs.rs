@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::ComponentTest;
-use packet_radio::{Browser, Burst, Habits, MCCH, Radio, Rng};
+use packet_radio::{Browser, Burst, Habits, MCCH, Radio, Rng, Segments};
 use tetra_config::bluestation::sec_brew::{CfgBrewDto, apply_brew_patch};
 use tetra_config::bluestation::{CfgWapIp, CfgWapPage, StackMode};
 use tetra_core::tetra_entities::TetraEntity;
@@ -535,7 +535,9 @@ fn open_web_page(delay: Duration, seconds: u32) -> Cell {
     cell.run_until(seconds, Cell::all_pages_arrived);
     let page = String::from_utf8(cell.radios[0].browser.pages[0].clone()).unwrap();
     assert!(page.starts_with("<html><body>Verein<br/><a href=\"/u/") && page.ends_with("</body></html>"), "{page}");
-    assert!(page.contains("1/3 ") && page.len() <= 541, "{page}");
+    // The page fills one answer of the browser, which takes 1 400 octets, and so comes in one part
+    assert!(page.contains(&"Funk ".repeat(199)) && !page.contains("1/") && page.len() <= 1400 - 4, "{page}");
+    assert_eq!(cell.radios[0].browser.assembled, 0, "one packet");
 
     let link = page.split('"').nth(1).unwrap().to_string();
     cell.radios[0].browser.path = link;
@@ -547,6 +549,166 @@ fn open_web_page(delay: Duration, seconds: u32) -> Cell {
     );
     assert_eq!(cell.radios[0].browser.failures, 0);
     cell
+}
+
+/// A web site whose first page has 7 500 octets of text. Returns its address.
+fn long_web_site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 1024];
+            let _ = stream.read(&mut head).unwrap();
+            let body = format!("<html><body><h1>Chronik</h1><p>{}Ende</p></body></html>", "Funk ".repeat(1500));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+/// A radio whose browser `prepare` has changed opens [`long_web_site`], then the parts behind the first
+fn open_long_page(prepare: impl FnOnce(&mut Browser), seconds: u32) -> Cell {
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+        brew: false,
+        custom: true,
+        url: long_web_site(),
+    });
+    cell.radios[0].browser.path = "/".to_string();
+    prepare(&mut cell.radios[0].browser);
+    cell.run_until(seconds, Cell::all_pages_arrived);
+    loop {
+        let page = String::from_utf8(cell.radios[0].browser.pages.last().unwrap().clone()).unwrap();
+        assert!(page.starts_with("<html><body>") && page.ends_with("</body></html>"), "{page}");
+        // The link to the next part
+        let Some(next) = page.split("<a href=\"").find(|link| link.split('"').nth(1).is_some_and(|text| text.starts_with(">&gt;&gt;</a>"))) else {
+            break;
+        };
+        cell.radios[0].browser.path = next.split('"').next().unwrap().to_string();
+        cell.radios[0].browser.open(1);
+        cell.run_until(seconds, Cell::all_pages_arrived);
+    }
+    cell
+}
+
+/// The text of the parts of [`long_web_site`], without what the station puts around them
+fn text_of_parts(browser: &Browser) -> String {
+    let parts = browser.pages.iter().map(|page| {
+        let page = String::from_utf8_lossy(page).into_owned();
+        let text = page.strip_prefix("<html><body>").unwrap().to_string();
+        text.split("<br/>").filter(|line| !line.contains("<a href=")).collect::<Vec<_>>().join(" ")
+    });
+    parts.collect::<Vec<_>>().join(" ")
+}
+
+fn whole_text() -> String {
+    format!("Chronik {}Ende", "Funk ".repeat(1500))
+}
+
+/// A browser that takes its answers in segments, as the one of the radio in the field log says with
+/// its Invoke and with the 327 680 octets of its Client-SDU: a long page comes in parts of up to
+/// 4 000 octets, each in several packets that the browser acknowledges one by one (WAP-224-WTP 7.14).
+#[test]
+fn long_page_comes_in_answers_of_several_packets() {
+    Warnings::none_in(|| {
+        let cell = open_long_page(|_| {}, 60);
+        let browser = &cell.radios[0].browser;
+        assert_eq!(text_of_parts(browser), whole_text());
+        let sizes: Vec<usize> = browser.pages.iter().map(Vec::len).collect();
+        assert_eq!(sizes.len(), 2, "{sizes:?}");
+        assert!(sizes[0] > 3 * 1399 - 500 && sizes[0] <= 4000, "{sizes:?}");
+        assert_eq!((browser.assembled, browser.failures, browser.repeated_packets), (2, 0, 0));
+        assert_eq!(browser.kept, [true, true]);
+    });
+}
+
+/// The Ack of a packet gets lost: the station sends the packet again, with the re-transmission
+/// indicator, and the answer arrives all the same (WAP-224-WTP 7.14.3).
+#[test]
+fn packet_without_an_acknowledgement_is_sent_again() {
+    // The first and the second packet of the first part, and the last packet of the last part: the
+    // browser has the whole answer then, and acknowledges the packet when it comes again
+    for lost in [(0, 0), (0, 1), (1, 2)] {
+        let mut cell = open_long_page(|browser| browser.loses_ack_of = Some(lost), 90);
+        cell.run_until(30, |cell| cell.radios[0].browser.repeated_packets > 0 && cell.all_pages_arrived());
+        let browser = &cell.radios[0].browser;
+        assert_eq!(text_of_parts(browser), whole_text(), "{lost:?}");
+        assert_eq!((browser.assembled, browser.failures, browser.repeated_packets), (2, 0, 1), "{lost:?}");
+        // The station has the acknowledgement and sends nothing more
+        cell.run_for(30 * SECOND);
+        assert_eq!(cell.radios[0].browser.repeated_packets, 1, "{lost:?}");
+    }
+}
+
+/// A packet arrives damaged, and the browser asks for it again with a Negative Ack (WAP-224-WTP
+/// 7.14.4): the station sends it again at once.
+#[test]
+fn packet_that_the_browser_asks_for_is_sent_again() {
+    Warnings::none_in(|| {
+        let cell = open_long_page(|browser| browser.nacks_once = Some(1), 60);
+        let browser = &cell.radios[0].browser;
+        assert_eq!(text_of_parts(browser), whole_text());
+        assert_eq!((browser.assembled, browser.failures, browser.repeated_packets), (2, 0, 1));
+    });
+}
+
+/// The same browser, but one that is slow to ask again: the station sends the first packet three
+/// times, gives the answer up, and has the part of one packet ready when the browser asks.
+#[test]
+fn browser_that_stays_silent_gets_its_pages_in_one_packet() {
+    let cell = open_long_page(
+        |browser| {
+            browser.segments = Segments::Ignores;
+            browser.retry_interval = 60 * SECOND as i32;
+        },
+        200,
+    );
+    let browser = &cell.radios[0].browser;
+    assert_eq!(text_of_parts(browser), whole_text());
+    assert_eq!((browser.assembled, browser.failures, browser.dropped_packets), (0, 0, 3));
+    assert!(browser.pages.iter().all(|page| page.len() <= 1400 - 4));
+}
+
+/// A browser whose Invoke says that it takes segments, but that drops an answer in several packets
+/// and asks again: the station sends the first packet again, then takes the browser at what it does
+/// and answers the repeated request with a part that fills one packet. From then on the pages of
+/// this radio come that way.
+#[test]
+fn browser_that_drops_segments_gets_its_pages_in_one_packet() {
+    let cell = open_long_page(|browser| browser.segments = Segments::Ignores, 120);
+    let browser = &cell.radios[0].browser;
+    assert_eq!(text_of_parts(browser), whole_text());
+    assert_eq!((browser.assembled, browser.failures, browser.dropped_packets), (0, 0, 2));
+    assert!(browser.pages.len() >= 6 && browser.pages.iter().all(|page| page.len() <= 1400 - 4), "{} parts", browser.pages.len());
+}
+
+/// A browser that aborts an answer in several packets, because its WTP has no segmentation
+/// (WAP-224-WTP table 19): the user tries again and gets the page in parts of one packet.
+#[test]
+fn browser_that_aborts_segments_gets_its_pages_in_one_packet() {
+    let cell = open_long_page(|browser| browser.segments = Segments::Aborts, 120);
+    let browser = &cell.radios[0].browser;
+    assert_eq!(text_of_parts(browser), whole_text());
+    assert_eq!((browser.assembled, browser.aborts, browser.failures), (0, 1, 0));
+    assert!(browser.pages.iter().all(|page| page.len() <= 1400 - 4));
+}
+
+/// A browser whose Invoke has both trailer flags takes no segments (WAP-224-WTP table 12): the station
+/// names the 1 400 octets of one packet at the Connect, and its pages come in parts of that size.
+#[test]
+fn browser_without_segmentation_gets_its_pages_in_one_packet() {
+    Warnings::none_in(|| {
+        let cell = open_long_page(|browser| browser.segments = Segments::Refuses, 120);
+        let browser = &cell.radios[0].browser;
+        assert_eq!(text_of_parts(browser), whole_text());
+        assert_eq!((browser.client_sdu, browser.assembled, browser.failures), (1400, 0, 0));
+        assert!(browser.pages.len() >= 6 && browser.pages.iter().all(|page| page.len() <= 1400 - 4), "{} parts", browser.pages.len());
+    });
 }
 
 #[test]
@@ -652,7 +814,10 @@ fn radio_opens_a_page_that_the_brew_server_has_built_for_it() {
     // octets of WSP, and the page fills such an answer
     let browser = open_styled_page(6);
     let page = String::from_utf8_lossy(&browser.pages[0]);
-    assert_eq!((browser.client_sdu, page.len()), (1400, 1400 - 4 - 2), "Reply header and Cache-Control come off");
+    // The browser says that it takes its answers in segments, so the station names more than a packet
+    // carries. The page that the server has built for the radio fills one packet all the same.
+    assert_eq!((browser.client_sdu, page.len()), (8192, 1400 - 4 - 2), "Reply header and Cache-Control come off");
+    assert_eq!(browser.assembled, 0);
     let start = "<html><head><style type=\"text/css\">.t{color:#fff}</style></head><body><div class=\"t\">Radio 2320972 room ";
     assert!(page.starts_with(start) && page.ends_with("x</body></html>"), "{page}");
     assert_eq!((browser.content_types[0], browser.kept[0]), (0xC5, false));
@@ -668,7 +833,7 @@ fn radio_with_a_session_from_before_a_restart_connects_again() {
         let browser = open_styled_page_as(6, |browser| if resumes { browser.resume_session() } else { browser.keep_session() });
         assert_eq!(browser.reconnects, 1, "resumes: {resumes}");
         let page = String::from_utf8_lossy(&browser.pages[0]);
-        assert_eq!((browser.client_sdu, page.len()), (1400, 1400 - 4 - 2), "resumes: {resumes}");
+        assert_eq!((browser.client_sdu, page.len()), (8192, 1400 - 4 - 2), "resumes: {resumes}");
         assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
     }
 }
@@ -678,7 +843,7 @@ fn radio_with_a_shorter_link_gets_a_page_that_fits_it() {
     // TL-SDUs of 1 024 octets: FCS, SN-DATA header, IP, UDP and WTP headers come off (4 + 3 + 31)
     let browser = open_styled_page(5);
     let page = String::from_utf8_lossy(&browser.pages[0]);
-    assert_eq!((browser.client_sdu, page.len()), (1024 - 38, 1024 - 38 - 4 - 2));
+    assert_eq!((browser.client_sdu, page.len()), (8192, 1024 - 38 - 4 - 2));
     assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
 }
 

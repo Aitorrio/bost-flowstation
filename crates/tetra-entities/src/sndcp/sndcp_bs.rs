@@ -3,10 +3,10 @@ use super::web_gateway::{self, Source, WebGateway};
 use super::wap_ip::Markup;
 use super::{ip, wap_ip, wap_status};
 use crate::{MessageQueue, TetraEntityTrait, packet_data};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tetra_config::bluestation::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, EndpointId, LinkId, Sap, TdmaTime, TetraAddress, TxReporter};
+use tetra_core::{BitBuffer, EndpointId, LinkId, Sap, TdmaTime, TetraAddress, TxReporter, TxState, multiframes};
 use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
 use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
 use tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq;
@@ -41,6 +41,18 @@ const WAP_DEFAULT_RESPONSE_TTL: u8 = 32;
 /// Status pages fetched over WSP are budgeted to the 545-octet SDU less the 4-byte WSP Reply
 /// header; `serve_wsp_path` clamps further to the Openwave browser caps.
 const WAP_WSP_STATUS_MAX_BYTES: usize = 541;
+/// The text of a page in an answer that goes out in several packets
+const SEGMENTED_PART_OCTETS: usize = 4000;
+/// How long the browser has for the acknowledgement of a packet of such an answer, once the link has
+/// carried the packet, before the station sends it again, and how often it does. WAP-224-WTP
+/// appendix A has no values for TETRA: those for bearers with IP (3 s for a packet group, 8 times)
+/// assume a round trip of 3 s. The MS has to get the channel for its acknowledgement first, and it
+/// leaves the channel when the READY timer of 8 multiframes runs out, so the station waits for less
+/// than that. Not verified with a radio.
+const SEGMENT_RETRY: u32 = multiframes!(5);
+const SEGMENT_REPEATS: u8 = 2;
+/// A packet that the link has not carried after this time is given up
+const SEGMENT_PENDING: u32 = multiframes!(60);
 
 // PDCH timeslot policy (spec §5.3): a single SCCH/PDCH, releasing clears every slot. TS1 (the MCCH)
 // is never assigned. The PDCH sits on TS4 because voice circuits are handed out first-fit from TS2
@@ -132,10 +144,38 @@ struct WebRequest {
 
 /// What the station knows of the WSP session of a browser
 struct WspSession {
-    /// The largest WSP SDU the station has said at the Connect that it sends to the browser
+    /// The largest WSP SDU that goes to the browser in one packet
     client_sdu: usize,
+    /// The largest WSP SDU the station has said at the Connect that it sends to the browser. More
+    /// than `client_sdu` for a browser that takes its answers in segments.
+    message_sdu: usize,
+    /// An answer in segments has arrived
+    segments_proven: bool,
     /// The markup the browser has asked for in the headers of the session
     markup: Option<Markup>,
+}
+
+/// An answer that goes to the browser in several packets (WAP-224-WTP 7.14): the station sends the
+/// next one when the browser has acknowledged the one before
+struct Transfer {
+    route: Route,
+    nsapi: u64,
+    src: [u8; 4],
+    src_port: u16,
+    /// IP identification of the last datagram
+    ip_id: u16,
+    /// WTP transaction
+    tid: u16,
+    packets: Vec<Vec<u8>>,
+    /// The packet that the browser has to acknowledge
+    psn: usize,
+    /// Tells when the MS has that packet
+    receipt: Option<TxReporter>,
+    sent: TdmaTime,
+    /// Since when the MS has it, as far as the station has seen
+    carried: Option<TdmaTime>,
+    /// How often it has been sent again
+    repeats: u8,
 }
 
 struct Waiting {
@@ -153,6 +193,10 @@ pub struct Sndcp {
     waiting: Vec<Waiting>,
     /// The WSP sessions, by ISSI. A session outlasts the PDP context: the browser resumes it.
     wsp_sessions: BTreeMap<u32, WspSession>,
+    /// The answers that are going out in several packets, one for a radio at most
+    transfers: Vec<Transfer>,
+    /// The radios whose browser says that it takes answers in segments and does not
+    no_segments: BTreeSet<u32>,
 }
 
 impl Sndcp {
@@ -164,6 +208,8 @@ impl Sndcp {
             web: WebGateway::default(),
             waiting: Vec::new(),
             wsp_sessions: BTreeMap::new(),
+            transfers: Vec::new(),
+            no_segments: BTreeSet::new(),
         }
     }
 
@@ -345,6 +391,10 @@ impl Sndcp {
         packet_data::on_npdu_received(addr.ssi, npdu.len());
 
         let endpoint = self.wap_endpoint();
+        if let Some(event) = transfer_event(&endpoint, &npdu) {
+            self.on_transfer_event(queue, addr.ssi, event);
+            return;
+        }
         let client_max = client_sdu_max(ind);
         match session_event(&endpoint, &npdu, self.wsp_sessions.contains_key(&addr.ssi)) {
             // A browser that goes on with a session the station does not have, as after a restart of
@@ -363,6 +413,7 @@ impl Sndcp {
             Some(SessionEvent::Ended) => {
                 tracing::info!("SNDCP: WSP session of {:?} ended by the browser", addr);
                 self.wsp_sessions.remove(&addr.ssi);
+                self.transfers.retain(|transfer| transfer.route.addr.ssi != addr.ssi);
                 return;
             }
             None => {}
@@ -376,22 +427,40 @@ impl Sndcp {
             return;
         }
         let mut session_markup = session_markup;
-        if let Some((offered, markup)) = connect_offer(&endpoint, &npdu) {
-            let agreed = wap_ip::agreed_client_sdu(offered, client_max) as usize;
-            let pages = match markup {
+        // What the Connect-Reply names as the largest SDU that the station sends
+        let mut message_max = client_max;
+        if let Some(offer) = connect_offer(&endpoint, &npdu) {
+            let agreed = wap_ip::agreed_client_sdu(offer.client_sdu, client_max) as usize;
+            // A browser whose WTP takes segments, and that takes more than a packet carries, gets its
+            // larger answers in several packets (WAP-224-WTP 7.14, WAP-230-WSP 8.3.2.1)
+            if offer.segments && ind.advanced_link && !self.no_segments.contains(&addr.ssi) {
+                message_max = message_max.max(wap_ip::WSP_CLIENT_SDU_SEGMENTED);
+            }
+            let message = (wap_ip::agreed_client_sdu(offer.client_sdu, message_max) as usize).max(agreed);
+            let pages = match offer.markup {
                 Some(Markup::Xhtml) => "XHTML",
                 Some(Markup::Wmlc) => "WML in its binary form",
                 Some(Markup::Wml) => "WML as text",
                 None => "XHTML, the browser names no markup",
             };
-            tracing::info!("SNDCP: WSP session of {:?}: answers of up to {} octets, pages as {}", addr, agreed, pages);
-            self.wsp_sessions.insert(addr.ssi, WspSession { client_sdu: agreed, markup });
-            session_markup = markup;
+            let segments = if message > agreed { format!(", in several packets up to {message}") } else { String::new() };
+            tracing::info!("SNDCP: WSP session of {:?}: answers of up to {} octets{}, pages as {}", addr, agreed, segments, pages);
+            self.transfers.retain(|transfer| transfer.route.addr.ssi != addr.ssi);
+            self.wsp_sessions.insert(
+                addr.ssi,
+                WspSession {
+                    client_sdu: agreed,
+                    message_sdu: message,
+                    segments_proven: false,
+                    markup: offer.markup,
+                },
+            );
+            session_markup = offer.markup;
         }
         let snapshot = self.build_snapshot();
         let web = &self.web;
         let markup_of = |asked: Option<Markup>| web.markup(asked.or(session_markup));
-        let Some(datagram) = build_wap_response(&endpoint, &npdu, &snapshot, client_max, markup_of) else {
+        let Some(datagram) = build_wap_response(&endpoint, &npdu, &snapshot, message_max, markup_of) else {
             return; // not UDP, not for the gateway port, a WTP control PDU, or unsupported
         };
         self.send_datagram(queue, ind.into(), ind.advanced_link, nsapi, &datagram);
@@ -416,10 +485,39 @@ impl Sndcp {
         if self.waiting.iter().any(is_repeated) {
             return;
         }
-        let large = self.page_octets(request.route.addr.ssi);
-        match self.web.request(&source, &request.uri, request.sent.as_deref(), WAP_WSP_STATUS_MAX_BYTES, large, request.markup) {
+        let ssi = request.route.addr.ssi;
+        let is_same = |transfer: &Transfer| (transfer.route.addr.ssi, transfer.src_port, transfer.tid) == (ssi, request.src_port, request.tid);
+        if let Some(index) = self.transfers.iter().position(is_same) {
+            let transfer = &self.transfers[index];
+            let is_proven = self.wsp_sessions.get(&ssi).is_some_and(|session| session.segments_proven);
+            if transfer.psn > 0 || transfer.repeats == 0 || is_proven {
+                // The request comes again while its answer is on the way: the answer goes on
+                return;
+            }
+            // The browser has been sent the first packet more than once and still asks
+            self.transfers.remove(index);
+            self.refuse_segments(ssi);
+        }
+        // With a new request the browser has given up the one before
+        self.transfers.retain(|transfer| transfer.route.addr.ssi != ssi);
+        let room = self.room(ssi, request.advanced_link);
+        match self.web.request(&source, &request.uri, request.sent.as_deref(), room, request.markup) {
             web_gateway::Answer::Page(page) => self.send_web_page(queue, &request, &page),
             web_gateway::Answer::Loading(target) => self.waiting.push(Waiting { request, source, target }),
+        }
+    }
+
+    /// What an answer for the browser of the MS `issi` may have. Text and pictures fill one answer.
+    /// For a browser that takes its answers in segments they may be larger; a page that the Brew
+    /// server builds for the radio stays in one packet.
+    fn room(&self, issi: u32, advanced_link: bool) -> web_gateway::Room {
+        let one = self.page_octets(issi);
+        let session = self.wsp_sessions.get(&issi).filter(|_| advanced_link);
+        let message = session.map_or(0, |session| session.message_sdu).saturating_sub(wap_ip::WSP_REPLY_OCTETS);
+        web_gateway::Room {
+            text: if message > one { SEGMENTED_PART_OCTETS.min(message) } else { one },
+            built: one,
+            picture: message.max(one),
         }
     }
 
@@ -433,6 +531,33 @@ impl Sndcp {
     fn send_web_page(&mut self, queue: &mut MessageQueue, request: &WebRequest, page: &web_gateway::Reply) {
         let endpoint = self.wap_endpoint();
         let reply = if page.is_live { wap_ip::wsp_live_reply } else { wap_ip::wsp_reply };
+        let wsp = reply(page.content_type, &page.body);
+        let ssi = request.route.addr.ssi;
+        // More than one packet carries: in segments, for a browser that takes them. A Segmented
+        // Result has one octet more in front than a Result.
+        let session = self.wsp_sessions.get(&ssi).filter(|session| request.advanced_link && session.message_sdu > session.client_sdu);
+        let packets = session.filter(|session| wsp.len() > session.client_sdu).and_then(|session| wap_ip::wtp_result_packets(request.tid, &wsp, session.client_sdu - 1));
+        if let Some(packets) = packets {
+            tracing::info!("SNDCP: -> WAP response to {:?} of {} octets in {} packets", request.route.addr, wsp.len(), packets.len());
+            let mut transfer = Transfer {
+                route: request.route,
+                nsapi: request.nsapi,
+                src: request.src,
+                src_port: request.src_port,
+                ip_id: request.ip_id,
+                tid: request.tid,
+                packets,
+                psn: 0,
+                receipt: None,
+                sent: self.dltime,
+                carried: None,
+                repeats: 0,
+            };
+            self.send_packet(queue, &mut transfer, false);
+            self.transfers.retain(|other| other.route.addr.ssi != ssi);
+            self.transfers.push(transfer);
+            return;
+        }
         let datagram = ip::build_ipv4_udp(
             endpoint.address,
             request.src,
@@ -440,18 +565,121 @@ impl Sndcp {
             request.src_port,
             request.ip_id.wrapping_add(1),
             endpoint.response_ttl,
-            &wap_ip::wtp_result(request.tid, &reply(page.content_type, &page.body)),
+            &wap_ip::wtp_result(request.tid, &wsp),
         );
         self.send_datagram(queue, request.route, request.advanced_link, request.nsapi, &datagram);
+    }
+
+    /// Sends the packet of `transfer` that the browser has to acknowledge next, `again` with the
+    /// re-transmission indicator
+    fn send_packet(&mut self, queue: &mut MessageQueue, transfer: &mut Transfer, again: bool) {
+        let endpoint = self.wap_endpoint();
+        let packet = &transfer.packets[transfer.psn];
+        let packet = if again { wap_ip::wtp_retransmitted(packet) } else { packet.clone() };
+        transfer.ip_id = transfer.ip_id.wrapping_add(1);
+        let datagram = ip::build_ipv4_udp(endpoint.address, transfer.src, endpoint.port, transfer.src_port, transfer.ip_id, endpoint.response_ttl, &packet);
+        transfer.receipt = self.send_datagram(queue, transfer.route, true, transfer.nsapi, &datagram);
+        transfer.sent = self.dltime;
+        transfer.carried = None;
+    }
+
+    /// What the browser says to an answer in several packets (WAP-224-WTP 7.14.3 and 7.14.4)
+    fn on_transfer_event(&mut self, queue: &mut MessageQueue, ssi: u32, event: wap_ip::WapRequest) {
+        let (wap_ip::WapRequest::WtpAck { tid, .. } | wap_ip::WapRequest::WtpNack { tid, .. } | wap_ip::WapRequest::WtpAbort { tid, .. }) = event else {
+            return;
+        };
+        let Some(index) = self.transfers.iter().position(|transfer| transfer.route.addr.ssi == ssi && transfer.tid == tid) else {
+            return; // the acknowledgement of an answer in one packet
+        };
+        let mut transfer = self.transfers.remove(index);
+        match event {
+            // An Ack that names another packet has come twice. One that names none stands for the
+            // packet that is awaited.
+            wap_ip::WapRequest::WtpAck { psn, .. } if psn.is_none_or(|psn| usize::from(psn) == transfer.psn) => {
+                transfer.psn += 1;
+                transfer.repeats = 0;
+                if transfer.psn < transfer.packets.len() {
+                    self.send_packet(queue, &mut transfer, false);
+                    self.transfers.push(transfer);
+                } else {
+                    tracing::info!("SNDCP: the browser of {ssi} has the answer in {} packets", transfer.packets.len());
+                    if let Some(session) = self.wsp_sessions.get_mut(&ssi) {
+                        session.segments_proven = true;
+                    }
+                }
+            }
+            wap_ip::WapRequest::WtpAck { .. } => self.transfers.push(transfer),
+            // Every packet is a group of its own, so it is the packet that is awaited
+            wap_ip::WapRequest::WtpNack { missing, .. } => {
+                if missing.is_empty() || missing.iter().any(|&psn| usize::from(psn) == transfer.psn) {
+                    self.send_packet(queue, &mut transfer, true);
+                }
+                self.transfers.push(transfer);
+            }
+            wap_ip::WapRequest::WtpAbort { refuses_segments, .. } => {
+                tracing::info!("SNDCP: the browser of {ssi} has aborted the answer at packet {} of {}", transfer.psn, transfer.packets.len());
+                if refuses_segments {
+                    self.refuse_segments(ssi);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The browser of this radio gets its answers in one packet from now on
+    fn refuse_segments(&mut self, ssi: u32) {
+        tracing::info!("SNDCP: the browser of {ssi} takes no answer in several packets, its pages come in parts of one packet");
+        self.no_segments.insert(ssi);
+        if let Some(session) = self.wsp_sessions.get_mut(&ssi) {
+            session.message_sdu = session.client_sdu;
+        }
+    }
+
+    /// Sends the packets again that the browsers have not acknowledged in time, and gives up those
+    /// that the link has not carried or that stay without an answer
+    fn tick_transfers(&mut self, queue: &mut MessageQueue) {
+        let now = self.dltime;
+        for mut transfer in std::mem::take(&mut self.transfers) {
+            let ssi = transfer.route.addr.ssi;
+            match transfer.receipt.as_ref().map(TxReporter::get_state) {
+                Some(TxState::Discarded | TxState::Lost) => {
+                    tracing::info!("SNDCP: the link to {ssi} has lost packet {} of an answer in {}", transfer.psn, transfer.packets.len());
+                    continue;
+                }
+                // On its way: the MS has it when the link has got its acknowledgement
+                Some(TxState::Pending | TxState::Transmitted) => {
+                    if (now.diff(transfer.sent) as u32) < SEGMENT_PENDING {
+                        self.transfers.push(transfer);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let carried = *transfer.carried.get_or_insert(now);
+            if (now.diff(carried) as u32) < SEGMENT_RETRY {
+                self.transfers.push(transfer);
+            } else if transfer.repeats < SEGMENT_REPEATS && self.sessions.is_ready(ssi) {
+                transfer.repeats += 1;
+                tracing::info!("SNDCP: no acknowledgement of {ssi} for packet {} of {}, sending it again", transfer.psn, transfer.packets.len());
+                self.send_packet(queue, &mut transfer, true);
+                self.transfers.push(transfer);
+            } else {
+                tracing::info!("SNDCP: {ssi} has not acknowledged packet {} of {}, giving up the answer", transfer.psn, transfer.packets.len());
+                // A browser that has never acknowledged a packet of an answer in segments takes none
+                if !self.wsp_sessions.get(&ssi).is_some_and(|session| session.segments_proven) && transfer.repeats >= SEGMENT_REPEATS {
+                    self.refuse_segments(ssi);
+                }
+            }
+        }
     }
 
     /// Answers the radios whose web page has arrived
     fn answer_waiting(&mut self, queue: &mut MessageQueue) {
         self.web.collect();
         for waiting in std::mem::take(&mut self.waiting) {
-            let large = self.page_octets(waiting.request.route.addr.ssi);
+            let room = self.room(waiting.request.route.addr.ssi, waiting.request.advanced_link);
             let asked = waiting.request.markup;
-            let Some(page) = self.web.page(&waiting.source, &waiting.target, WAP_WSP_STATUS_MAX_BYTES, large, asked) else {
+            let Some(page) = self.web.page(&waiting.source, &waiting.target, room, asked) else {
                 self.waiting.push(waiting);
                 continue;
             };
@@ -465,8 +693,8 @@ impl Sndcp {
     }
 
     /// Sends a datagram to the MS the way its request came: as SN-DATA over its advanced link, or as
-    /// SN-UNITDATA over the basic link
-    fn send_datagram(&mut self, queue: &mut MessageQueue, route: Route, advanced_link: bool, nsapi: u64, datagram: &[u8]) {
+    /// SN-UNITDATA over the basic link. Over the advanced link the receipt tells when it has arrived.
+    fn send_datagram(&mut self, queue: &mut MessageQueue, route: Route, advanced_link: bool, nsapi: u64, datagram: &[u8]) -> Option<TxReporter> {
         let addr = route.addr;
         packet_data::on_npdu_sent(addr.ssi, datagram.len());
         tracing::info!(
@@ -487,13 +715,15 @@ impl Sndcp {
                     main_address: addr,
                     tl_sdu: build_downlink_data_sdu(SN_PDU_DATA, nsapi, datagram),
                     air_interface_encryption: None,
-                    tx_reporter: Some(receipt),
+                    tx_reporter: Some(receipt.clone()),
                 }),
             });
+            Some(receipt)
         } else {
             self.sessions.sending(self.dltime, addr, None);
             let sdu = build_downlink_data_sdu(SN_PDU_UNITDATA, nsapi, datagram);
             self.send_sndcp_downlink(queue, route, sdu, None, None);
+            None
         }
     }
 
@@ -603,14 +833,32 @@ fn client_sdu_max(ind: &LtpdMleUnitdataInd) -> u32 {
     sdu.clamp(wap_ip::WSP_CONNECT_REPLY_SDU_MAX, wap_ip::WSP_CLIENT_SDU_LARGE)
 }
 
-/// The Client-SDU a browser names in its WSP Connect, when `npdu` is one for the gateway
-fn connect_offer(endpoint: &wap_ip::WapEndpoint, npdu: &[u8]) -> Option<(u32, Option<Markup>)> {
+/// What a browser offers in its WSP Connect
+struct ConnectOffer {
+    client_sdu: u32,
+    markup: Option<Markup>,
+    /// Its WTP takes messages in segments
+    segments: bool,
+}
+
+/// The offer of a browser, when `npdu` is a WSP Connect for the gateway
+fn connect_offer(endpoint: &wap_ip::WapEndpoint, npdu: &[u8]) -> Option<ConnectOffer> {
     let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
     let udp = ip::parse_udp(ipv4.payload).ok().filter(|udp| udp.dst_port == endpoint.port)?;
     match wap_ip::classify(udp.payload) {
-        wap_ip::WapRequest::WtpWspConnect { client_sdu, markup, .. } => Some((client_sdu, markup)),
+        wap_ip::WapRequest::WtpWspConnect {
+            client_sdu, markup, segments, ..
+        } => Some(ConnectOffer { client_sdu, markup, segments }),
         _ => None,
     }
+}
+
+/// The WTP Ack, Negative Ack or Abort of a browser, when `npdu` is one for the gateway
+fn transfer_event(endpoint: &wap_ip::WapEndpoint, npdu: &[u8]) -> Option<wap_ip::WapRequest> {
+    let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
+    let udp = ip::parse_udp(ipv4.payload).ok().filter(|udp| udp.dst_port == endpoint.port)?;
+    let event = wap_ip::classify(udp.payload);
+    matches!(event, wap_ip::WapRequest::WtpAck { .. } | wap_ip::WapRequest::WtpNack { .. } | wap_ip::WapRequest::WtpAbort { .. }).then_some(event)
 }
 
 /// What a request of a browser means for its WSP session
@@ -696,7 +944,9 @@ fn build_wap_response(
             // Raw-UDP path: the rendered page is the UDP payload directly (no WTP/WSP framing).
             wap_status::render_wml2_status(snapshot, wap_status::DEFAULT_WAP_STATUS_MAX_BYTES).ok()?
         }
-        wap_ip::WapRequest::WtpControlNoResponse { .. }
+        wap_ip::WapRequest::WtpAck { .. }
+        | wap_ip::WapRequest::WtpNack { .. }
+        | wap_ip::WapRequest::WtpAbort { .. }
         | wap_ip::WapRequest::WtpWspDisconnect { .. }
         | wap_ip::WapRequest::Unsupported { .. } => return None,
     };
@@ -1028,6 +1278,9 @@ impl TetraEntityTrait for Sndcp {
         self.dltime = ts;
         if self.is_loading() {
             self.answer_waiting(queue);
+        }
+        if !self.transfers.is_empty() {
+            self.tick_transfers(queue);
         }
         let ended = if self.sessions.is_empty() {
             Vec::new()

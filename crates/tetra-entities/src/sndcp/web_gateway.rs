@@ -177,6 +177,16 @@ impl Reply {
     }
 }
 
+/// What an answer for a radio may have, in octets of its body
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// The text of a page with its links and forms
+    pub text: usize,
+    /// A page that the Brew server has built for the radio
+    pub built: usize,
+    pub picture: usize,
+}
+
 pub enum Answer {
     Page(Reply),
     /// Ask [`WebGateway::page`] for it later
@@ -321,10 +331,9 @@ impl WebGateway {
         }
     }
 
-    /// Answers the request for `uri` of a radio with at most `max` octets. A page that the Brew server
-    /// has built for the radio may have `large` octets, which is not less. `sent`: what a form sends to
-    /// the page with POST. `asked`: the markup its browser has asked for.
-    pub fn request(&mut self, source: &Source, uri: &str, sent: Option<&[u8]>, max: usize, large: usize, asked: Option<Markup>) -> Answer {
+    /// Answers the request for `uri` of a radio with what `room` has. `sent`: what a form sends to the
+    /// page with POST. `asked`: the markup its browser has asked for.
+    pub fn request(&mut self, source: &Source, uri: &str, sent: Option<&[u8]>, room: Room, asked: Option<Markup>) -> Answer {
         self.collect();
         let start = &source.start;
         let (url, site, page, sent) = self
@@ -351,7 +360,7 @@ impl WebGateway {
             site,
             page,
         };
-        if let Some(page) = self.page(source, &target, max, large, asked) {
+        if let Some(page) = self.page(source, &target, room, asked) {
             return Answer::Page(page);
         }
         let markup = self.markup(asked);
@@ -365,7 +374,7 @@ impl WebGateway {
             // whoever writes the pages of the Brew server.
             let is_linked = source.login.is_some();
             // A browser of WAP 1 takes none of what the server builds for a radio
-            let room = if markup == Markup::Xhtml { large.saturating_sub(WSP_LIVE_OCTETS + STYLED_FRAME_OCTETS) } else { 0 };
+            let room = if markup == Markup::Xhtml { room.built.saturating_sub(WSP_LIVE_OCTETS + STYLED_FRAME_OCTETS) } else { 0 };
             let spawned = std::thread::Builder::new().name("wap-page".into()).spawn(move || {
                 let sent = sent.as_deref();
                 let _ = tx.send(match login {
@@ -437,13 +446,14 @@ impl WebGateway {
     }
 
     /// `None` as long as it is being loaded
-    pub fn page(&mut self, source: &Source, target: &Target, max: usize, large: usize, asked: Option<Markup>) -> Option<Reply> {
+    pub fn page(&mut self, source: &Source, target: &Target, room: Room, asked: Option<Markup>) -> Option<Reply> {
+        let (max, large) = (room.text, room.built);
         let markup = self.markup(asked);
         let kept = self.documents.get_mut(&target.key)?;
         kept.is_shown = true;
         let document = match &kept.content {
             Ok(Content::Document(document)) => document,
-            Ok(Content::Picture(picture)) if picture.body.len() <= max => return Some(picture.clone()),
+            Ok(Content::Picture(picture)) if picture.body.len() <= room.picture => return Some(picture.clone()),
             Ok(Content::Picture(_)) => return Some(self.failure(source, target, &LoadError::PictureTooLarge, markup)),
             Err(e) => {
                 let e = e.clone();
@@ -751,12 +761,17 @@ mod tests {
 
     /// For a radio whose browser has asked for `asked`
     fn reply_as(web: &mut WebGateway, source: &Source, uri: &str, large: usize, asked: Option<Markup>) -> Reply {
-        let reply = match web.request(source, uri, None, MAX, large, asked) {
+        let room = Room {
+            text: MAX,
+            built: large,
+            picture: MAX,
+        };
+        let reply = match web.request(source, uri, None, room, asked) {
             Answer::Page(reply) => reply,
             Answer::Loading(target) => loop {
                 std::thread::sleep(Duration::from_millis(2));
                 web.collect();
-                if let Some(reply) = web.page(source, &target, MAX, large, asked) {
+                if let Some(reply) = web.page(source, &target, room, asked) {
                     break reply;
                 }
             },
@@ -768,12 +783,17 @@ mod tests {
 
     /// The path behind the link with this text
     fn reply_to_form(web: &mut WebGateway, source: &Source, uri: &str, sent: &[u8]) -> Reply {
-        match web.request(source, uri, Some(sent), MAX, MAX, None) {
+        let room = Room {
+            text: MAX,
+            built: MAX,
+            picture: MAX,
+        };
+        match web.request(source, uri, Some(sent), room, None) {
             Answer::Page(reply) => reply,
             Answer::Loading(target) => loop {
                 std::thread::sleep(Duration::from_millis(2));
                 web.collect();
-                if let Some(reply) = web.page(source, &target, MAX, MAX, None) {
+                if let Some(reply) = web.page(source, &target, room, None) {
                     break reply;
                 }
             },
@@ -1114,6 +1134,27 @@ mod tests {
         let picture = reply_from(&mut web, &source, paths[1]);
         assert_eq!((picture.content_type, picture.body), (0xA1, vec![0, 0, 8, 1, 0xAA]));
         assert!(get_from(&mut web, &source, paths[2]).contains("Picture too large"));
+    }
+
+    #[test]
+    fn larger_picture_is_passed_on_to_a_browser_that_takes_larger_answers() {
+        let (server, _) = brew_server();
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        let menu = get_from(&mut web, &source, "/");
+        let page = get_from(&mut web, &source, &link(&menu, "map"));
+        let big = page.split("<img src=\"").nth(3).unwrap().split('"').next().unwrap().to_string();
+        assert!(get_from(&mut web, &source, &big).contains("Picture too large"), "one answer of one packet");
+        // The same picture for a browser that takes answers of several packets
+        let room = Room {
+            text: MAX,
+            built: MAX,
+            picture: MAX + 1,
+        };
+        let Answer::Page(picture) = web.request(&source, &big, None, room, None) else {
+            panic!("the picture is kept");
+        };
+        assert_eq!((picture.content_type, picture.body), (WSP_CT_GIF, vec![0x47; MAX + 1]));
     }
 
     #[test]

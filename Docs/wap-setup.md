@@ -118,8 +118,8 @@ page over its own internet connection.
 - The station passes on **text, links and forms** (see *Forms: input fields on a
   page* below). Pictures, scripts and logins are left out, so simple pages work
   best. WML pages work too.
-- A long page comes in parts of about half a kilobyte, with `<<` and `>>` at the
-  end. `Home` leads back to the start page.
+- A long page comes in parts, with `<<` and `>>` at the end. `Home` leads back to
+  the start page. How large a part is: see *Long pages and larger pictures* below.
 - Links work within **the same web site** (the same host, or one below it, on the
   same port). Everything else is shown as text, so radios reach neither the rest
   of the internet nor your network. A web server in your own network works if you
@@ -171,6 +171,27 @@ names.
   task that sends it. Decks with several cards are shown as one page, and timers
   and events of WML are left out.
 - Not yet confirmed on a radio.
+
+## Long pages and larger pictures
+
+An answer to the radio has to fit into one packet, unless the browser of the radio
+takes an answer in several packets (segmentation of WTP, WAP-224-WTP clause
+7.14). Where it does, the station uses that:
+
+- The text of a web page comes in parts of up to 4000 octets instead of one
+  packet each, so a long page needs fewer steps.
+- A picture that a link leads to, or that a page of the Brew server shows, is
+  passed on up to about 8 kB instead of one packet.
+- The station sends one packet, waits for the acknowledgement of the browser and
+  sends the next. A packet without an acknowledgement is sent again, twice at most.
+- A browser that says at its start that it takes no such answers gets everything
+  in one packet, as before. One that says it does but then stays silent or aborts
+  loses that one page: load it again. The station remembers the radio until its
+  own restart and answers it in one packet from then on.
+- Pages that the Brew server builds for the radio stay in one packet.
+- It needs the advanced link, as the pages in colour do.
+- Tested with simulated radios, and the packets are checked with Wireshark. Not
+  yet confirmed on a radio.
 
 ## Pages of the Brew server
 
@@ -244,6 +265,11 @@ versions did not notice and answered with text pages until the radio was
 switched off and on. The station now tells the browser that it has no such
 session (WAP-230-WSP clause 7.1.5), and the browser connects again. If a radio
 still shows text only, or an error, switch it off and on once.
+
+**A long page fails once, and from then on pages come in short parts**
+The browser of the radio said it takes answers in several packets and then did
+not acknowledge them. The station has noticed and answers this radio in one
+packet until the station restarts. Nothing to set; load the page again.
 
 **Only one of two radios gets packet data**
 Both are programmed with the same fixed IP address. The station gives an
