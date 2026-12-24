@@ -191,6 +191,15 @@ takes an answer in several packets (segmentation of WTP, WAP-224-WTP clause
   loses that one page: load it again. The station remembers the radio until its
   own restart and answers it in one packet from then on.
 - Pages that the Brew server builds for the radio stay in one packet.
+- The station tells the Brew server how large a picture may be for the asking
+  radio: one packet of its session, or about 8 kB where the browser takes an
+  answer in several packets. A server that knows this (brew-server 2.0.15 with
+  *Larger pictures*, its page WAP, Settings) cuts its maps and own pictures into
+  fewer parts, down to one picture without lines between parts. If the browser
+  then refuses the answer in several packets, the station also drops what it
+  keeps of the server for that radio: the picture fails once, and the next page
+  shows it in parts again. If a radio shows no pictures at all since this,
+  switch *Larger pictures* off on the server.
 - It needs the advanced link, as the pages in colour do.
 - Tested with simulated radios, and the packets are checked with Wireshark. Not
   yet confirmed on a radio.
@@ -239,8 +248,10 @@ server's dashboard under Integrations, **WAP**, with rights per ISSI.
   it and do not lead into your network.
 - With Fleet Control the choice can also be made on the server (Fleet Control, Edit,
   card **WAP / packet data**). It applies at once and replaces what was set here.
-- Small pictures of these pages (PNG, GIF, JPEG, WBMP, up to 541 octets each) are
-  passed on. Whether they appear depends on the radio.
+- Pictures of these pages (PNG, GIF, JPEG, WBMP) are passed on where they fit
+  into an answer to the radio: 541 octets with small answers, more with larger
+  ones (see *Long pages and larger pictures*). Whether they appear depends on
+  the radio.
 - The pages show what the server has now: the station tells the browser of the
   radio not to keep them, and loads a page again once the radio has gone on to
   another one. Until then it keeps a page for 30 seconds, for its further parts.

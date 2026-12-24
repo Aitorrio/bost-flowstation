@@ -649,6 +649,8 @@ impl Sndcp {
         if let Some(session) = self.wsp_sessions.get_mut(&ssi) {
             session.message_sdu = session.client_sdu;
         }
+        // The Brew server has cut its pictures for answers of several packets
+        self.web.forget(ssi);
     }
 
     /// Sends the packets again that the browsers have not acknowledged in time, and gives up those

@@ -30,6 +30,9 @@ const ISSI_HEADER: &str = "X-Brew-Issi";
 /// Tells the Brew server how many octets of a page the station can pass on to this radio in one
 /// answer: style sheet and content, with 11 octets for the address of each link and picture
 const ROOM_HEADER: &str = "X-Brew-Wap-Room";
+/// Tells the Brew server how many octets a picture for this radio may have: more than one small packet
+/// where the browser takes larger answers. The server cuts its maps and pictures to it.
+const PICTURE_HEADER: &str = "X-Brew-Wap-Picture";
 /// With this the Brew server marks a page that it has built for the browser of a radio and that fits
 /// the room: its markup is passed on
 const PAGE_HEADER: &str = "X-Brew-Wap-Page";
@@ -419,12 +422,13 @@ impl WebGateway {
             // whoever writes the pages of the Brew server, a typed address from whoever holds the radio.
             let (is_linked, is_typed) = (source.login.is_some() || source.typed, source.typed);
             let is_allowed = self.allowed();
-            // A browser of WAP 1 takes none of what the server builds for a radio
+            // A browser of WAP 1 takes none of what the server builds for a radio, and no pictures
+            let picture = if markup == Markup::Xhtml { room.picture } else { 0 };
             let room = if markup == Markup::Xhtml { room.built.saturating_sub(WSP_LIVE_OCTETS + STYLED_FRAME_OCTETS) } else { 0 };
             let spawned = std::thread::Builder::new().name("wap-page".into()).spawn(move || {
                 let sent = sent.as_deref();
                 let _ = tx.send(match login {
-                    Some(login) => load_brew_page(&url, sent, &login, room),
+                    Some(login) => load_brew_page(&url, sent, &login, room, picture),
                     None if is_linked => load_linked(&site, url, sent, is_typed, is_allowed),
                     None => load(&site, &url, sent),
                 });
@@ -503,6 +507,12 @@ impl WebGateway {
             };
             documents.remove(&oldest);
         }
+    }
+
+    /// What is kept of the Brew server for the radio `issi` is loaded again when it is asked for: its
+    /// pictures were cut for a browser that takes larger answers than this one has turned out to
+    pub fn forget(&mut self, issi: u32) {
+        self.documents.retain(|key, _| key.issi != Some(issi));
     }
 
     /// `None` as long as it is being loaded
@@ -630,7 +640,7 @@ fn failed(e: reqwest::Error) -> LoadError {
 }
 
 /// A page of the Brew server, with the HTTP digest login of the station as at the Brew login
-fn load_brew_page(url: &Url, sent: Option<&[u8]>, login: &Login, room: usize) -> Loaded {
+fn load_brew_page(url: &Url, sent: Option<&[u8]>, login: &Login, room: usize, picture: usize) -> Loaded {
     // Trusts the same certificates as the Brew connection
     let mut builder = client(reqwest::redirect::Policy::none());
     if url.scheme() == "https" {
@@ -662,6 +672,7 @@ fn load_brew_page(url: &Url, sent: Option<&[u8]>, login: &Login, room: usize) ->
         params.get("opaque").map(String::as_str),
     );
     let request = ask(&client, url, sent).header(AUTHORIZATION, authorization).header(ISSI_HEADER, login.issi).header(ROOM_HEADER, room);
+    let request = if picture > 0 { request.header(PICTURE_HEADER, picture) } else { request };
     let response = request.send().map_err(failed)?;
     // Its refusals are pages for the radio too
     read(response, true)
@@ -1088,8 +1099,10 @@ mod tests {
                 "/brew/wap" => html(&format!(
                     "Radio {issi}<br><a href=/brew/wap/closed>closed</a><a href=/brew/session>session</a><a href=http://127.0.0.1:1/>router</a>\
                      <a href=/brew/wap/map>map</a><a href=/brew/wap/long>long</a><a href=/brew/wap/styled>styled</a>\
-                     <a href=/brew/wap/wide>wide</a><a href=/brew/wap/search>search</a>"
+                     <a href=/brew/wap/wide>wide</a><a href=/brew/wap/search>search</a><a href=/brew/wap/sizes>sizes</a>"
                 )),
+                // It says how large a picture the station has named for the radio
+                "/brew/wap/sizes" => html(&format!("Picture {}", value("x-brew-wap-picture").unwrap_or_else(|| "none".to_string()))),
                 // An own page with a form that leads to another site
                 "/brew/wap/search" => html("Search<form action=http://127.0.0.1:1/find><input name=q><input type=submit value=Go></form>"),
                 // Built for the radio, and it says how much room the station has named
@@ -1219,6 +1232,45 @@ mod tests {
             panic!("the picture is kept");
         };
         assert_eq!((picture.content_type, picture.body), (WSP_CT_GIF, vec![0x47; MAX + 1]));
+    }
+
+    #[test]
+    fn brew_server_is_told_how_large_a_picture_may_be() {
+        let (server, _) = brew_server();
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        let sizes = link(&get_from(&mut web, &source, "/"), "sizes");
+        let ask = |web: &mut WebGateway, picture: usize, asked: Option<Markup>| {
+            let room = Room {
+                text: MAX,
+                built: MAX,
+                picture,
+            };
+            let reply = match web.request(&source, &sizes, None, room, asked) {
+                Answer::Page(reply) => reply,
+                Answer::Loading(target) => loop {
+                    std::thread::sleep(Duration::from_millis(2));
+                    web.collect();
+                    if let Some(reply) = web.page(&source, &target, room, asked) {
+                        break reply;
+                    }
+                },
+            };
+            String::from_utf8_lossy(&reply.body).to_string()
+        };
+        // A browser that takes answers of several packets
+        assert!(ask(&mut web, 8188, None).contains("Picture 8188"));
+        // The page is kept for a while. Once the browser has turned out to take one packet only, it
+        // is loaded again, and the server hears of the smaller room.
+        assert!(ask(&mut web, 1396, None).contains("Picture 8188"));
+        web.forget(2320973);
+        assert!(ask(&mut web, 1396, None).contains("Picture 8188"), "the pages of another radio");
+        web.forget(2320972);
+        assert!(ask(&mut web, 1396, None).contains("Picture 1396"));
+        // A browser of WAP 1 gets no pictures, so none is named
+        web.forget(2320972);
+        let deck = ask(&mut web, 1396, Some(Markup::Wml));
+        assert!(deck.contains("Picture none"), "{deck}");
     }
 
     #[test]

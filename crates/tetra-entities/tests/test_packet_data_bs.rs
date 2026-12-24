@@ -797,6 +797,112 @@ fn brew_server() -> u16 {
     port
 }
 
+/// A Brew server that cuts its map to what the station names for a picture of this radio: one picture
+/// of 5 000 octets where that fits, three strips of one small packet otherwise. Its page says what
+/// was named.
+fn sized_brew_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 2048];
+            let length = stream.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
+            let path = head.split(' ').nth(1).unwrap();
+            let value = |name: &str| head.lines().find_map(|line| line.strip_prefix(name));
+            let named: usize = value("x-brew-wap-picture: ").map_or(0, |octets| octets.trim().parse().unwrap());
+            let (status, body) = match value("x-brew-issi: ") {
+                Some(_) if path == "/brew/wap/whole.png" => ("200 OK", sized_picture(5000)),
+                Some(_) if path.starts_with("/brew/wap/strip-") => ("200 OK", sized_picture(541)),
+                Some(issi) if head.contains("authorization: digest username=\"100001\"") => {
+                    let pictures = match named {
+                        5000.. => "<img src=/brew/wap/whole.png alt=Map>".to_string(),
+                        _ => (0..3).map(|strip| format!("<img src=/brew/wap/strip-{strip}.png alt=Map>")).collect(),
+                    };
+                    ("200 OK", format!("<p>Radio {issi} picture {named}</p>{pictures}").into_bytes())
+                }
+                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", Vec::new()),
+            };
+            let kind = if path.ends_with(".png") { "image/png" } else { "text/html" };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.into_bytes(), body].concat());
+        }
+    });
+    port
+}
+
+fn sized_picture(octets: u32) -> Vec<u8> {
+    (0..octets).map(|i| (i * 7) as u8).collect()
+}
+
+/// The page of [`sized_brew_server`] on a radio, and then each of its pictures. Returns what the
+/// station has named for a picture and the paths of the pictures.
+fn open_map_of_sized_server(cell: &mut Cell, seconds: u32) -> (String, Vec<String>) {
+    cell.radios[0].browser.path = "/".to_string();
+    if cell.radios[0].browser.pages.is_empty() {
+        cell.run_until(seconds, Cell::all_pages_arrived);
+    } else {
+        cell.radios[0].browser.open(1);
+        cell.run_until(seconds, Cell::all_pages_arrived);
+    }
+    let page = String::from_utf8_lossy(cell.radios[0].browser.pages.last().unwrap()).to_string();
+    let named = page.split("picture ").nth(1).unwrap_or_else(|| panic!("{page}")).split('<').next().unwrap().to_string();
+    let paths: Vec<String> = page.split("<img src=\"").skip(1).map(|rest| rest.split('"').next().unwrap().to_string()).collect();
+    for path in &paths {
+        cell.radios[0].browser.path = path.clone();
+        cell.radios[0].browser.open(1);
+        cell.run_until(seconds, Cell::all_pages_arrived);
+    }
+    (named, paths)
+}
+
+/// The station tells the Brew server how large a picture may be for the radio that asks. A browser
+/// that takes answers of several packets gets the map as one picture, one that takes a packet of
+/// 1 400 octets gets it in strips, as before.
+#[test]
+fn brew_server_cuts_its_map_for_what_the_browser_takes() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        show_brew_server(&mut cell, sized_brew_server(), 100001, "secret");
+        let (named, paths) = open_map_of_sized_server(&mut cell, 60);
+        let browser = &cell.radios[0].browser;
+        assert_eq!((named.as_str(), paths.len()), ("8188", 1), "the Client-SDU of 8 192 without the Reply header");
+        assert_eq!((browser.content_types[1], &browser.pages[1]), (0xA0, &sized_picture(5000)));
+        assert_eq!((browser.assembled, browser.failures), (1, 0), "the picture came in several packets");
+
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        show_brew_server(&mut cell, sized_brew_server(), 100001, "secret");
+        cell.radios[0].browser.segments = Segments::Refuses;
+        let (named, paths) = open_map_of_sized_server(&mut cell, 60);
+        let browser = &cell.radios[0].browser;
+        assert_eq!((named.as_str(), paths.len()), ("1396", 3), "one packet of 1 400 octets without the Reply header");
+        assert!(browser.pages[1..].iter().all(|strip| *strip == sized_picture(541)) && browser.pages.len() == 4);
+        assert_eq!((browser.assembled, browser.failures), (0, 0));
+    });
+}
+
+/// A browser that says it takes answers of several packets and then aborts them: the one picture
+/// fails once. The station then names the room of one packet, and the map comes in strips.
+#[test]
+fn browser_that_aborts_segments_gets_the_map_in_strips_the_next_time() {
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    show_brew_server(&mut cell, sized_brew_server(), 100001, "secret");
+    cell.radios[0].browser.segments = Segments::Aborts;
+    let (named, paths) = open_map_of_sized_server(&mut cell, 120);
+    assert_eq!((named.as_str(), paths.len()), ("8188", 1));
+    let browser = &cell.radios[0].browser;
+    assert_eq!((browser.aborts, browser.assembled), (1, 0));
+    assert_ne!(browser.pages[1], sized_picture(5000), "the picture did not arrive");
+    // The user opens the map again
+    let (named, paths) = open_map_of_sized_server(&mut cell, 120);
+    let browser = &cell.radios[0].browser;
+    assert_eq!((named.as_str(), paths.len()), ("1396", 3));
+    let strips = &browser.pages[browser.pages.len() - 3..];
+    assert!(strips.iter().all(|strip| *strip == sized_picture(541)), "{:?}", strips.iter().map(Vec::len).collect::<Vec<_>>());
+    assert_eq!((browser.aborts, browser.assembled), (1, 0));
+}
+
 /// A Brew server whose menu is built for the browser of the radio. It fills the room that the station
 /// has named for it to the last octet.
 fn styled_brew_server() -> u16 {
