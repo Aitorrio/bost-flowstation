@@ -115,8 +115,9 @@ the next request on, without a restart. The homepage in the radio stays as it is
 the radio only ever talks to the gateway address, and the station loads the web
 page over its own internet connection.
 
-- The station passes on **text and links**. Pictures, scripts, forms and logins
-  are left out, so simple pages work best. WML pages work too.
+- The station passes on **text, links and forms** (see *Forms: input fields on a
+  page* below). Pictures, scripts and logins are left out, so simple pages work
+  best. WML pages work too.
 - A long page comes in parts of about half a kilobyte, with `<<` and `>>` at the
   end. `Home` leads back to the start page.
 - Links work within **the same web site** (the same host, or one below it, on the
@@ -145,6 +146,31 @@ page, the pages of the Brew server and web pages. Nothing has to be set for it.
 - The journal names what a browser has asked for: `WSP session of ...: answers
   of up to ... octets, pages as WML in its binary form`.
 - Not yet confirmed on a radio with a WAP 1 browser.
+
+## Forms: input fields on a page
+
+A page can have a form, for example a search field with a button. The radio shows
+its fields, and what is typed in goes through the station to the page the form
+names.
+
+- What reaches the radio: text and password fields, selection lists, check boxes,
+  radio buttons, the button, and the values a form sends hidden. A larger text
+  field becomes a text field of one line. Files cannot be sent.
+- The form may be written in XHTML or HTML (`form`, `input`, `select`,
+  `textarea`, `button`), or in WML (`input`, `select`, and a `go` task with
+  `postfield` elements or with variables in its address). The station turns one
+  into the other, so a radio with a browser of WAP 2 can use a WML page and a
+  radio with a browser of WAP 1 an XHTML page.
+- A form may send with GET or with POST.
+- Where a form may lead follows the rule for links: on the operator's page to the
+  same web site, on a page of the Brew server to that server and to any public
+  web site.
+- A form stays whole in one part of a page. One that is too large for a part is
+  left out, its text remains.
+- In WML one field can feed several tasks; the station gives it to the first
+  task that sends it. Decks with several cards are shown as one page, and timers
+  and events of WML are left out.
+- Not yet confirmed on a radio.
 
 ## Pages of the Brew server
 

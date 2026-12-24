@@ -126,6 +126,8 @@ struct WebRequest {
     uri: String,
     /// What the browser has asked for, in this request or else at its WSP Connect
     markup: Option<Markup>,
+    /// What a form sends to the page with a WSP Post
+    sent: Option<Vec<u8>>,
 }
 
 /// What the station knows of the WSP session of a browser
@@ -415,7 +417,7 @@ impl Sndcp {
             return;
         }
         let large = self.page_octets(request.route.addr.ssi);
-        match self.web.request(&source, &request.uri, WAP_WSP_STATUS_MAX_BYTES, large, request.markup) {
+        match self.web.request(&source, &request.uri, request.sent.as_deref(), WAP_WSP_STATUS_MAX_BYTES, large, request.markup) {
             web_gateway::Answer::Page(page) => self.send_web_page(queue, &request, &page),
             web_gateway::Answer::Loading(target) => self.waiting.push(Waiting { request, source, target }),
         }
@@ -644,7 +646,7 @@ fn session_event(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], has_session: bool)
 fn web_request(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], ind: &LtpdMleUnitdataInd, nsapi: u64) -> Option<WebRequest> {
     let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
     let udp = ip::parse_udp(ipv4.payload).ok().filter(|udp| udp.dst_port == endpoint.port)?;
-    let wap_ip::WapRequest::WtpWspGet { tid, path, markup, .. } = wap_ip::classify(udp.payload) else {
+    let wap_ip::WapRequest::WtpWspGet { tid, path, markup, sent, .. } = wap_ip::classify(udp.payload) else {
         return None;
     };
     (!web_gateway::is_status_page(&path)).then(|| WebRequest {
@@ -657,6 +659,7 @@ fn web_request(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], ind: &LtpdMleUnitdat
         tid,
         uri: path,
         markup,
+        sent,
     })
 }
 

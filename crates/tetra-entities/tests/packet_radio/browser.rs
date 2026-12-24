@@ -45,6 +45,8 @@ pub struct Browser {
     pub reconnects: u32,
     /// The headers of its session: the Accept headers that name what it shows
     pub accept: Vec<u8>,
+    /// What the form of the page sends with the next request, as a WSP Post
+    pub sent: Option<Vec<u8>>,
 }
 
 impl Browser {
@@ -66,6 +68,7 @@ impl Browser {
             failures: 0,
             reconnects: 0,
             accept: Vec::new(),
+            sent: None,
         }
     }
 
@@ -138,10 +141,19 @@ impl Browser {
             }
             // WSP Resume of session 1 without capabilities, as the radio in the field log sends it
             Step::Resume => payload.extend([0x09, 0x01, 0x00]),
-            _ => {
-                payload.extend([0x40, self.path.len() as u8]);
-                payload.extend(self.path.as_bytes());
-            }
+            _ => match &self.sent {
+                // WSP Post (WAP-230-WSP 8.2.3.2) with the content type application/x-www-form-urlencoded
+                Some(sent) => {
+                    payload.extend([0x60, self.path.len() as u8, 0x01]);
+                    payload.extend(self.path.as_bytes());
+                    payload.push(0x92);
+                    payload.extend(sent);
+                }
+                None => {
+                    payload.extend([0x40, self.path.len() as u8]);
+                    payload.extend(self.path.as_bytes());
+                }
+            },
         }
         Some(self.datagram(&payload))
     }
@@ -205,6 +217,7 @@ impl Browser {
                 self.pages.push(page.to_vec());
                 self.content_types.push(*content_type);
                 self.kept.push(!no_cache);
+                self.sent = None;
                 let more = self.pages.len() < self.pages_wanted;
                 self.next(if more { Step::Get } else { Step::Done });
             }

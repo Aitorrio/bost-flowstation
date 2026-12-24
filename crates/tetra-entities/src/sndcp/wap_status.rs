@@ -458,7 +458,7 @@ fn browser_xhtml_sector(snap: &WapStatusSnapshot, sector: usize, _cap: usize) ->
 fn browser_wml_deck(snap: &WapStatusSnapshot, sector: Option<usize>) -> String {
     let Some(sector) = sector else {
         let title = escape_xhtml_text_limited(&snap.title, CAP_BROWSER_INLINE);
-        return wml::deck(&format!("Welcome to {title}!<br/><a href=\"/status.wml?s=0\">Status</a>"));
+        return wml::deck(&format!("Welcome to {title}!<br/><a href=\"/status.wml?s=0\">Status</a>").replace('$', "$$"));
     };
     let sectors = sector_labels(snap);
     let count = sectors.len().max(1);
@@ -472,7 +472,8 @@ fn browser_wml_deck(snap: &WapStatusSnapshot, sector: Option<usize>) -> String {
         nav.push(format!("<a href=\"/status.wml?s={}\">&gt;&gt;</a>", idx + 1));
     }
     nav.push("<a href=\"/\">Home</a>".to_string());
-    wml::deck(&format!("{label} {}/{count}<br/>{body}<br/>{}", idx + 1, nav.join(" ")))
+    // A dollar sign of the text is written twice (WAP-191-WML clause 10.3.3)
+    wml::deck(&format!("{label} {}/{count}<br/>{body}<br/>{}", idx + 1, nav.join(" ")).replace('$', "$$"))
 }
 
 fn browser_wml_sector(snap: &WapStatusSnapshot, sector: usize, _cap: usize) -> String {

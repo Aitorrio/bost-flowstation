@@ -3,11 +3,15 @@
 //!
 //! A WAP 1 browser gets a deck as WBXML (`application/vnd.wap.wmlc`), which a WAP gateway makes of the
 //! WML text; the station is that gateway. The format is WAP-192-WBXML clause 5, the tokens are those of
-//! WAP-191-WML clause 14.3 (tables 5 and 6). Only what the station itself writes is understood here: a
-//! card with paragraphs of text, line breaks, links and pictures.
+//! WAP-191-WML clause 14.3 (tables 4 to 6). Only what the station itself writes is understood here: a
+//! card with paragraphs of text, line breaks, links, pictures, and the fields of a form with the task
+//! that sends them.
+//!
+//! A deck is always written as WML text: a dollar sign of the text stands twice, a single one starts
+//! the reference to a variable (clause 10.3).
 
 use super::wap_ip::{Markup, WSP_CT_WML, WSP_CT_WMLC};
-use super::web_page::decode_entities;
+use super::web_page::{decode_entities, variable};
 
 /// Prologue of a deck as text (WAP-191-WML clause 11.1: XML declaration and document type)
 const PROLOGUE: &str = "<?xml version=\"1.0\"?><!DOCTYPE wml PUBLIC \"-//WAPFORUM//DTD WML 1.1//EN\" \"http://www.wapforum.org/DTD/wml_1.1.xml\">";
@@ -23,28 +27,59 @@ const HEADER: [u8; 4] = [0x01, 0x04, 0x6A, 0x00];
 /// Global tokens (WAP-192-WBXML clause 7.1)
 const END: u8 = 0x01;
 const STR_I: u8 = 0x03;
+/// WAP-191-WML table 4: the value of a variable, URL-escaped, URL-unescaped, or as it is. The name
+/// follows inline.
+const EXT_I_0: u8 = 0x40;
+const EXT_I_1: u8 = 0x41;
+const EXT_I_2: u8 = 0x42;
 /// Bits of a tag token (clause 5.8.2): attributes follow, content follows
 const HAS_ATTRIBUTES: u8 = 0x80;
 const HAS_CONTENT: u8 = 0x40;
 /// WAP-191-WML table 5
-const TAGS: [(&str, u8); 6] = [("a", 0x1C), ("p", 0x20), ("br", 0x26), ("card", 0x27), ("img", 0x2E), ("wml", 0x3F)];
+const TAGS: [(&str, u8); 12] = [
+    ("a", 0x1C),
+    ("p", 0x20),
+    ("postfield", 0x21),
+    ("anchor", 0x22),
+    ("br", 0x26),
+    ("card", 0x27),
+    ("go", 0x2B),
+    ("img", 0x2E),
+    ("input", 0x2F),
+    ("option", 0x35),
+    ("select", 0x37),
+    ("wml", 0x3F),
+];
 /// WAP-191-WML table 6, the attribute starts without a value prefix
-const ATTRIBUTES: [(&str, u8); 5] = [("alt", 0x0C), ("src", 0x32), ("title", 0x36), ("href", 0x4A), ("id", 0x55)];
+const ATTRIBUTES: [(&str, u8); 9] = [
+    ("alt", 0x0C),
+    ("maxlength", 0x1A),
+    ("name", 0x21),
+    ("src", 0x32),
+    ("title", 0x36),
+    ("type", 0x37),
+    ("href", 0x4A),
+    ("value", 0x4D),
+    ("id", 0x55),
+];
+/// The same table, the attribute starts that stand for the attribute with its whole value
+const VALUED: [(&str, &str, u8); 4] = [("method", "get", 0x1B), ("method", "post", 0x1C), ("multiple", "true", 0x20), ("type", "password", 0x3B)];
 
-/// A deck with one card around `content`: text, `<br/>`, links and pictures
+/// A deck with one card around `content`: text, `<br/>`, links, pictures and forms. A dollar sign in
+/// its text has to be written twice by whoever makes the content (WAP-191-WML clause 10.3.3).
 pub fn deck(content: &str) -> String {
     format!("{DECK_START}{content}{DECK_END}")
 }
 
-/// The deck as `text/vnd.wap.wml`. A dollar sign in its text has to be written twice by whoever makes
-/// the content (WAP-191-WML clause 10.3.3): a single one starts a variable.
+/// The deck as `text/vnd.wap.wml`
 pub fn text(deck: &str) -> Vec<u8> {
     format!("{PROLOGUE}{deck}").into_bytes()
 }
 
 /// The deck as `application/vnd.wap.wmlc`, or `None` if it has anything the station does not write
 /// itself. Text and attribute values go in as inline strings, which are plain characters to the
-/// browser (WAP-192-WBXML clause 5.8.4.1), so a dollar sign stands once.
+/// browser (WAP-192-WBXML clause 5.8.4.1), and every reference to a variable as its token
+/// (WAP-191-WML clause 14.2.1).
 pub fn compile(deck: &str) -> Option<Vec<u8>> {
     let mut out = HEADER.to_vec();
     let mut open = 0usize;
@@ -66,8 +101,13 @@ pub fn compile(deck: &str) -> Option<Vec<u8>> {
             while !attributes.is_empty() {
                 let (name, after) = attributes.split_once("=\"")?;
                 let (value, after) = after.split_once('"')?;
-                out.push(token(&ATTRIBUTES, name)?);
-                string(&mut out, value);
+                match VALUED.iter().find(|(known, whole, _)| *known == name && *whole == value) {
+                    Some((.., token)) => out.push(*token),
+                    None => {
+                        out.push(token(&ATTRIBUTES, name)?);
+                        strings(&mut out, value)?;
+                    }
+                }
                 attributes = after.trim_start();
             }
             if flags & HAS_ATTRIBUTES != 0 {
@@ -77,7 +117,7 @@ pub fn compile(deck: &str) -> Option<Vec<u8>> {
             rest = after;
         } else {
             let (characters, after) = rest.split_at(rest.find('<').unwrap_or(rest.len()));
-            string(&mut out, characters);
+            strings(&mut out, characters)?;
             rest = after;
         }
     }
@@ -85,11 +125,11 @@ pub fn compile(deck: &str) -> Option<Vec<u8>> {
 }
 
 /// WSP content type and body of the deck for a browser of WAP 1: in its binary form, unless the browser
-/// takes WML as text only. `deck` has every dollar sign once.
+/// takes WML as text only
 pub fn encode(deck: &str, markup: Markup) -> (u8, Vec<u8>) {
     match compile(deck).filter(|_| markup != Markup::Wml) {
         Some(compiled) => (WSP_CT_WMLC, compiled),
-        None => (WSP_CT_WML, text(&deck.replace('$', "$$"))),
+        None => (WSP_CT_WML, text(deck)),
     }
 }
 
@@ -97,11 +137,49 @@ fn token(table: &[(&str, u8)], name: &str) -> Option<u8> {
     table.iter().find(|(known, _)| *known == name).map(|(_, token)| *token)
 }
 
-/// An inline string: the characters in UTF-8, ended by a zero
-fn string(out: &mut Vec<u8>, markup: &str) {
-    out.push(STR_I);
-    out.extend(decode_entities(markup).bytes().filter(|&octet| octet != 0));
-    out.push(0);
+/// Text or the value of an attribute: inline strings (the characters in UTF-8, ended by a zero) and the
+/// tokens of the variables it refers to. `None` for a dollar sign that is neither written twice nor
+/// starts a reference. The character references of XML are read first (WAP-191-WML clause 10.3.2).
+fn strings(out: &mut Vec<u8>, markup: &str) -> Option<()> {
+    fn string(out: &mut Vec<u8>, characters: &mut String) {
+        out.push(STR_I);
+        out.extend(characters.bytes().filter(|&octet| octet != 0));
+        out.push(0);
+        characters.clear();
+    }
+    let decoded = decode_entities(markup);
+    let mut characters = String::new();
+    let mut has_token = false;
+    let mut rest = decoded.as_str();
+    while let Some(at) = rest.find('$') {
+        characters.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix('$') {
+            characters.push('$');
+            rest = after;
+            continue;
+        }
+        let (name, after) = variable(rest)?;
+        // `$(name:escape)`: what stands between the name and the bracket names the conversion
+        let conversion = rest.strip_prefix('(').and_then(|inner| inner[name.len()..].strip_prefix(':')).and_then(|c| c.chars().next());
+        if !characters.is_empty() {
+            string(out, &mut characters);
+        }
+        out.push(match conversion.map(|c| c.to_ascii_lowercase()) {
+            Some('e') => EXT_I_0,
+            Some('u') => EXT_I_1,
+            _ => EXT_I_2,
+        });
+        out.extend(name.bytes());
+        out.push(0);
+        has_token = true;
+        rest = after;
+    }
+    characters.push_str(rest);
+    if !characters.is_empty() || !has_token {
+        string(out, &mut characters);
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -134,7 +212,7 @@ mod tests {
     #[test]
     fn characters_go_in_as_they_are_meant() {
         // Character references become the characters, in UTF-8
-        let compiled = compile(&deck("5 &lt; 6 &amp; Gr&#252;&#223;e $")).unwrap();
+        let compiled = compile(&deck("5 &lt; 6 &amp; Gr&#252;&#223;e $$")).unwrap();
         let text = "5 < 6 & Grüße $".as_bytes();
         assert_eq!(compiled[7..8 + text.len() + 1], [&[STR_I][..], text, &[0]].concat());
     }
@@ -149,12 +227,48 @@ mod tests {
 
     #[test]
     fn deck_goes_out_as_the_browser_takes_it() {
-        let deck = deck("5 $ <a href=\"/u/1\">Go</a>");
-        assert_eq!(encode(&deck, Markup::Wmlc), (WSP_CT_WMLC, compile(&deck).unwrap()));
-        // As text a dollar sign is written twice (WAP-191-WML clause 10.3.3)
+        // A dollar sign of the text is written twice (WAP-191-WML clause 10.3.3)
+        let deck = deck("5 $$ <a href=\"/u/1\">Go</a>");
+        let compiled = compile(&deck).unwrap();
+        assert_eq!(encode(&deck, Markup::Wmlc), (WSP_CT_WMLC, compiled.clone()));
+        // In the binary form it stands once
+        assert_eq!(compiled[7..13], [STR_I, b'5', b' ', b'$', b' ', 0]);
         let (content_type, body) = encode(&deck, Markup::Wml);
         assert_eq!(content_type, WSP_CT_WML);
         assert!(String::from_utf8(body).unwrap().ends_with("<wml><card><p>5 $$ <a href=\"/u/1\">Go</a></p></card></wml>"));
+    }
+
+    /// A form as the station writes it: `input` with attributes and no content (AF), `name` (21),
+    /// `type="password"` (3B), `anchor` and `go` with content, `go` with attributes (EB), `method="post"`
+    /// (1C), `postfield` (A1), and the variable as it is (42, WAP-191-WML table 4).
+    #[test]
+    fn form_is_tokenised() {
+        let deck = deck("<input name=\"f0\" type=\"password\"/><anchor>Go<go href=\"/u/1\" method=\"post\"><postfield name=\"q\" value=\"$(f0:noesc)\"/></go></anchor>");
+        let expected = "01 04 6a 00  7f 67 60 \
+                        af 21 03 66 30 00 3b 01 \
+                        62 03 47 6f 00 \
+                        eb 4a 03 2f 75 2f 31 00 1c 01 \
+                        a1 21 03 71 00 4d 42 66 30 00 01 \
+                        01 01  01 01 01";
+        assert_eq!(compile(&deck), Some(hex(expected)));
+    }
+
+    #[test]
+    fn lists_and_variables_are_tokenised() {
+        // `select` C0 | 37 with `name`, `value` and `multiple="true"` (20), `option` C0 | 35
+        let deck = deck("<select name=\"f1\" value=\"a\" multiple=\"true\"><option value=\"a\">A</option></select>");
+        let expected = "01 04 6a 00  7f 67 60  f7 21 03 66 31 00 4d 03 61 00 20 01  f5 4d 03 61 00 01 03 41 00 01  01  01 01 01";
+        assert_eq!(compile(&deck), Some(hex(expected)));
+        // Escaped (40), unescaped (41) and as it is (42), with the text around them
+        let mut out = Vec::new();
+        strings(&mut out, "a$(x:escape)b$(y:unesc)$z $$").unwrap();
+        assert_eq!(out, hex("03 61 00  40 78 00  03 62 00  41 79 00  42 7a 00  03 20 24 00"));
+        // An empty value is an empty string, a lone dollar sign is an error
+        let mut out = Vec::new();
+        strings(&mut out, "").unwrap();
+        assert_eq!(out, [STR_I, 0]);
+        assert_eq!(strings(&mut out, "5 $ 6"), None);
+        assert_eq!(strings(&mut out, "$(x:shout)"), None);
     }
 
     #[test]

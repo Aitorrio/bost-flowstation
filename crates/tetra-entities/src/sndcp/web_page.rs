@@ -1,14 +1,13 @@
-//! Turns a web page (HTML, XHTML or WML) into what the browser of a radio can show: its text, its links
-//! and small pictures, cut into pages of a few hundred octets. No I/O, [`super::web_gateway`] loads the pages.
+//! Turns a web page (HTML, XHTML or WML) into what the browser of a radio can show: its text, its links,
+//! its forms and small pictures, cut into pages of a few hundred octets. No I/O, [`super::web_gateway`]
+//! loads the pages.
 
 use reqwest::Url;
 
 use super::wap_ip::Markup;
 
 /// Elements whose content is not text to read
-const SKIPPED: [&str; 13] = [
-    "script", "style", "template", "svg", "math", "select", "textarea", "iframe", "object", "video", "audio", "canvas", "datalist",
-];
+const SKIPPED: [&str; 11] = ["script", "style", "template", "svg", "math", "iframe", "object", "video", "audio", "canvas", "datalist"];
 /// Elements that begin and end a line
 const BLOCKS: [&str; 34] = [
     "address", "article", "aside", "blockquote", "body", "card", "dd", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
@@ -21,6 +20,12 @@ const WORD_MAX: usize = 60;
 const MAIN_MIN_CHARS: usize = 40;
 /// More pages than this nobody opens on a radio
 const MAX_PAGES: usize = 99;
+/// Of a form: the longest text of a field, of a button and of an entry of a list, and the entries of a list
+const VALUE_MAX: usize = 100;
+const LABEL_MAX: usize = 30;
+const OPTIONS_MAX: usize = 30;
+/// A field of WML that no task of its page has taken yet
+const NO_FORM: usize = usize::MAX;
 /// Of a page that is built for a radio: the elements that are passed on, and their attributes. A link
 /// and a picture get their address from the gateway.
 const KEPT: [&str; 18] = [
@@ -43,12 +48,72 @@ pub enum Piece {
         alt: String,
         source: Url,
     },
+    /// A field of the form `form` of [`Document::forms`], to fill in
+    Field {
+        form: usize,
+        field: Field,
+    },
+    /// The button that sends the form, with the name and the value it sends itself
+    Submit {
+        form: usize,
+        label: String,
+        pair: Option<(String, String)>,
+    },
     Break,
+}
+
+/// Where the fields of a form go
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub action: Url,
+    pub is_post: bool,
+    /// Names and values that are sent along as they are
+    pub hidden: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Field {
+    Text {
+        name: String,
+        value: String,
+        max: Option<u32>,
+        is_password: bool,
+    },
+    /// A list to choose from: value and text of each entry
+    Select {
+        name: String,
+        options: Vec<(String, String)>,
+        chosen: Option<usize>,
+        is_multiple: bool,
+    },
+    /// A check box, or one of the radio buttons of the same name
+    Check {
+        name: String,
+        value: String,
+        is_checked: bool,
+        is_radio: bool,
+    },
+}
+
+impl Field {
+    fn name(&self) -> &str {
+        match self {
+            Field::Text { name, .. } | Field::Select { name, .. } | Field::Check { name, .. } => name,
+        }
+    }
+
+    fn rename(&mut self, to: &str) {
+        match self {
+            Field::Text { name, .. } | Field::Select { name, .. } | Field::Check { name, .. } => *name = to.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Document {
     pub pieces: Vec<Piece>,
+    /// The forms that the fields and buttons among the pieces belong to
+    pub forms: Vec<Form>,
     /// For a page that is built for the browser of a radio: its own markup
     pub styled: Option<Styled>,
     /// What the Brew server wants its pages to go to the radios as
@@ -243,12 +308,32 @@ struct OpenLink {
     text: String,
     /// Description of an image, for a link that has nothing else
     alt: String,
+    /// WML: the link sends this form
+    submit: Option<usize>,
+}
+
+/// WML: a `go` element, which leads to a page and may send fields to it
+struct Task {
+    href: String,
+    is_post: bool,
+    /// Names and values of its `postfield` elements
+    fields: Vec<(String, String)>,
 }
 
 struct Builder<'a> {
     base: &'a Url,
     pieces: Vec<Piece>,
     link: Option<OpenLink>,
+    forms: Vec<Form>,
+    /// XHTML: the form that is open, and whether it has a button yet
+    form: Option<usize>,
+    has_submit: bool,
+    is_wml: bool,
+    /// WML: the task that is open, and the label of the `do` element around it
+    task: Option<Task>,
+    do_label: Option<String>,
+    /// WML: form, name of the field in the request, variable that holds its value
+    bindings: Vec<(usize, String, String)>,
 }
 
 impl Builder<'_> {
@@ -286,7 +371,107 @@ impl Builder<'_> {
             target,
             text: String::new(),
             alt: String::new(),
+            submit: None,
         });
+    }
+
+    /// XHTML: the end of the form that is open. One without a button gets one.
+    fn end_form(&mut self) {
+        if let Some(form) = self.form.take()
+            && !self.has_submit
+        {
+            self.pieces.push(Piece::Submit {
+                form,
+                label: "OK".to_string(),
+                pair: None,
+            });
+        }
+    }
+
+    /// WML: the end of the task that is open. With fields to send, or with a variable in its address,
+    /// it is a form (WAP-191-WML clause 9.5.1), else a link.
+    fn end_task(&mut self) {
+        let Some(task) = self.task.take() else { return };
+        let label = self.do_label.clone();
+        let is_form = task.is_post || !task.fields.is_empty() || has_variable(&task.href);
+        if !is_form {
+            let target = self.resolve(&task.href);
+            match (&mut self.link, target, label) {
+                (Some(link), target, _) => link.target = link.target.take().or(target),
+                (None, Some(target), Some(label)) => {
+                    self.text(" ");
+                    self.pieces.push(Piece::Link { text: label, target });
+                    self.text(" ");
+                }
+                _ => {}
+            }
+            return;
+        }
+        let (path, query) = task.href.split_once('?').unwrap_or((&task.href, ""));
+        let Some(mut action) = self.resolve(&without_variables(path)) else { return };
+        action.set_query(None);
+        // What the address has behind its question mark is sent like the fields
+        let query = query.split('&').filter(|pair| !pair.is_empty()).map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let value = if reference(value).is_some() { value.to_string() } else { percent_decoded(value) };
+            (percent_decoded(name), value)
+        });
+        let form = self.forms.len();
+        let mut hidden = Vec::new();
+        for (name, value) in query.chain(task.fields) {
+            match reference(&value) {
+                Some(variable) => self.bindings.push((form, name, variable.to_string())),
+                None => hidden.push((name, without_variables(&value))),
+            }
+        }
+        self.forms.push(Form {
+            action,
+            is_post: task.is_post,
+            hidden,
+        });
+        match &mut self.link {
+            Some(link) => link.submit = Some(form),
+            None => {
+                self.text(" ");
+                self.pieces.push(Piece::Submit {
+                    form,
+                    label: label.unwrap_or_else(|| "OK".to_string()),
+                    pair: None,
+                });
+                self.text(" ");
+            }
+        }
+    }
+
+    /// WML: gives every field to the first task that sends its variable, under the name the task
+    /// sends it as. A field that no task sends is left out.
+    fn bind(&mut self) {
+        for (form, name, variable) in std::mem::take(&mut self.bindings) {
+            let free = self.pieces.iter_mut().find_map(|piece| match piece {
+                Piece::Field { form: of, field } if *of == NO_FORM && field.name() == variable => Some((of, field)),
+                _ => None,
+            });
+            match free {
+                Some((of, field)) => {
+                    *of = form;
+                    field.rename(&name);
+                }
+                // Set somewhere else, or not at all
+                None => self.forms[form].hidden.push((name, String::new())),
+            }
+        }
+        self.pieces.retain(|piece| !matches!(piece, Piece::Field { form, .. } if *form == NO_FORM));
+    }
+
+    /// The form a field of the page belongs to: the open one of XHTML, in WML the task that sends it
+    fn form_of_field(&self) -> Option<usize> {
+        if self.is_wml { Some(NO_FORM) } else { self.form }
+    }
+
+    fn field(&mut self, field: Field) {
+        if let Some(form) = self.form_of_field().filter(|_| self.link.is_none() && !field.name().is_empty()) {
+            self.pieces.push(Piece::Field { form, field });
+        }
     }
 
     /// Where a link goes, if that is another web page
@@ -301,9 +486,17 @@ impl Builder<'_> {
     }
 
     fn close_link(&mut self) {
+        self.end_task();
         let Some(link) = self.link.take() else { return };
         let text = if link.text.trim().is_empty() { &link.alt } else { &link.text };
         let trimmed = text.trim();
+        if let Some(form) = link.submit {
+            let label = if trimmed.is_empty() { "OK".to_string() } else { shorten(trimmed, LABEL_MAX) };
+            self.text(" ");
+            self.pieces.push(Piece::Submit { form, label, pair: None });
+            self.text(" ");
+            return;
+        }
         if trimmed.is_empty() {
             return;
         }
@@ -325,6 +518,109 @@ impl Builder<'_> {
     }
 }
 
+/// The variable that `value` is nothing but a reference to: `$name`, `$(name)` or `$(name:escape)`
+/// (WAP-191-WML clause 10.3.1)
+fn reference(value: &str) -> Option<&str> {
+    let (name, after) = variable(value.trim().strip_prefix('$')?)?;
+    after.is_empty().then_some(name)
+}
+
+/// The name of the variable at the start of `text`, which follows a dollar sign, and what follows it
+pub(super) fn variable(text: &str) -> Option<(&str, &str)> {
+    fn name_of(text: &str) -> Option<(&str, &str)> {
+        let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(text.len());
+        let starts = text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        starts.then(|| text.split_at(end))
+    }
+    match text.strip_prefix('(') {
+        Some(inner) => {
+            let (inner, after) = inner.split_once(')')?;
+            let (name, conversion) = inner.split_once(':').unwrap_or((inner, ""));
+            let (name, rest) = name_of(name)?;
+            let known = ["", "e", "escape", "n", "noesc", "u", "unesc"].contains(&conversion.to_ascii_lowercase().as_str());
+            (rest.is_empty() && known).then_some((name, after))
+        }
+        None => name_of(text),
+    }
+}
+
+/// Whether `text` of WML refers to a variable: a dollar sign that is not written twice
+fn has_variable(text: &str) -> bool {
+    text.replace("$$", "").contains('$')
+}
+
+/// Text of WML as it reads with no variable set: the references are gone, `$$` is a dollar sign
+/// (WAP-191-WML clauses 10.3.1 and 10.3.3)
+fn without_variables(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix('$') {
+            out.push('$');
+            rest = after;
+        } else if let Some((_, after)) = variable(rest) {
+            rest = after;
+        }
+    }
+    out + rest
+}
+
+/// A name or a value out of the query of an address
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes.get(at + 1..at + 3).and_then(|hex| std::str::from_utf8(hex).ok()).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[at], hex) {
+            (b'%', Some(octet)) => {
+                out.push(octet);
+                at += 2;
+            }
+            (b'+', _) => out.push(b' '),
+            (octet, _) => out.push(octet),
+        }
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The text of a piece of markup, without its tags
+fn text_of(markup: &str) -> String {
+    let mut out = String::new();
+    let mut rest = markup;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        rest = rest[at..].find('>').map_or("", |end| &rest[at + end + 1..]);
+        out.push(' ');
+    }
+    out.push_str(rest);
+    decode_entities(&out).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The entries of a `select` element: value, text, whether it is chosen, and for WML the address its
+/// choice leads to
+fn options(inner: &str) -> Vec<(String, String, bool, Option<String>)> {
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while let Some(at) = rest.find('<') {
+        let (tag, after) = Tag::read(&rest[at..]);
+        rest = after;
+        if tag.name != "option" || tag.closing {
+            continue;
+        }
+        let text = text_of(&rest[..rest.find('<').unwrap_or(rest.len())]);
+        let value = tag.attribute("value").unwrap_or_else(|| text.clone());
+        out.push((value, shorten(&text, LABEL_MAX), tag.attribute("selected").is_some(), tag.attribute("onpick")));
+        if out.len() == OPTIONS_MAX {
+            break;
+        }
+    }
+    out
+}
+
 fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -337,19 +633,29 @@ fn shorten(text: &str, max: usize) -> String {
 impl Document {
     /// `base` is the address of the page, for its relative links
     pub fn parse(html: &str, base: &Url) -> Document {
+        // In WML a dollar sign in the text starts a variable
+        let is_wml = html.as_bytes().windows(4).any(|tag| tag.eq_ignore_ascii_case(b"<wml"));
         let mut b = Builder {
             base,
             pieces: Vec::new(),
             link: None,
+            forms: Vec::new(),
+            form: None,
+            has_submit: false,
+            is_wml,
+            task: None,
+            do_label: None,
+            bindings: Vec::new(),
         };
+        let words = |text: &str| if is_wml { without_variables(&decode_entities(text)) } else { decode_entities(text) };
         let (mut main_start, mut main_end) = (None, None);
         let mut rest = html;
         while !rest.is_empty() {
             let Some(at) = rest.find('<') else {
-                b.text(&decode_entities(rest));
+                b.text(&words(rest));
                 break;
             };
-            b.text(&decode_entities(&rest[..at]));
+            b.text(&words(&rest[..at]));
             rest = &rest[at..];
             if let Some(comment) = rest.strip_prefix("<!--") {
                 rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
@@ -372,6 +678,15 @@ impl Document {
             if tag.closing {
                 match name {
                     "a" | "anchor" => b.close_link(),
+                    "go" => b.end_task(),
+                    "do" => {
+                        b.end_task();
+                        b.do_label = None;
+                    }
+                    "form" => {
+                        b.end_form();
+                        b.line_break();
+                    }
                     "main" => {
                         b.line_break();
                         main_end = main_end.or(Some(b.pieces.len()));
@@ -384,13 +699,134 @@ impl Document {
             }
             match name {
                 "title" => rest = skip_element(rest, "title"),
-                "a" => b.open_link(tag.attribute("href").as_deref()),
+                "a" => match tag.attribute("href").filter(|href| is_wml && has_variable(href)) {
+                    // WML: a link that sends what the fields hold
+                    Some(href) => {
+                        b.open_link(None);
+                        b.task = Some(Task {
+                            href,
+                            is_post: false,
+                            fields: Vec::new(),
+                        });
+                        b.end_task();
+                    }
+                    None => b.open_link(tag.attribute("href").as_deref()),
+                },
                 "anchor" => b.open_link(None),
-                // WML: the target of the <anchor> it is in
+                // WML: what its key does, named by its label
+                "do" => {
+                    let label = tag.attribute("label").or_else(|| tag.attribute("type")).unwrap_or_default();
+                    let label = label.trim();
+                    b.do_label = Some(if label.is_empty() { "OK".to_string() } else { shorten(label, LABEL_MAX) });
+                }
+                // WML: where the <anchor> or the <do> it is in leads to
                 "go" => {
-                    let target = tag.attribute("href").and_then(|href| b.resolve(&href));
-                    if let Some(link) = &mut b.link {
-                        link.target = link.target.take().or(target);
+                    b.end_task();
+                    b.task = Some(Task {
+                        href: tag.attribute("href").unwrap_or_default(),
+                        is_post: tag.attribute("method").is_some_and(|method| method.eq_ignore_ascii_case("post")),
+                        fields: Vec::new(),
+                    });
+                    if tag.empty {
+                        b.end_task();
+                    }
+                }
+                "postfield" => {
+                    if let (Some(task), Some(name)) = (&mut b.task, tag.attribute("name")) {
+                        task.fields.push((name, tag.attribute("value").unwrap_or_default()));
+                    }
+                }
+                "form" if !is_wml => {
+                    b.end_form();
+                    b.line_break();
+                    let action = tag.attribute("action").unwrap_or_default();
+                    let action = if action.trim().is_empty() { b.resolve(base.as_str()) } else { b.resolve(&action) };
+                    if let Some(action) = action {
+                        b.form = Some(b.forms.len());
+                        b.has_submit = false;
+                        b.forms.push(Form {
+                            action,
+                            is_post: tag.attribute("method").is_some_and(|method| method.eq_ignore_ascii_case("post")),
+                            hidden: Vec::new(),
+                        });
+                    }
+                }
+                "input" => {
+                    let name = tag.attribute("name").unwrap_or_default();
+                    let value = tag.attribute("value").map(|value| if is_wml { without_variables(&value) } else { value });
+                    let kind = tag.attribute("type").unwrap_or_default().to_ascii_lowercase();
+                    match (kind.as_str(), b.form.filter(|_| !is_wml)) {
+                        ("hidden", Some(form)) => b.forms[form].hidden.push((name, value.unwrap_or_default())),
+                        ("submit" | "image", Some(form)) => {
+                            let label = value.clone().or_else(|| tag.attribute("alt")).unwrap_or_default();
+                            let label = if label.trim().is_empty() { "OK".to_string() } else { shorten(label.trim(), LABEL_MAX) };
+                            let pair = value.filter(|_| !name.is_empty() && kind == "submit").map(|value| (name, value));
+                            b.pieces.push(Piece::Submit { form, label, pair });
+                            b.has_submit = true;
+                        }
+                        ("hidden" | "submit" | "image" | "reset" | "button" | "file", _) => {}
+                        ("checkbox" | "radio", _) => b.field(Field::Check {
+                            name,
+                            value: value.unwrap_or_else(|| "on".to_string()),
+                            is_checked: tag.attribute("checked").is_some(),
+                            is_radio: kind == "radio",
+                        }),
+                        _ => b.field(Field::Text {
+                            name,
+                            value: shorten(&value.unwrap_or_default(), VALUE_MAX),
+                            max: tag.attribute("maxlength").and_then(|max| max.trim().parse().ok()),
+                            is_password: kind == "password",
+                        }),
+                    }
+                }
+                "textarea" if !tag.empty => {
+                    let end = rest.to_ascii_lowercase().find("</textarea").unwrap_or(rest.len());
+                    b.field(Field::Text {
+                        name: tag.attribute("name").unwrap_or_default(),
+                        value: shorten(&decode_entities(&rest[..end]).split_whitespace().collect::<Vec<_>>().join(" "), VALUE_MAX),
+                        max: tag.attribute("maxlength").and_then(|max| max.trim().parse().ok()),
+                        is_password: false,
+                    });
+                    rest = skip_element(rest, name);
+                }
+                "button" if !tag.empty => {
+                    let end = rest.to_ascii_lowercase().find("</button").unwrap_or(rest.len());
+                    let label = text_of(&rest[..end]);
+                    let is_submit = tag.attribute("type").is_none_or(|kind| kind.eq_ignore_ascii_case("submit"));
+                    if let Some(form) = b.form.filter(|_| is_submit && !is_wml) {
+                        let pair = tag.attribute("name").filter(|name| !name.is_empty()).zip(tag.attribute("value"));
+                        let label = if label.is_empty() { "OK".to_string() } else { shorten(&label, LABEL_MAX) };
+                        b.pieces.push(Piece::Submit { form, label, pair });
+                        b.has_submit = true;
+                    }
+                    rest = skip_element(rest, name);
+                }
+                "select" if !tag.empty => {
+                    let end = rest.to_ascii_lowercase().find("</select").unwrap_or(rest.len());
+                    let entries = options(&rest[..end]);
+                    rest = skip_element(rest, name);
+                    // WML: an entry whose choice leads to a page is a link
+                    for (_, text, _, onpick) in &entries {
+                        if let Some(target) = onpick.as_ref().filter(|_| is_wml).and_then(|onpick| b.resolve(onpick)) {
+                            b.line_break();
+                            b.pieces.push(Piece::Link { text: text.clone(), target });
+                            b.line_break();
+                        }
+                    }
+                    let chosen = if is_wml {
+                        let by_value = tag.attribute("value").and_then(|value| entries.iter().position(|entry| entry.0 == value));
+                        let by_index = tag.attribute("ivalue").and_then(|index| index.trim().parse::<usize>().ok()).and_then(|index| index.checked_sub(1));
+                        by_value.or(by_index.filter(|index| *index < entries.len()))
+                    } else {
+                        entries.iter().position(|entry| entry.2)
+                    };
+                    if !entries.is_empty() {
+                        b.field(Field::Select {
+                            name: tag.attribute("name").unwrap_or_default(),
+                            options: entries.into_iter().map(|(value, text, ..)| (value, text)).collect(),
+                            chosen,
+                            is_multiple: tag.attribute("multiple").is_some_and(|multiple| !multiple.eq_ignore_ascii_case("false")),
+                        });
                     }
                 }
                 "img" => {
@@ -417,6 +853,8 @@ impl Document {
             }
         }
         b.close_link();
+        b.end_form();
+        b.bind();
 
         let mut pieces = b.pieces;
         // Menus, header and footer of a large page would come before and after its content
@@ -429,6 +867,7 @@ impl Document {
         }
         Document {
             pieces: tidy(pieces),
+            forms: b.forms,
             styled: None,
             markup: None,
         }
@@ -450,6 +889,7 @@ impl Document {
             .collect();
         Document {
             pieces: tidy(pieces),
+            forms: Vec::new(),
             styled: None,
             markup: None,
         }
@@ -461,11 +901,13 @@ impl Document {
         self.paginate_as(max, false, path_of)
     }
 
-    /// As [`Document::paginate`]. `is_wml_text`: for a deck of WML as text, where a dollar sign has to
-    /// be written twice (WAP-191-WML clause 10.3.3).
-    pub fn paginate_as(&self, max: usize, is_wml_text: bool, mut path_of: impl FnMut(&Url, bool) -> Option<String>) -> Vec<String> {
+    /// As [`Document::paginate`]. `is_wml`: for a deck of WML, where a dollar sign has to be written
+    /// twice (WAP-191-WML clause 10.3.3) and a form is made of `input`, `select` and a task that sends
+    /// their variables (clauses 9.5.1 and 11.6).
+    pub fn paginate_as(&self, max: usize, is_wml: bool, mut path_of: impl FnMut(&Url, bool) -> Option<String>) -> Vec<String> {
         const BR: &str = "<br/>";
-        let escape = |text: &str| if is_wml_text { escape(text).replace('$', "$$") } else { escape(text) };
+        let escape = |text: &str| if is_wml { escape(text).replace('$', "$$") } else { escape(text) };
+        let quoted = |text: &str| escape(text).replace('"', "&quot;");
         let mut pages = vec![String::new()];
         let mut add = |markup: &str| {
             let page = pages.last_mut().expect("there is always one");
@@ -478,8 +920,50 @@ impl Document {
             page.truncate(page.trim_end().trim_end_matches(BR).len());
             pages.push(if markup == BR || markup == " " { String::new() } else { markup.trim_start().to_string() });
         };
-        for piece in &self.pieces {
-            match piece {
+        // A form stays in one part, from its first field to its last button. One that reaches into
+        // another one, or has no button, is left out.
+        let mut spans: Vec<Option<(usize, usize, bool)>> = vec![None; self.forms.len()];
+        for (at, piece) in self.pieces.iter().enumerate() {
+            let (form, is_button) = match piece {
+                Piece::Field { form, .. } => (*form, false),
+                Piece::Submit { form, .. } => (*form, true),
+                _ => continue,
+            };
+            if let Some(span) = spans.get_mut(form) {
+                *span = Some(span.map_or((at, at, is_button), |(first, _, has_button)| (first, at, has_button || is_button)));
+            }
+        }
+        let mut starts: Vec<(usize, usize, usize)> = spans.iter().enumerate().filter_map(|(form, span)| span.filter(|span| span.2).map(|(first, last, _)| (first, last, form))).collect();
+        starts.sort();
+        let mut taken = 0;
+        starts.retain(|&(first, last, _)| {
+            let is_free = first >= taken;
+            if is_free {
+                taken = last + 1;
+            }
+            is_free
+        });
+        let mut at = 0;
+        while at < self.pieces.len() {
+            if let Some(&(first, last, form)) = starts.iter().find(|span| span.0 == at) {
+                let markup = path_of(&self.forms[form].action, false).map(|path| {
+                    let content: String = (first..=last).map(|at| self.inline(at, form, is_wml, &path, &mut path_of, &escape, &quoted)).collect();
+                    if is_wml {
+                        return content;
+                    }
+                    let method = if self.forms[form].is_post { "post" } else { "get" };
+                    let hidden: String = self.forms[form].hidden.iter().map(|(name, value)| format!("<input type=\"hidden\" name=\"{}\" value=\"{}\"/>", quoted(name), quoted(value))).collect();
+                    format!("<form action=\"{path}\" method=\"{method}\">{hidden}{content}</form>")
+                });
+                if let Some(markup) = markup.filter(|markup| markup.len() <= max) {
+                    add(&markup);
+                    at = last + 1;
+                    continue;
+                }
+                // Too large for one part, or it leads where the radio must not go: its text remains
+                starts.retain(|span| span.0 != at);
+            }
+            match &self.pieces[at] {
                 Piece::Break => add(BR),
                 Piece::Text(text) => {
                     for word in text.split_inclusive(' ') {
@@ -498,10 +982,127 @@ impl Document {
                         add(&format!("<img src=\"{path}\" alt=\"{}\"/>", escape(&shorten(alt, LINK_TEXT_MAX))));
                     }
                 }
+                Piece::Field { .. } | Piece::Submit { .. } => {}
             }
+            at += 1;
         }
         pages.truncate(MAX_PAGES);
+        // What is left out may leave a line break at the end
+        for page in &mut pages {
+            while page.ends_with(BR) || page.ends_with(' ') {
+                page.truncate(page.trim_end().trim_end_matches(BR).len());
+            }
+        }
         pages
+    }
+
+    /// The piece `at` as markup inside the form `form`, which is sent to `path`
+    #[allow(clippy::too_many_arguments)]
+    fn inline(
+        &self,
+        at: usize,
+        form: usize,
+        is_wml: bool,
+        path: &str,
+        path_of: &mut impl FnMut(&Url, bool) -> Option<String>,
+        escape: &impl Fn(&str) -> String,
+        quoted: &impl Fn(&str) -> String,
+    ) -> String {
+        // WML: the variable that holds what the field `at` is set to. Radio buttons of one name are one list.
+        let variable = |at: usize| {
+            let first = match &self.pieces[at] {
+                Piece::Field { form: of, field: Field::Check { name, is_radio: true, .. } } => self.pieces.iter().position(
+                    |piece| matches!(piece, Piece::Field { form: other, field: Field::Check { name: n, is_radio: true, .. } } if other == of && n == name),
+                ),
+                _ => None,
+            };
+            format!("f{}", first.unwrap_or(at))
+        };
+        match &self.pieces[at] {
+            Piece::Break => "<br/>".to_string(),
+            Piece::Text(text) => escape(text),
+            Piece::Link { text, target } => match path_of(target, false) {
+                Some(path) => format!("<a href=\"{path}\">{}</a>", escape(text)),
+                None => escape(text),
+            },
+            Piece::Image { alt, source } => path_of(source, true).map_or_else(String::new, |path| format!("<img src=\"{path}\" alt=\"{}\"/>", escape(&shorten(alt, LINK_TEXT_MAX)))),
+            Piece::Field { form: of, .. } | Piece::Submit { form: of, .. } if *of != form => String::new(),
+            Piece::Field { field: Field::Text { name, value, max, is_password }, .. } => {
+                let name = if is_wml { variable(at) } else { quoted(name) };
+                let kind = match (is_password, is_wml) {
+                    (true, _) => " type=\"password\"",
+                    (false, true) => "",
+                    (false, false) => " type=\"text\"",
+                };
+                let value = if value.is_empty() && is_wml { String::new() } else { format!(" value=\"{}\"", quoted(value)) };
+                let max = max.map_or_else(String::new, |max| format!(" maxlength=\"{max}\""));
+                format!("<input{kind} name=\"{name}\"{value}{max}/>")
+            }
+            Piece::Field { field: Field::Select { name, options, chosen, is_multiple }, .. } => {
+                let entry = |(index, (value, text)): (usize, &(String, String))| {
+                    let selected = if !is_wml && *chosen == Some(index) { " selected=\"selected\"" } else { "" };
+                    format!("<option value=\"{}\"{selected}>{}</option>", quoted(value), escape(text))
+                };
+                let entries: String = options.iter().enumerate().map(entry).collect();
+                let start = match (is_wml, chosen.and_then(|chosen| options.get(chosen))) {
+                    (true, Some((value, _))) => format!("<select name=\"{}\" value=\"{}\"", variable(at), quoted(value)),
+                    (true, None) => format!("<select name=\"{}\"", variable(at)),
+                    (false, _) => format!("<select name=\"{}\"", quoted(name)),
+                };
+                let multiple = match (is_multiple, is_wml) {
+                    (false, _) => "",
+                    (true, true) => " multiple=\"true\"",
+                    (true, false) => " multiple=\"multiple\"",
+                };
+                format!("{start}{multiple}>{entries}</select>")
+            }
+            Piece::Field { field: Field::Check { name, value, is_checked, is_radio }, .. } if !is_wml => {
+                let kind = if *is_radio { "radio" } else { "checkbox" };
+                let checked = if *is_checked { " checked=\"checked\"" } else { "" };
+                format!("<input type=\"{kind}\" name=\"{}\" value=\"{}\"{checked}/>", quoted(name), quoted(value))
+            }
+            // WML has lists only: a check box is a list with one entry, radio buttons are one list
+            Piece::Field { field: Field::Check { value, is_checked, is_radio: false, .. }, .. } => {
+                let set = if *is_checked { format!(" value=\"{}\"", quoted(value)) } else { String::new() };
+                format!("<select name=\"{}\" multiple=\"true\"{set}><option value=\"{}\">{}</option></select>", variable(at), quoted(value), escape(value))
+            }
+            Piece::Field { field: Field::Check { name, .. }, .. } => {
+                if variable(at) != format!("f{at}") {
+                    return String::new();
+                }
+                let buttons = self.pieces.iter().filter_map(|piece| match piece {
+                    Piece::Field { form: of, field: Field::Check { name: n, value, is_checked, is_radio: true } } if *of == form && n == name => Some((value, *is_checked)),
+                    _ => None,
+                });
+                let set = buttons.clone().find(|button| button.1).map_or_else(String::new, |(value, _)| format!(" value=\"{}\"", quoted(value)));
+                let entries: String = buttons.map(|(value, _)| format!("<option value=\"{}\">{}</option>", quoted(value), escape(value))).collect();
+                format!("<select name=\"f{at}\"{set}>{entries}</select>")
+            }
+            Piece::Submit { label, pair, .. } if !is_wml => match pair {
+                // The button shows its value. One that sends another value than it shows sends it hidden.
+                Some((name, value)) if value == label => format!("<input type=\"submit\" name=\"{}\" value=\"{}\"/>", quoted(name), quoted(label)),
+                Some((name, value)) => format!("<input type=\"hidden\" name=\"{}\" value=\"{}\"/><input type=\"submit\" value=\"{}\"/>", quoted(name), quoted(value), quoted(label)),
+                None => format!("<input type=\"submit\" value=\"{}\"/>", quoted(label)),
+            },
+            Piece::Submit { label, pair, .. } => {
+                // The task sends what the form has: its fixed values, what its fields are set to, and the button
+                let fixed = self.forms[form].hidden.iter().chain(pair).map(|(name, value)| format!("<postfield name=\"{}\" value=\"{}\"/>", quoted(name), quoted(value)));
+                let mut seen = Vec::new();
+                let fields = self.pieces.iter().enumerate().filter_map(|(at, piece)| match piece {
+                    Piece::Field { form: of, field } if *of == form => {
+                        let variable = variable(at);
+                        (!seen.contains(&variable)).then(|| {
+                            seen.push(variable.clone());
+                            format!("<postfield name=\"{}\" value=\"$({variable}:noesc)\"/>", quoted(field.name()))
+                        })
+                    }
+                    _ => None,
+                });
+                let sent: String = fixed.chain(fields).collect();
+                let method = if self.forms[form].is_post { " method=\"post\"" } else { "" };
+                format!("<anchor>{}<go href=\"{path}\"{method}>{sent}</go></anchor>", escape(label))
+            }
+        }
     }
 }
 
@@ -509,7 +1110,7 @@ impl Piece {
     fn text(&self) -> &str {
         match self {
             Piece::Text(text) | Piece::Link { text, .. } => text,
-            Piece::Image { .. } | Piece::Break => "",
+            Piece::Image { .. } | Piece::Field { .. } | Piece::Submit { .. } | Piece::Break => "",
         }
     }
 }
@@ -782,7 +1383,8 @@ mod tests {
         Url::parse("https://example.org/news/index.html").unwrap()
     }
 
-    /// The document as one line, links as `[text](address)`
+    /// The document as one line, links as `[text](address)`, fields as `<form:name=value>` and the
+    /// buttons as `<form!label>`
     fn flat(html: &str) -> String {
         let pieces = Document::parse(html, &base()).pieces;
         pieces
@@ -791,9 +1393,146 @@ mod tests {
                 Piece::Text(text) => text.clone(),
                 Piece::Link { text, target } => format!("[{text}]({target})"),
                 Piece::Image { alt, source } => format!("{{{alt}}}({source})"),
+                Piece::Field { form, field: Field::Text { name, value, .. } } => format!("<{form}:{name}={value}>"),
+                Piece::Field { form, field: Field::Select { name, options, chosen, .. } } => {
+                    let entries: Vec<String> = options.iter().map(|(value, text)| format!("{value}/{text}")).collect();
+                    format!("<{form}:{name}={}{}>", entries.join(","), chosen.map_or_else(String::new, |chosen| format!("@{chosen}")))
+                }
+                Piece::Field { form, field: Field::Check { name, value, is_checked, .. } } => format!("<{form}:{name}?{value}{}>", if *is_checked { "*" } else { "" }),
+                Piece::Submit { form, label, .. } => format!("<{form}!{label}>"),
                 Piece::Break => "|".to_string(),
             })
             .collect()
+    }
+
+    /// Every link and every form leads to `/u/` and the last part of its address
+    fn parts(html: &str, max: usize, is_wml: bool) -> Vec<String> {
+        Document::parse(html, &base()).paginate_as(max, is_wml, |url, _| Some(format!("/u/{}", url.path().rsplit('/').next().unwrap())))
+    }
+
+    const SEARCH: &str = "<!DOCTYPE html PUBLIC \"-//WAPFORUM//DTD XHTML Mobile 1.2//EN\" \"http://www.openmobilealliance.org/tech/DTD/xhtml-mobile12.dtd\">\
+        <html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Search</title></head><body><h2>Search</h2><p>\
+        <form method=\"get\" action=\"http://search.example/find\"><label for=\"q\">Words:</label><br/>\
+        <input type=\"text\" id=\"q\" name=\"q\" size=\"20\" maxlength=\"100\" /><br/><br/><input type=\"submit\" value=\"Go &amp; find\" />\
+        </form></p><hr /><p><small>Made by hand</small></p></body></html>";
+
+    #[test]
+    fn form_of_a_page_goes_to_the_radio() {
+        let document = Document::parse(SEARCH, &base());
+        assert_eq!(flat(SEARCH), "Search|Words:|<0:q=>|<0!Go & find>|Made by hand");
+        let form = Form {
+            action: Url::parse("http://search.example/find").unwrap(),
+            is_post: false,
+            hidden: Vec::new(),
+        };
+        assert_eq!(document.forms, [form]);
+        // The field and the button stand in the form, which leads to the gateway
+        let form = "<form action=\"/u/find\" method=\"get\"><input type=\"text\" name=\"q\" value=\"\" maxlength=\"100\"/><br/><input type=\"submit\" value=\"Go &amp; find\"/></form>";
+        assert_eq!(parts(SEARCH, 400, false), [format!("Search<br/>Words:<br/>{form}<br/>Made by hand")]);
+    }
+
+    #[test]
+    fn form_goes_to_a_browser_of_wap_1_as_a_task() {
+        // The field sets a variable, the link sends it under the name of the field (WAP-191-WML clauses
+        // 9.5.1 and 11.6.3)
+        let task = "<input name=\"f4\" maxlength=\"100\"/><br/><anchor>Go &amp; find<go href=\"/u/find\"><postfield name=\"q\" value=\"$(f4:noesc)\"/></go></anchor>";
+        let deck = parts(SEARCH, 400, true);
+        assert_eq!(deck, [format!("Search<br/>Words:<br/>{task}<br/>Made by hand")]);
+        assert!(super::super::wml::compile(&super::super::wml::deck(&deck[0])).is_some());
+    }
+
+    #[test]
+    fn every_kind_of_field_is_kept() {
+        let html = "<form action=\"/send?old=1\" method=\"POST\"><input type=hidden name=id value=\"7 &amp; 8\"><input name=who value=Anna>\
+                    <input type=password name=key><input type=checkbox name=news value=yes checked> News\
+                    <input type=radio name=size value=S> S <input type=radio name=size value=L checked> L\
+                    <select name=town><option value=w>Wien<option selected>Graz</select><textarea name=note> Hi\nthere </textarea>\
+                    <input type=file name=f><input type=reset><button name=go value=1>Send <b>it</b></button></form>after";
+        assert_eq!(flat(html), "<0:who=Anna><0:key=><0:news?yes*> News<0:size?S> S <0:size?L*> L<0:town=w/Wien,Graz/Graz@1><0:note=Hi there><0!Send it>|after");
+        let document = Document::parse(html, &base());
+        assert_eq!(document.forms[0].action.as_str(), "https://example.org/send?old=1");
+        assert!(document.forms[0].is_post);
+        assert_eq!(document.forms[0].hidden, [("id".to_string(), "7 & 8".to_string())]);
+        let page = &parts(html, 2000, false)[0];
+        let expected = "<form action=\"/u/send\" method=\"post\"><input type=\"hidden\" name=\"id\" value=\"7 &amp; 8\"/>\
+                        <input type=\"text\" name=\"who\" value=\"Anna\"/><input type=\"password\" name=\"key\" value=\"\"/>\
+                        <input type=\"checkbox\" name=\"news\" value=\"yes\" checked=\"checked\"/> News\
+                        <input type=\"radio\" name=\"size\" value=\"S\"/> S <input type=\"radio\" name=\"size\" value=\"L\" checked=\"checked\"/> L\
+                        <select name=\"town\"><option value=\"w\">Wien</option><option value=\"Graz\" selected=\"selected\">Graz</option></select>\
+                        <input type=\"text\" name=\"note\" value=\"Hi there\"/>\
+                        <input type=\"hidden\" name=\"go\" value=\"1\"/><input type=\"submit\" value=\"Send it\"/></form><br/>after";
+        assert_eq!(page, expected);
+        // WML: a check box is a list with one entry, the radio buttons of one name are one list
+        let deck = &parts(html, 2000, true)[0];
+        let expected = "<input name=\"f0\" value=\"Anna\"/><input type=\"password\" name=\"f1\"/>\
+                        <select name=\"f2\" multiple=\"true\" value=\"yes\"><option value=\"yes\">yes</option></select> News\
+                        <select name=\"f4\" value=\"L\"><option value=\"S\">S</option><option value=\"L\">L</option></select> S  L\
+                        <select name=\"f8\" value=\"Graz\"><option value=\"w\">Wien</option><option value=\"Graz\">Graz</option></select>\
+                        <input name=\"f9\" value=\"Hi there\"/>\
+                        <anchor>Send it<go href=\"/u/send\" method=\"post\"><postfield name=\"id\" value=\"7 &amp; 8\"/><postfield name=\"go\" value=\"1\"/>\
+                        <postfield name=\"who\" value=\"$(f0:noesc)\"/><postfield name=\"key\" value=\"$(f1:noesc)\"/>\
+                        <postfield name=\"news\" value=\"$(f2:noesc)\"/><postfield name=\"size\" value=\"$(f4:noesc)\"/>\
+                        <postfield name=\"town\" value=\"$(f8:noesc)\"/><postfield name=\"note\" value=\"$(f9:noesc)\"/></go></anchor><br/>after";
+        assert_eq!(deck, expected);
+        assert!(super::super::wml::compile(&super::super::wml::deck(deck)).is_some());
+    }
+
+    #[test]
+    fn forms_of_wml_are_understood() {
+        // A field, and three ways to send it: a link with a task and its fields, a key, and a link
+        // with the variable in its address
+        let wml = "<wml><card id=\"s\" title=\"Search\"><do type=\"accept\" label=\"Find\"><go href=\"find.wml?q=$(words:escape)&amp;lang=de%20AT\"/></do>\
+                   <p>Cost: 5 $$, for $(nobody) <input name=\"words\" value=\"tetra\" maxlength=\"30\"/>\
+                   <select name=\"where\" value=\"b\"><option value=\"a\">Here</option><option value=\"b\">There</option></select>\
+                   <anchor>Post<go method=\"post\" href=\"/post.wml\"><postfield name=\"w\" value=\"$where\"/><postfield name=\"k\" value=\"x$(words)\"/>\
+                   <postfield name=\"other\" value=\"$(elsewhere)\"/></go></anchor> <a href=\"plain.wml\">Plain</a>\
+                   <do type=\"prev\"><prev/></do><do type=\"options\" label=\"Home\"><go href=\"/home.wml\"/></do>\
+                   <select><option onpick=\"/a.wml\">Menu A</option></select><input name=\"unused\"/></p></card></wml>";
+        assert_eq!(flat(wml), "<0!Find>|Cost: 5 $, for <0:q=tetra><1:w=a/Here,b/There@1> <1!Post> [Plain](https://example.org/news/plain.wml) [Home](https://example.org/home.wml)|[Menu A](https://example.org/a.wml)");
+        let document = Document::parse(wml, &base());
+        let pairs = |pairs: &[(&str, &str)]| pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect::<Vec<_>>();
+        assert_eq!(document.forms.len(), 2);
+        assert_eq!((document.forms[0].action.as_str(), document.forms[0].is_post), ("https://example.org/news/find.wml", false));
+        assert_eq!(document.forms[0].hidden, pairs(&[("lang", "de AT")]));
+        assert_eq!((document.forms[1].action.as_str(), document.forms[1].is_post), ("https://example.org/post.wml", true));
+        // A value made of more than the variable is sent without it; a variable that no field sets is empty
+        assert_eq!(document.forms[1].hidden, pairs(&[("k", "x"), ("other", "")]));
+        // For a browser of XHTML the first form reaches from its button to its field
+        let page = &parts(wml, 2000, false)[0];
+        assert!(page.starts_with("<form action=\"/u/find.wml\" method=\"get\"><input type=\"hidden\" name=\"lang\" value=\"de AT\"/><input type=\"submit\" value=\"Find\"/><br/>Cost: 5 $, for <input type=\"text\" name=\"q\" value=\"tetra\" maxlength=\"30\"/></form><form action=\"/u/post.wml\" method=\"post\"><input type=\"hidden\" name=\"k\" value=\"x\"/><input type=\"hidden\" name=\"other\" value=\"\"/><select name=\"w\"><option value=\"a\">Here</option><option value=\"b\" selected=\"selected\">There</option></select> <input type=\"submit\" value=\"Post\"/></form> <a href=\"/u/plain.wml\">Plain</a>"), "{page}");
+        // For a browser of WML the dollar sign is written twice again
+        let deck = &parts(wml, 2000, true)[0];
+        assert!(deck.starts_with("<anchor>Find<go href=\"/u/find.wml\"><postfield name=\"lang\" value=\"de AT\"/><postfield name=\"q\" value=\"$(f3:noesc)\"/></go></anchor><br/>Cost: 5 $$, for <input name=\"f3\" value=\"tetra\" maxlength=\"30\"/>"), "{deck}");
+        assert!(super::super::wml::compile(&super::super::wml::deck(deck)).is_some());
+    }
+
+    #[test]
+    fn form_that_cannot_go_out_leaves_its_text() {
+        // Too large for one part
+        let html = "<form action=/a>Name <input name=n> <input type=submit value=Send></form>";
+        assert_eq!(parts(html, 60, false), ["Name"]);
+        assert_eq!(parts(html, 200, false), ["Name <form action=\"/u/a\" method=\"get\"><input type=\"text\" name=\"n\" value=\"\"/> <input type=\"submit\" value=\"Send\"/></form>"]);
+        // It leads where the radio must not go
+        let nowhere = Document::parse(html, &base()).paginate(200, |_, _| None);
+        assert_eq!(nowhere, ["Name"]);
+        // No address of the web, fields outside a form, a form in a form
+        assert_eq!(flat("<form action=\"mailto:a@example.org\"><input name=a><input type=submit></form>x"), "x");
+        assert_eq!(flat("<input name=a><select name=b><option>1</select><input type=submit value=Go>x"), "x");
+        assert_eq!(flat("<form action=/a><input name=a><form action=/b><input name=b></form>x<input name=c></form>"), "<0:a=><0!OK>|<1:b=><1!OK>|x");
+        // A form without an address is sent to its own page, one without a button gets one
+        let own = Document::parse("<form><input name=a></form>", &base());
+        assert_eq!(own.forms[0].action, base());
+        assert_eq!(own.paginate(200, |_, _| Some("/u/1".to_string())), ["<form action=\"/u/1\" method=\"get\"><input type=\"text\" name=\"a\" value=\"\"/><input type=\"submit\" value=\"OK\"/></form>"]);
+    }
+
+    #[test]
+    fn form_stays_in_one_part() {
+        let words = "word ".repeat(30);
+        let html = format!("{words}<form action=/a>Name <input name=n><br><input type=submit value=Send></form>{words}");
+        let pages = parts(&html, 170, false);
+        let form = "<form action=\"/u/a\" method=\"get\"><input type=\"text\" name=\"n\" value=\"\"/><br/><input type=\"submit\" value=\"Send\"/></form>";
+        assert_eq!(pages.iter().filter(|page| page.contains(form)).count(), 1, "{pages:?}");
+        assert!(pages.iter().all(|page| page.len() <= 170 && page.matches("<form").count() == page.matches("</form>").count()), "{pages:?}");
     }
 
     #[test]

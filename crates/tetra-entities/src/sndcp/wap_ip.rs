@@ -34,6 +34,9 @@ const WSP_PDU_REPLY: u8 = 0x04;
 const WSP_PDU_DISCONNECT: u8 = 0x05;
 const WSP_PDU_RESUME: u8 = 0x09;
 const WSP_PDU_GET: u8 = 0x40; // Get method family 0x40..=0x5f
+const WSP_PDU_POST: u8 = 0x60; // WAP-230-WSP table 34
+/// More than this no form of a page for a radio sends
+const POST_MAX_OCTETS: usize = 4096;
 const WSP_STATUS_OK: u8 = 0x20;
 /// Content-type short-integers (never a textual MIME string).
 pub const WSP_CT_WML: u8 = 0x88; // 0x80 | 0x08, text/vnd.wap.wml
@@ -213,13 +216,14 @@ pub enum WapRequest {
         server_sdu: u32,
         markup: Option<Markup>,
     },
-    /// WTP Invoke wrapping WSP GET of `path`. `markup`: what the browser asks for in the headers of
-    /// this request.
+    /// WTP Invoke wrapping WSP GET of `path`, or WSP Post of what a form sends to it (`sent`).
+    /// `markup`: what the browser asks for in the headers of this request.
     WtpWspGet {
         tid: u16,
         retransmission: bool,
         path: String,
         markup: Option<Markup>,
+        sent: Option<Vec<u8>>,
     },
     /// WTP Invoke wrapping WSP Resume of the session `session_id` (WAP-230-WSP 8.2.5.2).
     WtpWspResume {
@@ -289,6 +293,19 @@ fn parse_connect_sdus(caps: &[u8]) -> (u32, u32) {
     (client, server)
 }
 
+/// The octets of the content type that the headers of a Post begin with (WAP-230-WSP clause 8.4.2.24):
+/// a well-known media type in one octet, a text string, or the general form behind its length
+fn content_type_len(headers: &[u8]) -> usize {
+    let len = match headers.first() {
+        None => 0,
+        Some(&short @ 0..=30) => 1 + short as usize,
+        Some(31) => decode_uintvar(&headers[1..]).map_or(headers.len(), |(len, used)| 1 + used + len as usize),
+        Some(0x80..) => 1,
+        Some(_) => headers.iter().position(|&octet| octet == 0).map_or(headers.len(), |end| end + 1),
+    };
+    len.min(headers.len())
+}
+
 /// Classify the WAP request carried in a UDP payload. `<3` byte non-WTP payloads and anything that
 /// is neither a recognised WTP PDU nor a text GET become [`WapRequest::Unsupported`].
 pub fn classify(payload: &[u8]) -> WapRequest {
@@ -355,6 +372,25 @@ pub fn classify(payload: &[u8]) -> WapRequest {
                         retransmission,
                         path: String::from_utf8_lossy(uri).into_owned(),
                         markup: accepted_markup(headers),
+                        sent: None,
+                    };
+                }
+                // [0x60][UriLen uintvar][HeadersLen uintvar][Uri][ContentType][Headers][Data]
+                // (WAP-230-WSP clause 8.2.3.2). The data reach to the end of the SDU.
+                WSP_PDU_POST => {
+                    let (uri_len, u1) = decode_uintvar(&wsp[1..]).unwrap_or((0, 0));
+                    let (headers_len, u2) = decode_uintvar(&wsp[(1 + u1).min(wsp.len())..]).unwrap_or((0, 0));
+                    let start = (1 + u1 + u2).min(wsp.len());
+                    let uri_end = start.saturating_add(uri_len as usize).min(wsp.len());
+                    let headers_end = uri_end.saturating_add(headers_len as usize).min(wsp.len());
+                    let headers = &wsp[uri_end..headers_end];
+                    let data = &wsp[headers_end..];
+                    return WapRequest::WtpWspGet {
+                        tid,
+                        retransmission,
+                        path: String::from_utf8_lossy(&wsp[start..uri_end]).into_owned(),
+                        markup: accepted_markup(&headers[content_type_len(headers)..]),
+                        sent: Some(data[..data.len().min(POST_MAX_OCTETS)].to_vec()),
                     };
                 }
                 _ => return WapRequest::Unsupported { len: payload.len() },
@@ -660,8 +696,40 @@ mod tests {
                 retransmission: false,
                 path: "/".to_string(),
                 markup: Some(Markup::Wml),
+                sent: None,
             }
         );
+    }
+
+    /// WSP Post (WAP-230-WSP clause 8.2.3.2): the lengths of the URI and of content type plus headers,
+    /// the URI, the content type (0x92: application/x-www-form-urlencoded, table 40), headers, data
+    #[test]
+    fn post_of_a_form_is_read() {
+        let post = classify(&hex("0a 13 ce 12  60 04 03  2f 75 2f 31  92 80 94  71 3d 61 2b 62"));
+        assert_eq!(
+            post,
+            WapRequest::WtpWspGet {
+                tid: 0x13ce,
+                retransmission: false,
+                path: "/u/1".to_string(),
+                markup: Some(Markup::Wmlc),
+                sent: Some(b"q=a+b".to_vec()),
+            }
+        );
+        // The content type in its general form, with a character set, and as text; no data
+        let general = classify(&hex("0a 13 cf 12  60 01 06  2f  03 92 81 ea 80 88"));
+        assert!(matches!(&general, WapRequest::WtpWspGet { markup: Some(Markup::Wml), sent: Some(sent), .. } if sent.is_empty()), "{general:?}");
+        let text = classify(&hex("0a 13 cf 12  60 01 05  2f  61 2f 62 00 2a  78"));
+        assert!(matches!(&text, WapRequest::WtpWspGet { path, markup: None, sent: Some(sent), .. } if path == "/" && sent == b"x"), "{text:?}");
+        // Lengths that reach behind the end do no harm
+        for broken in ["0a 13 cf 12 60", "0a 13 cf 12 60 7f 7f 2f", "0a 13 cf 12 60 01 7f 2f 1f", "0a 13 cf 12 60 01 02 2f 1e 01"] {
+            assert!(matches!(classify(&hex(broken)), WapRequest::WtpWspGet { sent: Some(_), .. }), "{broken}");
+        }
+        assert_eq!(content_type_len(&hex("92 80 94")), 1);
+        assert_eq!(content_type_len(&hex("03 92 81 ea 80")), 4);
+        assert_eq!(content_type_len(&hex("1f 02 92 81 80")), 4);
+        assert_eq!(content_type_len(&hex("61 2f 62 00 80")), 4);
+        assert_eq!(content_type_len(&[]), 0);
     }
 
     /// WAP-224-WTP table 17: Abort (PDU type 4) of the user (abort type 1), the TID with the
@@ -704,6 +772,7 @@ mod tests {
                 retransmission: false,
                 path: "/status.xhtml".to_string(),
                 markup: None,
+                sent: None,
             }
         );
     }

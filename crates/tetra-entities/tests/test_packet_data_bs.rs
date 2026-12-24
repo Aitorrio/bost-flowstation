@@ -453,6 +453,76 @@ fn web_site(delay: Duration) -> String {
     address
 }
 
+/// A web site with a search form, and one that takes a note with POST. Returns its address.
+fn web_site_with_forms() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (mut request, mut octet) = (Vec::new(), [0]);
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut octet).unwrap_or(0) == 1 {
+                request.push(octet[0]);
+            }
+            let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let length = head.split("content-length:").nth(1).and_then(|rest| rest.lines().next()?.trim().parse().ok());
+            let mut sent = vec![0; length.unwrap_or(0)];
+            stream.read_exact(&mut sent).unwrap();
+            let sent = String::from_utf8_lossy(&sent);
+            let line = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_string();
+            let body = match line.split(' ').collect::<Vec<_>>()[..] {
+                ["GET", "/", _] => "<html><body><h2>Suche</h2><form method=\"get\" action=\"find\"><label for=\"q\">Begriff:</label><br/>\
+                                    <input type=\"text\" id=\"q\" name=\"q\" size=\"20\" maxlength=\"100\"/><br/><input type=\"submit\" value=\"Suchen\"/></form>\
+                                    <form method=\"post\" action=\"note\"><input name=\"note\"/><input type=\"submit\" value=\"Merken\"/></form></body></html>"
+                    .to_string(),
+                ["GET", path, _] if path.starts_with("/find?") => format!("<html><body><p>Gefunden: {}</p></body></html>", &path[6..]),
+                ["POST", "/note", _] => format!("<html><body><p>Gemerkt: {sent}</p></body></html>"),
+                _ => "<html><body>?</body></html>".to_string(),
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    address
+}
+
+/// The page has an input field and a button. What the user types goes through the station to the web
+/// site, with GET in the address and with POST behind it.
+#[test]
+fn radio_fills_in_the_forms_of_a_web_page() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+            brew: false,
+            custom: true,
+            url: web_site_with_forms(),
+        });
+        cell.radios[0].browser.path = "/".to_string();
+        cell.run_until(10, Cell::all_pages_arrived);
+        let page = String::from_utf8(cell.radios[0].browser.pages[0].clone()).unwrap();
+        let field = "<input type=\"text\" name=\"q\" value=\"\" maxlength=\"100\"/><br/><input type=\"submit\" value=\"Suchen\"/></form>";
+        assert!(page.starts_with("<html><body>Suche<br/>Begriff:<br/><form action=\"/u/") && page.contains(field), "{page}");
+        let action = |method: &str| {
+            let end = page.find(&format!("\" method=\"{method}\">")).unwrap();
+            page[..end].rsplit('"').next().unwrap().to_string()
+        };
+
+        // The browser puts what was typed behind the address of the form
+        cell.radios[0].browser.path = format!("http://10.0.0.1{}?q=tetra+funk", action("get"));
+        cell.radios[0].browser.open(1);
+        cell.run_until(10, Cell::all_pages_arrived);
+        assert_eq!(String::from_utf8_lossy(&cell.radios[0].browser.pages[1]), "<html><body>Gefunden: q=tetra+funk<br/><a href=\"/\">Home</a></body></html>");
+
+        // With POST it sends it behind its request
+        cell.radios[0].browser.path = action("post");
+        cell.radios[0].browser.sent = Some(b"note=Sked+um+8".to_vec());
+        cell.radios[0].browser.open(1);
+        cell.run_until(10, Cell::all_pages_arrived);
+        assert_eq!(String::from_utf8_lossy(&cell.radios[0].browser.pages[2]), "<html><body>Gemerkt: note=Sked+um+8<br/><a href=\"/\">Home</a></body></html>");
+        // The answer to a POST is not kept by the browser
+        assert_eq!((cell.radios[0].browser.kept.clone(), cell.radios[0].browser.failures), (vec![true, true, false], 0));
+    });
+}
+
 /// A radio opens the page of the operator's choice and follows a link in it
 fn open_web_page(delay: Duration, seconds: u32) -> Cell {
     let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);

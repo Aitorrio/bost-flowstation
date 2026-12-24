@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder, Response};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Certificate, StatusCode, Url};
 use tetra_config::bluestation::{CfgBrew, SecretField};
 
@@ -138,11 +138,13 @@ pub struct Target {
     page: usize,
 }
 
-/// What a loaded page is kept under: the pages of the Brew server differ from radio to radio
+/// What a loaded page is kept under: the pages of the Brew server differ from radio to radio, the
+/// answer to a form that is sent with POST differs with what it sends
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     url: Url,
     issi: Option<u32>,
+    sent: Option<Vec<u8>>,
 }
 
 /// What the radio gets
@@ -164,15 +166,13 @@ impl Reply {
         }
     }
 
-    /// A page of text, links and line breaks, as the browser takes it. For WML as text `content` has
+    /// A page of text, links, forms and line breaks, as the browser takes it. For WML `content` has
     /// every dollar sign twice.
     fn framed(content: &str, markup: Markup, is_live: bool) -> Reply {
-        let deck = wml::deck(content);
-        let (content_type, body) = match markup {
-            Markup::Xhtml => return Reply::page(format!("<html><body>{content}</body></html>"), is_live),
-            Markup::Wml => (super::wap_ip::WSP_CT_WML, wml::text(&deck)),
-            Markup::Wmlc => wml::encode(&deck, markup),
-        };
+        if markup == Markup::Xhtml {
+            return Reply::page(format!("<html><body>{content}</body></html>"), is_live);
+        }
+        let (content_type, body) = wml::encode(&wml::deck(content), markup);
         Reply { content_type, body, is_live }
     }
 }
@@ -221,16 +221,25 @@ struct Link {
     site: Url,
     /// The page set for the station when the link was shown
     start: Url,
+    /// The answer to a form: what the form has sent with POST
+    sent: Option<Vec<u8>>,
 }
 
 impl Links {
     fn path(&mut self, url: &Url, site: &Url, start: &Url) -> String {
+        self.path_of_answer(url, site, start, None)
+    }
+
+    /// The path of the page that `url` answers with to what a form has `sent`
+    fn path_of_answer(&mut self, url: &Url, site: &Url, start: &Url, sent: Option<&[u8]>) -> String {
         // FNV-1a
-        let key = url.as_str().bytes().fold(0x811c_9dc5u32, |hash, b| (hash ^ b as u32).wrapping_mul(0x0100_0193));
+        let octets = url.as_str().bytes().chain(sent.into_iter().flatten().copied());
+        let key = octets.fold(0x811c_9dc5u32, |hash, b| (hash ^ b as u32).wrapping_mul(0x0100_0193));
         let link = Link {
             url: url.clone(),
             site: site.clone(),
             start: start.clone(),
+            sent: sent.map(<[u8]>::to_vec),
         };
         if self.by_key.insert(key, link).is_none() {
             self.order.push_back(key);
@@ -243,13 +252,14 @@ impl Links {
         format!("/u/{key:x}")
     }
 
-    /// `/u/<key>` or `/u/<key>/<page>`
-    fn find(&self, path: &str) -> Option<(&Link, usize)> {
+    /// `/u/<key>` or `/u/<key>/<page>`, and behind a question mark what the form sends that leads there
+    fn find<'a>(&'a self, path: &'a str) -> Option<(&'a Link, usize, Option<&'a str>)> {
+        let (path, sent) = path.split_once('?').map_or((path, None), |(path, sent)| (path, Some(sent)));
         let (key, page) = path.strip_prefix("/u/")?.split_once('/').map_or((path.strip_prefix("/u/")?, 0), |(key, page)| {
             (key, page.parse().unwrap_or(0))
         });
         let link = self.by_key.get(&u32::from_str_radix(key, 16).ok()?)?;
-        Some((link, page))
+        Some((link, page, sent))
     }
 }
 
@@ -312,20 +322,32 @@ impl WebGateway {
     }
 
     /// Answers the request for `uri` of a radio with at most `max` octets. A page that the Brew server
-    /// has built for the radio may have `large` octets, which is not less. `asked`: the markup its
-    /// browser has asked for.
-    pub fn request(&mut self, source: &Source, uri: &str, max: usize, large: usize, asked: Option<Markup>) -> Answer {
+    /// has built for the radio may have `large` octets, which is not less. `sent`: what a form sends to
+    /// the page with POST. `asked`: the markup its browser has asked for.
+    pub fn request(&mut self, source: &Source, uri: &str, sent: Option<&[u8]>, max: usize, large: usize, asked: Option<Markup>) -> Answer {
         self.collect();
         let start = &source.start;
-        let (url, site, page) = self
+        let (url, site, page, sent) = self
             .links
             .find(path_only(uri))
-            .filter(|(link, _)| link.start == *start && (source.is_brew_page(&link.url) || same_site(&link.site, &link.url)))
-            .map_or_else(|| (start.clone(), start.clone(), 0), |(link, page)| (link.url.clone(), link.site.clone(), page));
+            .filter(|(link, ..)| link.start == *start && (source.is_brew_page(&link.url) || same_site(&link.site, &link.url)))
+            .map_or_else(
+                || (start.clone(), start.clone(), 0, None),
+                |(link, page, query)| {
+                    // What a form sends with GET takes the place of the query of its address, as a
+                    // browser does it
+                    let mut url = link.url.clone();
+                    if let Some(query) = query {
+                        url.set_query(Some(query).filter(|query| !query.is_empty()));
+                    }
+                    // A further part of the answer to a form belongs to what the form has sent
+                    (url, link.site.clone(), page, sent.map(<[u8]>::to_vec).or_else(|| link.sent.clone()))
+                },
+            );
         let login = source.login.as_ref().filter(|_| source.is_brew_page(&url)).cloned();
         let issi = login.as_ref().map(|login| login.issi);
         let target = Target {
-            key: Key { url, issi },
+            key: Key { url, issi, sent },
             site,
             page,
         };
@@ -338,17 +360,18 @@ impl WebGateway {
                 return Answer::Page(self.failure(source, &target, &LoadError::Busy, markup));
             }
             let (tx, rx) = channel();
-            let (site, url) = (target.site.clone(), target.key.url.clone());
+            let (site, url, sent) = (target.site.clone(), target.key.url.clone(), target.key.sent.clone());
             // The operator of the station has chosen the address of the web page. A link comes from
             // whoever writes the pages of the Brew server.
             let is_linked = source.login.is_some();
             // A browser of WAP 1 takes none of what the server builds for a radio
             let room = if markup == Markup::Xhtml { large.saturating_sub(WSP_LIVE_OCTETS + STYLED_FRAME_OCTETS) } else { 0 };
             let spawned = std::thread::Builder::new().name("wap-page".into()).spawn(move || {
+                let sent = sent.as_deref();
                 let _ = tx.send(match login {
-                    Some(login) => load_brew_page(&url, &login, room),
-                    None if is_linked => load_linked(&site, url),
-                    None => load(&site, &url),
+                    Some(login) => load_brew_page(&url, sent, &login, room),
+                    None if is_linked => load_linked(&site, url, sent),
+                    None => load(&site, &url, sent),
                 });
             });
             if spawned.is_err() {
@@ -430,8 +453,10 @@ impl WebGateway {
         let links = &mut self.links;
         let (start, site) = (&source.start, &target.site);
         let is_brew_page = target.key.issi.is_some();
-        // A page of the Brew server tells the browser not to keep it, which comes out of the same answer
-        let max = max - if is_brew_page { WSP_LIVE_OCTETS } else { 0 };
+        // A page of the Brew server tells the browser not to keep it, which comes out of the same
+        // answer. So does the answer to a form.
+        let is_live = is_brew_page || target.key.sent.is_some();
+        let max = max - if is_live { WSP_LIVE_OCTETS } else { 0 };
         let mut path_of = |url: &Url, is_picture: bool| {
             if is_picture && markup != Markup::Xhtml {
                 // A browser of WAP 1 takes none of the picture formats of the pages
@@ -460,9 +485,9 @@ impl WebGateway {
         // A deck of WML as text has more around it than a page of XHTML. In its binary form it is never
         // larger than the page of XHTML with the same content.
         let frame = FRAME_OCTETS + if markup == Markup::Wml { wml::TEXT_FRAME_OCTETS - XHTML_FRAME_OCTETS } else { 0 };
-        let pages = document.paginate_as(max.saturating_sub(frame), markup == Markup::Wml, path_of);
+        let pages = document.paginate_as(max.saturating_sub(frame), markup != Markup::Xhtml, path_of);
         let index = target.page.min(pages.len() - 1);
-        let own = links.path(&target.key.url, site, start);
+        let own = links.path_of_answer(&target.key.url, site, start, target.key.sent.as_deref());
         let mut nav = Vec::new();
         if index > 0 {
             nav.push(format!("<a href=\"{own}/{}\">&lt;&lt;</a>", index - 1));
@@ -480,12 +505,12 @@ impl WebGateway {
         }
         let text = if pages[index].is_empty() { "(empty page)" } else { &pages[index] };
         let line = if nav.is_empty() { "" } else { "<br/>" };
-        Some(Reply::framed(&format!("{text}{line}{}", nav.join(" ")), markup, is_brew_page))
+        Some(Reply::framed(&format!("{text}{line}{}", nav.join(" ")), markup, is_live))
     }
 
     fn failure(&mut self, source: &Source, target: &Target, error: &LoadError, markup: Markup) -> Reply {
-        let retry = self.links.path(&target.key.url, &target.site, &source.start);
-        let error: String = escape(&error.to_string()).chars().take(100).collect();
+        let retry = self.links.path_of_answer(&target.key.url, &target.site, &source.start, target.key.sent.as_deref());
+        let error: String = escape(&error.to_string()).replace('$', "").chars().take(100).collect();
         // From a page behind the first one that is the way back; the first one itself is the one to try again
         let home = if target.key.url == source.start { "" } else { "<a href=\"/\">Home</a> " };
         let content = format!("Page not available<br/>{error}<br/><a href=\"{retry}\">Retry</a> {home}<a href=\"/status.wml?s=1\">Station</a>");
@@ -493,7 +518,7 @@ impl WebGateway {
     }
 }
 
-fn load(start: &Url, url: &Url) -> Loaded {
+fn load(start: &Url, url: &Url, sent: Option<&[u8]>) -> Loaded {
     let site = start.clone();
     let redirects = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > MAX_REDIRECTS || !same_site(&site, attempt.url()) {
@@ -503,7 +528,7 @@ fn load(start: &Url, url: &Url) -> Loaded {
         }
     });
     let client = build(client(redirects))?;
-    let response = get(&client, url).send().map_err(failed)?;
+    let response = ask(&client, url, sent).send().map_err(failed)?;
     read(response, false)
 }
 
@@ -516,9 +541,16 @@ fn build(builder: ClientBuilder) -> Result<Client, LoadError> {
 }
 
 fn get(client: &Client, url: &Url) -> RequestBuilder {
-    client
-        .get(url.clone())
-        .header(ACCEPT, "text/vnd.wap.wml, application/vnd.wap.xhtml+xml, application/xhtml+xml, text/html, text/plain, image/png, image/gif, image/jpeg, image/vnd.wap.wbmp")
+    ask(client, url, None)
+}
+
+/// A request for `url`: with GET, or with POST and what a form has `sent`
+fn ask(client: &Client, url: &Url, sent: Option<&[u8]>) -> RequestBuilder {
+    let request = match sent {
+        Some(sent) => client.post(url.clone()).header(CONTENT_TYPE, "application/x-www-form-urlencoded").header(CACHE_CONTROL, "no-cache").body(sent.to_vec()),
+        None => client.get(url.clone()),
+    };
+    request.header(ACCEPT, "text/vnd.wap.wml, application/vnd.wap.xhtml+xml, application/xhtml+xml, text/html, text/plain, image/png, image/gif, image/jpeg, image/vnd.wap.wbmp")
 }
 
 fn failed(e: reqwest::Error) -> LoadError {
@@ -526,7 +558,7 @@ fn failed(e: reqwest::Error) -> LoadError {
 }
 
 /// A page of the Brew server, with the HTTP digest login of the station as at the Brew login
-fn load_brew_page(url: &Url, login: &Login, room: usize) -> Loaded {
+fn load_brew_page(url: &Url, sent: Option<&[u8]>, login: &Login, room: usize) -> Loaded {
     // Trusts the same certificates as the Brew connection
     let mut builder = client(reqwest::redirect::Policy::none());
     if url.scheme() == "https" {
@@ -554,10 +586,10 @@ fn load_brew_page(url: &Url, login: &Login, room: usize) -> Loaded {
         param("nonce"),
         param("qop"),
         &path,
-        "GET",
+        if sent.is_some() { "POST" } else { "GET" },
         params.get("opaque").map(String::as_str),
     );
-    let request = get(&client, url).header(AUTHORIZATION, authorization).header(ISSI_HEADER, login.issi).header(ROOM_HEADER, room);
+    let request = ask(&client, url, sent).header(AUTHORIZATION, authorization).header(ISSI_HEADER, login.issi).header(ROOM_HEADER, room);
     let response = request.send().map_err(failed)?;
     // Its refusals are pages for the radio too
     read(response, true)
@@ -565,7 +597,7 @@ fn load_brew_page(url: &Url, login: &Login, room: usize) -> Loaded {
 
 /// A page of a web site that the Brew server links to. Its addresses are checked, so that no link leads
 /// into the network of the station.
-fn load_linked(site: &Url, mut url: Url) -> Loaded {
+fn load_linked(site: &Url, mut url: Url, mut sent: Option<&[u8]>) -> Loaded {
     for _ in 0..=MAX_REDIRECTS {
         let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
         let port = url.port_or_known_default().unwrap_or(80);
@@ -574,10 +606,14 @@ fn load_linked(site: &Url, mut url: Url) -> Loaded {
             return Err(LoadError::Private);
         }
         let client = build(client(reqwest::redirect::Policy::none()).no_proxy().resolve_to_addrs(&host, &addresses))?;
-        let response = get(&client, &url).send().map_err(failed)?;
+        let response = ask(&client, &url, sent).send().map_err(failed)?;
         let to = response.headers().get(LOCATION).and_then(|to| to.to_str().ok()).and_then(|to| url.join(to).ok());
         match to.filter(|to| response.status().is_redirection() && same_site(site, to)) {
-            Some(to) => url = to,
+            Some(to) => {
+                url = to;
+                // Only these two keep the method and what was sent (RFC 9110 clauses 15.4.8 and 15.4.9)
+                sent = sent.filter(|_| matches!(response.status().as_u16(), 307 | 308));
+            }
             None => return read(response, false),
         }
     }
@@ -676,7 +712,12 @@ mod tests {
                     head.push(byte[0]);
                 }
                 count.fetch_add(1, Ordering::SeqCst);
-                let head = String::from_utf8(head).unwrap();
+                let mut head = String::from_utf8(head).unwrap();
+                // What a POST sends follows the head
+                let length = head.to_ascii_lowercase().split("content-length:").nth(1).and_then(|rest| rest.lines().next()?.trim().parse().ok());
+                let mut sent = vec![0; length.unwrap_or(0)];
+                stream.read_exact(&mut sent).unwrap();
+                head.push_str(&String::from_utf8_lossy(&sent));
                 let (header, body) = reply(&head);
                 let _ = write!(stream, "HTTP/1.1 {header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = stream.write_all(&body);
@@ -710,7 +751,7 @@ mod tests {
 
     /// For a radio whose browser has asked for `asked`
     fn reply_as(web: &mut WebGateway, source: &Source, uri: &str, large: usize, asked: Option<Markup>) -> Reply {
-        let reply = match web.request(source, uri, MAX, large, asked) {
+        let reply = match web.request(source, uri, None, MAX, large, asked) {
             Answer::Page(reply) => reply,
             Answer::Loading(target) => loop {
                 std::thread::sleep(Duration::from_millis(2));
@@ -726,6 +767,114 @@ mod tests {
     }
 
     /// The path behind the link with this text
+    fn reply_to_form(web: &mut WebGateway, source: &Source, uri: &str, sent: &[u8]) -> Reply {
+        match web.request(source, uri, Some(sent), MAX, MAX, None) {
+            Answer::Page(reply) => reply,
+            Answer::Loading(target) => loop {
+                std::thread::sleep(Duration::from_millis(2));
+                web.collect();
+                if let Some(reply) = web.page(source, &target, MAX, MAX, None) {
+                    break reply;
+                }
+            },
+        }
+    }
+
+    /// Where the form with this method in the page leads
+    fn action(page: &str, method: &str) -> String {
+        let end = page.find(&format!("\" method=\"{method}\">")).unwrap_or_else(|| panic!("no form with {method} in {page}"));
+        page[..end].rsplit('"').next().unwrap().to_string()
+    }
+
+    /// A web site with a search form (GET) and a form for notes (POST). Its answers name what they got.
+    fn site_with_forms() -> (Url, Arc<AtomicUsize>) {
+        serve_heads(|head| {
+            let (first, sent) = (head.lines().next().unwrap_or_default(), head.split("\r\n\r\n").nth(1).unwrap_or_default());
+            let is_form = head.to_ascii_lowercase().contains("content-type: application/x-www-form-urlencoded");
+            match first.split(' ').collect::<Vec<_>>()[..] {
+                ["GET", "/", _] => html(
+                    "<h1>Club</h1><form action=find><input type=hidden name=lang value=de>Search <input name=q maxlength=20><input type=submit value=Go></form>\
+                     <form action=\"/note?old=1\" method=post>Note <input name=note><input type=submit value=Save></form>\
+                     <form action=\"http://other.example/steal\"><input name=x><input type=submit value=Other></form>",
+                ),
+                ["GET", path, _] if path.starts_with("/find?") => html(&format!("<p>Found {}</p><p>{}</p>", &path[6..], "hit ".repeat(200))),
+                ["POST", "/note?old=1", _] if is_form => html(&format!("<p>Noted {sent}</p><p>{}</p>", "line ".repeat(200))),
+                ["POST", "/moved", _] => ("303 See Other\r\nLocation: /find?after=post".to_string(), Vec::new()),
+                _ => ("404 Not Found".to_string(), Vec::new()),
+            }
+        })
+    }
+
+    #[test]
+    fn form_is_sent_through_the_gateway() {
+        let (start, requests) = site_with_forms();
+        let mut web = WebGateway::default();
+        let page = get(&mut web, &start, "/");
+        // The forms of the web site lead to the gateway, the one to another site is left out
+        assert_eq!(page.matches("<form ").count(), 2, "{page}");
+        assert!(page.contains("Search <form action=\"/u/") && page.ends_with("<input type=\"submit\" value=\"Save\"/></form></body></html>"), "{page}");
+        assert!(page.contains("<input type=\"hidden\" name=\"lang\" value=\"de\"/><input type=\"text\" name=\"q\" value=\"\" maxlength=\"20\"/><input type=\"submit\" value=\"Go\"/></form>"), "{page}");
+        assert!(!page.contains("Other") && !page.contains("other.example"), "{page}");
+        // What the browser sends with GET follows the path of the form, and goes on to the web site
+        let found = get(&mut web, &start, &format!("{}?lang=de&q=two+words%21", action(&page, "get")));
+        assert!(found.starts_with("<html><body>Found lang=de&amp;q=two+words%21<br/>hit hit "), "{found}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // The further parts belong to the same answer
+        let next = get(&mut web, &start, &link(&found, "&gt;&gt;"));
+        assert!(next.starts_with("<html><body>hit hit ") && next.contains(">&lt;&lt;</a> 2/"), "{next}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // Other words are another page
+        let other = get(&mut web, &start, &format!("{}?q=else", action(&page, "get")));
+        assert!(other.starts_with("<html><body>Found q=else<br/>"), "{other}");
+        // With the address of the gateway in front, as a browser asks
+        let full = get(&mut web, &start, &format!("http://10.0.0.1{}?q=full", action(&page, "get")));
+        assert!(full.starts_with("<html><body>Found q=full<br/>"), "{full}");
+    }
+
+    #[test]
+    fn form_is_sent_with_post() {
+        let (start, requests) = site_with_forms();
+        let (mut web, source) = (WebGateway::default(), Source::web(start.clone()));
+        let page = get(&mut web, &start, "/");
+        let path = action(&page, "post");
+        let reply = reply_to_form(&mut web, &source, &path, b"note=bring+cake");
+        let noted = String::from_utf8(reply.body).unwrap();
+        // The browser must not show the answer to a form again without asking
+        assert!(reply.is_live && noted.len() + WSP_LIVE_OCTETS <= MAX, "{noted}");
+        assert!(noted.starts_with("<html><body>Noted note=bring+cake<br/>line line "), "{noted}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // Its further parts come from the same answer, and nothing is sent a second time for them
+        let next = get(&mut web, &start, &link(&noted, "&gt;&gt;"));
+        assert!(next.starts_with("<html><body>line line ") && next.contains(">&lt;&lt;</a> 2/"), "{next}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // Another note is another answer; the same one again is not sent twice within the time a page is kept
+        let other = reply_to_form(&mut web, &source, &path, b"note=more");
+        assert!(String::from_utf8_lossy(&other.body).starts_with("<html><body>Noted note=more<br/>"));
+        reply_to_form(&mut web, &source, &path, b"note=more");
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        // Without anything sent the path leads to the page with GET, which this site does not have
+        let plain = get(&mut web, &start, &path);
+        assert!(plain.contains("Page not available<br/>HTTP 404"), "{plain}");
+    }
+
+    #[test]
+    fn form_goes_to_a_browser_of_wap_1_too() {
+        let (start, _) = site_with_forms();
+        let (mut web, source) = (WebGateway::default(), Source::web(start.clone()));
+        let page = get(&mut web, &start, "/");
+        let deck = String::from_utf8(reply_as(&mut web, &source, "/", MAX, Some(Markup::Wml)).body).unwrap();
+        let task = format!("<anchor>Go<go href=\"{}\"><postfield name=\"lang\" value=\"de\"/><postfield name=\"q\" value=\"$(f", action(&page, "get"));
+        assert!(deck.contains("Search <input name=\"f") && deck.contains(&task), "{deck}");
+        // As text a deck has more around it, so the second form is in the next part
+        let next = String::from_utf8(reply_as(&mut web, &source, &link(&deck, "&gt;&gt;"), MAX, Some(Markup::Wml)).body).unwrap();
+        assert!(next.contains(&format!("<go href=\"{}\" method=\"post\"><postfield name=\"note\" value=\"$(f", action(&page, "post"))), "{next}");
+        // In its binary form the fields, the task and the variables are tokens (WAP-191-WML tables 4 to 6)
+        let binary = reply_as(&mut web, &source, "/", MAX, Some(Markup::Wmlc));
+        assert_eq!(binary.content_type, 0x94);
+        let has = |octets: &[u8]| binary.body.windows(octets.len()).any(|window| window == octets);
+        assert!(has(&[0xAF, 0x21, 0x03, b'f']) && has(&[0x62, 0x03, b'G', b'o', 0x00, 0xEB, 0x4A]) && has(&[0x4D, 0x42, b'f']) && has(&[0x1C, 0x01]), "{:02x?}", binary.body);
+    }
+
     fn link(page: &str, text: &str) -> String {
         let end = page.find(&format!("\">{text}</a>")).unwrap_or_else(|| panic!("no link {text} in {page}"));
         page[..end].rsplit('"').next().unwrap().to_string()
@@ -855,8 +1004,10 @@ mod tests {
                 "/brew/wap" => html(&format!(
                     "Radio {issi}<br><a href=/brew/wap/closed>closed</a><a href=/brew/session>session</a><a href=http://127.0.0.1:1/>router</a>\
                      <a href=/brew/wap/map>map</a><a href=/brew/wap/long>long</a><a href=/brew/wap/styled>styled</a>\
-                     <a href=/brew/wap/wide>wide</a>"
+                     <a href=/brew/wap/wide>wide</a><a href=/brew/wap/search>search</a>"
                 )),
+                // An own page with a form that leads to another site
+                "/brew/wap/search" => html("Search<form action=http://127.0.0.1:1/find><input name=q><input type=submit value=Go></form>"),
                 // Built for the radio, and it says how much room the station has named
                 "/brew/wap/styled" => (
                     "200 OK\r\nContent-Type: text/html\r\nX-Brew-Wap-Page: ready".to_string(),
@@ -930,6 +1081,22 @@ mod tests {
         for url in ["/brew/wapx", "/brew/", "/brew/wap/../session", "http://127.0.0.1:1/brew/wap", "https://127.0.0.1/brew/wap"] {
             assert!(!source.is_brew_page(&server.join(url).unwrap()), "{url}");
         }
+    }
+
+    #[test]
+    fn form_on_a_page_of_the_brew_server_leads_to_another_site_without_the_login() {
+        let (server, requests) = brew_server();
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        let menu = get_from(&mut web, &source, "/");
+        let page = get_from(&mut web, &source, &link(&menu, "search"));
+        assert!(page.contains("<input type=\"text\" name=\"q\" value=\"\"/><input type=\"submit\" value=\"Go\"/></form>"), "{page}");
+        let find = action(&page, "get");
+        assert!(find.starts_with("/u/"), "{find}");
+        // What is filled in goes to the site of the form: as a link does, without the login and not into the network
+        let answer = get_from(&mut web, &source, &format!("{find}?q=tetra"));
+        assert!(answer.contains("Address not allowed"), "{answer}");
+        assert_eq!(requests.load(Ordering::SeqCst), 4, "menu and page, each with its challenge: nothing of the form went to the Brew server");
     }
 
     #[test]
@@ -1069,9 +1236,11 @@ mod tests {
         let page = get(&mut web, &start, "/");
         let content = content(&page);
         assert!(content.starts_with("Start 5 $ gr&#252;n<br/><a href=\"/u/"), "{content}");
-        // In its binary form the same content is a deck of one card
+        // In its binary form the same content is a deck of one card. As WML text it has its dollar sign
+        // twice, the binary form has it once.
         let reply = reply_as(&mut web, &source, "/", MAX, Some(Markup::Wmlc));
-        assert_eq!((reply.content_type, &reply.body), (0x94, &wml::compile(&wml::deck(content)).unwrap()));
+        assert_eq!((reply.content_type, &reply.body), (0x94, &wml::compile(&wml::deck(&content.replace('$', "$$"))).unwrap()));
+        assert!(reply.body.windows(5).any(|octets| octets == b" 5 $ "), "{:02x?}", reply.body);
         assert!(reply.body.starts_with(&[0x01, 0x04, 0x6A, 0x00, 0x7F, 0x67, 0x60, 0x03]) && reply.body.len() < page.len(), "{:02x?}", reply.body);
         // As text it has its prologue, and the dollar sign twice
         let reply = reply_as(&mut web, &source, "/", MAX, Some(Markup::Wml));
