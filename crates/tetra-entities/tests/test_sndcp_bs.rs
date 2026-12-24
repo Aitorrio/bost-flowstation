@@ -62,6 +62,7 @@ fn uplink(link_id: u32, write_pdu: impl FnOnce(&mut BitBuffer)) -> SapMsg {
             endpoint_id: 0,
             link_id,
             advanced_link: false,
+            max_tl_sdu_octets: None,
             received_tetra_address: ms_address(),
             chan_change_resp_req: false,
             chan_change_handle: None,

@@ -95,6 +95,8 @@ pub enum AlOutput {
     Data {
         from: AlPeer,
         sdu: BitBuffer,
+        /// What a TL-SDU to this MS may hold without its FCS (N.271 of the link)
+        max_octets: usize,
     },
     /// TL-RECEIVE indication: a segment of a TL-SDU has arrived
     Receiving {
@@ -825,7 +827,11 @@ impl Receiver {
     /// TL-SDUs are delivered in the order of their N(S) (clause 22.3.3.2.2)
     fn deliver(&mut self, from: &AlPeer, out: &mut Vec<AlOutput>) {
         while let Some(sdu) = self.sdus[self.vr as usize].complete.take() {
-            out.push(AlOutput::Data { from: *from, sdu });
+            out.push(AlOutput::Data {
+                from: *from,
+                sdu,
+                max_octets: (self.max_bits - FCS_BITS) / 8,
+            });
             self.vr = (self.vr + 1) % NUM_NS;
             self.delivered = (self.delivered + 1).min(self.window);
         }
@@ -1409,7 +1415,7 @@ mod tests {
             for output in self.links.take_output() {
                 match output {
                     AlOutput::Pdu { to, pdu, receipt } => self.mac.push_back((to, pdu, receipt)),
-                    AlOutput::Data { from, sdu } => self.delivered.push((from.addr.ssi, sdu.to_bitstr())),
+                    AlOutput::Data { from, sdu, .. } => self.delivered.push((from.addr.ssi, sdu.to_bitstr())),
                     AlOutput::Receiving { .. } => self.receiving += 1,
                     AlOutput::Event { event, .. } => self.events.push(event),
                 }

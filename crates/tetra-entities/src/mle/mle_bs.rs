@@ -692,6 +692,7 @@ impl MleBs {
                 endpoint_id: prim.endpoint_id,
                 link_id: prim.link_id,
                 advanced_link: true,
+                max_tl_sdu_octets: Some(prim.max_tl_sdu_octets),
                 received_tetra_address: prim.main_address,
                 chan_change_resp_req: false,
                 chan_change_handle: None,
@@ -767,6 +768,7 @@ impl MleBs {
                     endpoint_id: prim.endpoint_id,
                     link_id: prim.link_id,
                     advanced_link: false,
+                    max_tl_sdu_octets: None,
                     received_tetra_address: prim.main_address,
                     chan_change_resp_req: false, // TODO FIXME
                     chan_change_handle: None,    // TODO FIXME

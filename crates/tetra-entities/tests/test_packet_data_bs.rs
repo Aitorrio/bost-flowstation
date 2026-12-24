@@ -501,6 +501,67 @@ fn brew_server() -> u16 {
     port
 }
 
+/// A Brew server whose menu is built for the browser of the radio. It fills the room that the station
+/// has named for it to the last octet.
+fn styled_brew_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 2048];
+            let length = stream.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
+            let value = |name: &str| head.lines().find_map(|line| line.strip_prefix(name)).map(str::to_string);
+            let (status, body) = match (value("x-brew-issi: "), value("x-brew-wap-room: ")) {
+                (Some(issi), Some(room)) => {
+                    let style = ".t{color:#fff}";
+                    let content = format!("<div class=\"t\">Radio {issi} room {room}</div>");
+                    let rest = room.parse::<usize>().unwrap() - style.len() - content.len();
+                    let page = format!("<html><head><style>{style}</style></head><body>{content}{}</body></html>", "x".repeat(rest));
+                    ("200 OK\r\nX-Brew-Wap-Page: ready", page)
+                }
+                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", String::new()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.into_bytes(), body.into_bytes()].concat());
+        }
+    });
+    port
+}
+
+/// The menu of [`styled_brew_server`] on a radio whose link takes TL-SDUs of N.271 `max_tl_sdu_len`
+fn open_styled_page(max_tl_sdu_len: u8) -> Browser {
+    let habits = Habits { max_tl_sdu_len, ..Habits::field() };
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, habits, 1, 1)]);
+    show_brew_server(&mut cell, styled_brew_server(), 100001, "secret");
+    cell.radios[0].browser.path = "/".to_string();
+    cell.run_until(40, Cell::all_pages_arrived);
+    assert_eq!(cell.radios[0].browser.failures, 0);
+    cell.radios.remove(0).browser
+}
+
+#[test]
+fn radio_opens_a_page_that_the_brew_server_has_built_for_it() {
+    // The browser takes 327 680 octets and the link TL-SDUs of 2 048: the station has named the 1 400
+    // octets of WSP, and the page fills such an answer
+    let browser = open_styled_page(6);
+    let page = String::from_utf8_lossy(&browser.pages[0]);
+    assert_eq!((browser.client_sdu, page.len()), (1400, 1400 - 4 - 2), "Reply header and Cache-Control come off");
+    let start = "<html><head><style type=\"text/css\">.t{color:#fff}</style></head><body><div class=\"t\">Radio 2320972 room ";
+    assert!(page.starts_with(start) && page.ends_with("x</body></html>"), "{page}");
+    assert_eq!((browser.content_types[0], browser.kept[0]), (0xC5, false));
+}
+
+#[test]
+fn radio_with_a_shorter_link_gets_a_page_that_fits_it() {
+    // TL-SDUs of 1 024 octets: FCS, SN-DATA header, IP, UDP and WTP headers come off (4 + 3 + 31)
+    let browser = open_styled_page(5);
+    let page = String::from_utf8_lossy(&browser.pages[0]);
+    assert_eq!((browser.client_sdu, page.len()), (1024 - 38, 1024 - 38 - 4 - 2));
+    assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
+}
+
 /// As large as one answer to a radio can be
 fn picture() -> Vec<u8> {
     (0..541u32).map(|i| (i * 7) as u8).collect()

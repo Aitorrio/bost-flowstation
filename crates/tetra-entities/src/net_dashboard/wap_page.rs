@@ -1,8 +1,10 @@
-//! What the WAP gateway shows, as set on the page "WAP/Packet data": saved in the config and used from
-//! the next request on, without a restart.
+//! The WAP gateway as set on the page "WAP/Packet data": on or off, and what it shows. Saved in the
+//! config and used at once, without a restart.
 
 use tetra_config::bluestation::{CfgWapPage, SharedConfig};
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, Item, TableLike, value};
+
+const SECTION: &str = "[cell_info.wap_ip]";
 
 const URL_MAX: usize = 300;
 
@@ -35,34 +37,170 @@ fn requested(json: &serde_json::Value) -> Result<CfgWapPage, String> {
     Ok(CfgWapPage { brew, custom: custom && !brew, url })
 }
 
+/// `[cell_info.wap_ip]` of a config as plain values, `None` without the section
+fn section_of(config: &toml::Table) -> Option<&toml::Table> {
+    config.get("cell_info")?.get("wap_ip")?.as_table()
+}
+
+/// `text` as a config whose `[cell_info.wap_ip]` differs from the one of `before` by `change`,
+/// and nothing else
+fn only_changes_the_section(text: &str, before: &toml::Table, change: impl FnOnce(&mut toml::Table)) -> bool {
+    let Ok(got) = toml::from_str::<toml::Table>(text) else { return false };
+    let mut expected = before.clone();
+    let Some(cell) = expected.entry("cell_info").or_insert_with(|| toml::Value::Table(toml::Table::new())).as_table_mut() else { return false };
+    let Some(wap) = cell.entry("wap_ip").or_insert_with(|| toml::Value::Table(toml::Table::new())).as_table_mut() else { return false };
+    change(wap);
+    got == expected
+}
+
+/// A commented line made a real one: `# enabled = true  # switch` becomes `enabled = true  # switch`
+fn uncommented(line: &str) -> String {
+    let at = line.find('#').unwrap_or(0);
+    let rest = &line[at + 1..];
+    format!("{}{}", &line[..at], rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+/// `config` with line `at` replaced
+fn with_line(lines: &[&str], at: usize, new: &str) -> String {
+    let ending = &lines[at][lines[at].trim_end_matches(['\r', '\n']).len()..];
+    lines.iter().enumerate().map(|(i, line)| if i == at { format!("{}{ending}", new.trim_end_matches(['\r', '\n'])) } else { line.to_string() }).collect()
+}
+
+/// `config` with a `[cell_info.wap_ip]` to write `keys` into, and with nothing else changed.
+///
+/// The dashboard used to add a missing section right behind the settings of `[cell_info]`. The
+/// settings that the example config documents below that place then belonged to the new section,
+/// and the documented `[cell_info.wap_ip]` became a second one: whoever followed the comments
+/// ended up with a config the station could not read. So a config that documents the section
+/// gets it there, with the documented lines of `keys` as the settings, as if typed by hand. Any
+/// other config gets it at the end of the file. No other line changes its section either way.
+pub(crate) fn with_section(config: &str, keys: &[&str]) -> Result<String, String> {
+    let mut parsed: toml::Table = toml::from_str(config).map_err(|e| format!("config does not parse: {e}"))?;
+    let mut text = config.to_string();
+    if section_of(&parsed).is_none() {
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let documented = lines.iter().position(|line| line.trim_start().starts_with('#') && uncommented(line).trim() == SECTION);
+        let there = documented.map(|at| with_line(&lines, at, SECTION)).filter(|there| only_changes_the_section(there, &parsed, |_| {}));
+        let at_the_end = || match text.trim_end_matches(['\r', '\n']) {
+            "" => format!("{SECTION}\n"),
+            config => format!("{config}\n\n{SECTION}\n"),
+        };
+        text = there.unwrap_or_else(at_the_end);
+        if !only_changes_the_section(&text, &parsed, |_| {}) {
+            return Err(format!("{SECTION} does not fit into this config"));
+        }
+        parsed = toml::from_str(&text).map_err(|e| e.to_string())?;
+    }
+    for key in keys {
+        if section_of(&parsed).is_some_and(|wap| wap.contains_key(*key)) {
+            continue;
+        }
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let Some(start) = lines.iter().position(|line| line.trim() == SECTION) else { break };
+        let end = lines[start + 1..].iter().position(|line| line.trim_start().starts_with('[')).map_or(lines.len(), |n| start + 1 + n);
+        let is_the_key = |line: &&str| {
+            let line = line.trim_start();
+            line.starts_with('#') && uncommented(line).trim_start().strip_prefix(*key).is_some_and(|rest| rest.trim_start().starts_with('='))
+        };
+        let Some(at) = lines[start + 1..end].iter().position(|line| is_the_key(line)).map(|n| start + 1 + n) else { continue };
+        let there = with_line(&lines, at, &uncommented(lines[at]));
+        let mut value = None;
+        if let Ok(got) = toml::from_str::<toml::Table>(&there)
+            && let Some(set) = section_of(&got).and_then(|wap| wap.get(*key))
+        {
+            value = Some(set.clone());
+        }
+        let Some(value) = value else { continue };
+        if only_changes_the_section(&there, &parsed, |wap| {
+            wap.insert(key.to_string(), value);
+        }) {
+            text = there;
+            parsed = toml::from_str(&text).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(text)
+}
+
+/// `[cell_info.wap_ip]` of a config that has it
+fn section(doc: &mut DocumentMut) -> Result<&mut dyn TableLike, String> {
+    let wap = doc.get_mut("cell_info").and_then(|cell| cell.get_mut("wap_ip")).and_then(Item::as_table_like_mut);
+    wap.ok_or_else(|| format!("{SECTION} is not a table"))
+}
+
+/// `key` of the section set to `new`; a comment behind the old value stays
+fn set(wap: &mut dyn TableLike, key: &str, new: Item) {
+    match wap.get_mut(key) {
+        Some(Item::Value(old)) => {
+            let decor = old.decor().clone();
+            *old = new.into_value().expect("it is one");
+            *old.decor_mut() = decor;
+        }
+        _ => {
+            wap.insert(key, new);
+        }
+    }
+}
+
 /// The config text with the setting in `[cell_info.wap_ip]`, everything else as it was
 fn with_page(config: &str, page: &CfgWapPage) -> Result<String, String> {
-    let mut doc: DocumentMut = config.parse().map_err(|e| format!("config does not parse: {e}"))?;
-    let implicit = || {
-        let mut table = Table::new();
-        table.set_implicit(true);
-        Item::Table(table)
-    };
-    let cell = doc.entry("cell_info").or_insert_with(implicit);
-    let cell = cell.as_table_like_mut().ok_or("[cell_info] is not a table")?;
-    let wap = cell.entry("wap_ip").or_insert_with(|| Item::Table(Table::new()));
-    let wap = wap.as_table_like_mut().ok_or("[cell_info.wap_ip] is not a table")?;
+    // Versions before `brew_page` do not start with it, so it is only written where it matters
+    let brew_known = toml::from_str::<toml::Table>(config).ok().is_some_and(|c| section_of(&c).is_some_and(|wap| wap.contains_key("brew_page")));
+    let keys: &[&str] = if page.brew || brew_known { &["brew_page", "custom_page", "custom_url"] } else { &["custom_page", "custom_url"] };
+    let mut doc: DocumentMut = with_section(config, keys)?.parse().map_err(|e| format!("config does not parse: {e}"))?;
+    let wap = section(&mut doc)?;
     for (key, new) in [("brew_page", value(page.brew)), ("custom_page", value(page.custom)), ("custom_url", value(&page.url))] {
-        match wap.get_mut(key) {
-            // Keeps the comment behind it
-            Some(Item::Value(old)) => {
-                let decor = old.decor().clone();
-                *old = new.into_value().expect("it is one");
-                *old.decor_mut() = decor;
-            }
-            // Versions before this key do not start with it
-            _ if key == "brew_page" && !page.brew => {}
-            _ => {
-                wap.insert(key, new);
-            }
+        if keys.contains(&key) {
+            set(wap, key, new);
         }
     }
     Ok(doc.to_string())
+}
+
+/// The config text with the gateway switched on or off, everything else as it was
+fn with_enabled(config: &str, enabled: bool) -> Result<String, String> {
+    let mut doc: DocumentMut = with_section(config, &["enabled"])?.parse().map_err(|e| format!("config does not parse: {e}"))?;
+    set(section(&mut doc)?, "enabled", value(enabled));
+    Ok(doc.to_string())
+}
+
+/// An error of the config in one line: `line 12: duplicate key ...` for the several lines of a
+/// TOML error, anything else as it is
+fn brief(error: &str) -> String {
+    let line = error.split("at line ").nth(1).and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()).filter(|n| !n.is_empty());
+    let what = error.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or(error);
+    match line {
+        Some(line) => format!("line {line}: {what}"),
+        None => what.strip_prefix("config does not parse: ").unwrap_or(what).to_string(),
+    }
+}
+
+/// Switches the gateway on or off (`{"enabled": bool}`): saved in the config and applied to the
+/// running station as "Save and apply" does. `Ok(false)` when the station has to restart for it,
+/// which only happens when the config holds other changes that wait for a restart.
+pub fn switch(config: &SharedConfig, config_path: &str, body: &str) -> Result<bool, (u16, String)> {
+    let json: serde_json::Value = serde_json::from_str(body.trim()).map_err(|e| (400, format!("Invalid JSON: {e}")))?;
+    let enabled = json.get("enabled").and_then(|v| v.as_bool()).ok_or((400, "\"enabled\" is missing".to_string()))?;
+    let original = std::fs::read_to_string(config_path).map_err(|e| (500, format!("Could not read the configuration: {e}")))?;
+    // A config with an error in it is not made worse: the station would start from its fallback.
+    // The page shows where the error is (status 409).
+    let changed = with_enabled(&original, enabled).map_err(|e| (409, brief(&e)))?;
+    tetra_config::bluestation::parsing::from_toml_str(&changed)
+        .map_err(|e| e.to_string())
+        .and_then(|new| new.validate().map_err(|e| e.to_string()))
+        .map_err(|e| (409, brief(&e)))?;
+    let _ = std::fs::copy(config_path, format!("{config_path}.wap.bak"));
+    super::server::atomic_write(config_path, &changed).map_err(|e| {
+        tracing::warn!("Dashboard: could not save the WAP switch: {e}");
+        (500, "Could not write the configuration. No changes applied.".to_string())
+    })?;
+    let report = super::server::reload_saved_config(config_path, &Some(config.clone()));
+    let applied = report.get("applied").and_then(|v| v.as_bool()) == Some(true);
+    if applied {
+        tracing::info!("Dashboard: WAP gateway switched {}", if enabled { "on" } else { "off" });
+    } else {
+        tracing::info!("Dashboard: WAP gateway saved as {}, the station has to restart for it: {report}", if enabled { "on" } else { "off" });
+    }
+    Ok(applied)
 }
 
 /// Saves the setting and applies it to every cell. The error comes with its HTTP status.
@@ -138,5 +276,106 @@ mod tests {
         let added = with_page("[cell_info]\nmcc = 232\n", &page(true, "http://example.org/")).unwrap();
         assert!(added.contains("[cell_info.wap_ip]\ncustom_page = true\n") && !added.contains("enabled"));
         assert!(with_page("[cell_info", &page(false, "")).is_err());
+    }
+
+    const EXAMPLE: &str = include_str!("../../../../example_config/config.toml");
+
+    /// The lines of `new` that `old` does not have at the same place
+    fn changed_lines<'a>(old: &str, new: &'a str) -> Vec<&'a str> {
+        assert_eq!(old.lines().count(), new.lines().count(), "no line more or less");
+        old.lines().zip(new.lines()).filter(|(a, b)| a != b).map(|(_, b)| b).collect()
+    }
+
+    #[test]
+    fn a_new_section_is_the_one_the_config_documents() {
+        let brew = CfgWapPage { brew: true, custom: false, url: String::new() };
+        let saved = with_page(EXAMPLE, &brew).unwrap();
+        // The documented block became the section, its own lines the settings
+        let changed = changed_lines(EXAMPLE, &saved);
+        assert_eq!(changed.len(), 4, "{changed:?}");
+        assert_eq!(changed[0], "[cell_info.wap_ip]");
+        assert!(changed[1].starts_with("brew_page                 = true ") && changed[1].contains("# show the WAP pages"), "{}", changed[1]);
+        assert!(changed[2].starts_with("custom_page               = false ") && changed[3].starts_with("custom_url                = \"\""), "{changed:?}");
+        let config = tetra_config::bluestation::parsing::from_toml_str(&saved).unwrap();
+        assert!(config.cell.wap_page.brew && !config.cell.wap_enabled(), "saving the page does not switch the gateway on");
+
+        // Then the switch: the documented line again, no second one
+        let on = with_enabled(&saved, true).unwrap();
+        let changed = changed_lines(&saved, &on);
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert!(changed[0].starts_with("enabled                   = true ") && changed[0].contains("# master switch"), "{}", changed[0]);
+        assert!(tetra_config::bluestation::parsing::from_toml_str(&on).unwrap().cell.wap_enabled());
+        let off = with_enabled(&on, false).unwrap();
+        assert!(changed_lines(&on, &off)[0].starts_with("enabled                   = false "));
+        assert_eq!(off.matches("[cell_info.wap_ip]").count(), EXAMPLE.matches("[cell_info.wap_ip]").count(), "still one section");
+
+        // Whoever follows the comments of the config afterwards still has a config that reads:
+        // a documented setting of [cell_info] stays one of [cell_info] ...
+        let by_hand = on.replace("# hangtime_secs = 5", "hangtime_secs = 7");
+        assert_ne!(by_hand, on);
+        let config = tetra_config::bluestation::parsing::from_toml_str(&by_hand).expect("a setting of [cell_info] typed in by hand");
+        assert!(config.cell.hangtime_secs == 7 && config.cell.wap_enabled());
+        // ... and the documented lines of the section are settings of the section
+        let by_hand = on.replace("# port                      = 9200", "port                      = 9201");
+        assert_ne!(by_hand, on);
+        assert_eq!(tetra_config::bluestation::parsing::from_toml_str(&by_hand).unwrap().cell.wap_ip.unwrap().port, 9201);
+    }
+
+    #[test]
+    fn a_config_that_does_not_document_the_section_gets_it_at_the_end() {
+        let config = "[cell_info]\nmcc = 232\n# hangtime_secs = 5\n\n[brew]\nport = 1\n# tls = true\n";
+        let on = with_enabled(config, true).unwrap();
+        assert_eq!(on, format!("{config}\n[cell_info.wap_ip]\nenabled = true\n"));
+        assert_eq!(with_enabled(&on, false).unwrap(), format!("{config}\n[cell_info.wap_ip]\nenabled = false\n"));
+        // A documented section that cannot be used as it is: real settings follow it
+        let odd = "[cell_info]\nmcc = 232\n# [cell_info.wap_ip]\n# enabled = true\nmnc = 1\n";
+        assert_eq!(with_enabled(odd, true).unwrap(), format!("{odd}\n[cell_info.wap_ip]\nenabled = true\n"));
+        assert_eq!(with_enabled("", true).unwrap(), "[cell_info.wap_ip]\nenabled = true\n");
+        // A short documented block, with a comment behind the setting
+        let short = "[cell_info]\nmcc = 232\n# [cell_info.wap_ip]\n# enabled = false # switch\n";
+        assert_eq!(with_enabled(short, true).unwrap(), "[cell_info]\nmcc = 232\n[cell_info.wap_ip]\nenabled = true # switch\n");
+        // A config with an error in it is left alone
+        assert!(with_enabled("[cell_info.wap_ip]\nenabled = true\n\n[cell_info.wap_ip]\nbrew_page = true\n", true).is_err());
+    }
+
+    const RUNNING: &str = "config_version = \"0.6\"\nstack_mode = \"Bs\"\n\n[phy_io]\nbackend = \"None\"\n\n[net_info]\nmcc = 901\nmnc = 9999\n\n\
+        [cell_info]\nmain_carrier = 1521\nfreq_band = 4\nfreq_offset = 0\nduplex_spacing = 4\nreverse_operation = false\nlocation_area = 1\n# hangtime_secs = 5\n";
+
+    #[test]
+    fn the_switch_is_saved_and_works_at_once() {
+        let dir = std::env::temp_dir().join(format!("wap-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, RUNNING).unwrap();
+        let shared = SharedConfig::from_parts(tetra_config::bluestation::parsing::from_toml_str(RUNNING).unwrap(), None);
+        let gateway = |shared: &SharedConfig| crate::packet_data::status_json(shared)["cells"][0]["enabled"].clone();
+        assert_eq!(gateway(&shared), json!(false));
+
+        assert_eq!(switch(&shared, path, r#"{"enabled": true}"#), Ok(true), "on without a restart");
+        assert!(shared.config().cell.wap_enabled());
+        assert_eq!(gateway(&shared), json!(true), "what the page shows");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), format!("{RUNNING}\n[cell_info.wap_ip]\nenabled = true\n"));
+        assert_eq!(std::fs::read_to_string(format!("{path}.wap.bak")).unwrap(), RUNNING, "the config before it is kept");
+
+        assert_eq!(switch(&shared, path, r#"{"enabled": false}"#), Ok(true));
+        assert!(!shared.config().cell.wap_enabled());
+        assert_eq!(gateway(&shared), json!(false));
+
+        // The page it shows is saved with the same section
+        save(&shared, path, r#"{"brew": true, "custom": false, "url": ""}"#).unwrap();
+        assert_eq!(switch(&shared, path, r#"{"enabled": true}"#), Ok(true));
+        assert!(shared.config().cell.wap_enabled() && shared.effective_wap_page().brew);
+        assert_eq!(std::fs::read_to_string(path).unwrap().matches("[cell_info.wap_ip]").count(), 1);
+
+        // A config that the station could not read is not written over, and the page says why
+        let broken = format!("{}\n[cell_info.wap_ip]\nenabled = true\n", std::fs::read_to_string(path).unwrap());
+        std::fs::write(path, &broken).unwrap();
+        let (status, why) = switch(&shared, path, r#"{"enabled": false}"#).unwrap_err();
+        assert!(status == 409 && why.starts_with("line ") && why.ends_with("duplicate key `wap_ip` in table `cell_info`") && !why.contains('\n'), "{status} {why}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
+        assert!(shared.config().cell.wap_enabled(), "nothing switched");
+        assert_eq!(switch(&shared, path, "{}").unwrap_err().0, 400);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

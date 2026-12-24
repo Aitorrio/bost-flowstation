@@ -637,7 +637,7 @@ impl Llc {
                         tx_reporter: Some(receipt),
                     }),
                 },
-                AlOutput::Data { from, sdu } => SapMsg {
+                AlOutput::Data { from, sdu, max_octets } => SapMsg {
                     sap: Sap::TlaSap,
                     src: TetraEntity::Llc,
                     dest: TetraEntity::Mle,
@@ -647,6 +647,7 @@ impl Llc {
                         endpoint_id: 0,
                         tl_sdu: sdu,
                         air_interface_encryption: from.encrypted as _,
+                        max_tl_sdu_octets: max_octets,
                     }),
                 },
                 AlOutput::Receiving { from } => SapMsg {

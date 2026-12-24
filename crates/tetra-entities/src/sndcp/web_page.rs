@@ -19,6 +19,15 @@ const WORD_MAX: usize = 60;
 const MAIN_MIN_CHARS: usize = 40;
 /// More pages than this nobody opens on a radio
 const MAX_PAGES: usize = 99;
+/// Of a page that is built for a radio: the elements that are passed on, and their attributes. A link
+/// and a picture get their address from the gateway.
+const KEPT: [&str; 18] = [
+    "a", "b", "big", "br", "div", "em", "hr", "i", "img", "p", "small", "span", "strong", "table", "td", "th", "tr", "u",
+];
+const KEPT_EMPTY: [&str; 3] = ["br", "hr", "img"];
+const KEPT_ATTRIBUTES: [&str; 12] = [
+    "accesskey", "align", "alt", "bgcolor", "border", "cellpadding", "cellspacing", "class", "colspan", "height", "style", "width",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
@@ -38,7 +47,192 @@ pub enum Piece {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Document {
     pub pieces: Vec<Piece>,
+    /// For a page that is built for the browser of a radio: its own markup
+    pub styled: Option<Styled>,
 }
+
+/// The markup of a page that is built for the browser of a radio, with its colours and its layout. Only
+/// what a radio can take is left of it, see [`KEPT`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Styled {
+    /// Style sheet of the page
+    pub style: String,
+    pub parts: Vec<Part>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// As it goes to the radio
+    Markup(String),
+    /// Start tag of a link, without its address and its end: `<a accesskey="1"`
+    Link { start: String, target: Url },
+    LinkEnd,
+    /// The same of a picture
+    Image { start: String, source: Url },
+}
+
+impl Styled {
+    /// `base` is the address of the page, for its relative links
+    pub fn parse(html: &str, base: &Url) -> Styled {
+        let mut styled = Styled::default();
+        let mut open: Vec<String> = Vec::new();
+        let mut markup = String::new();
+        let mut rest = html;
+        fn flush(markup: &mut String, parts: &mut Vec<Part>) {
+            if !markup.is_empty() {
+                parts.push(Part::Markup(std::mem::take(markup)));
+            }
+        }
+        fn text(markup: &mut String, text: &str) {
+            // Runs of white space are one space, as a browser shows them
+            let mut words = decode_entities(text);
+            if words.contains(|c: char| c.is_whitespace() && c != ' ') || words.contains("  ") {
+                let (starts, ends) = (words.starts_with(char::is_whitespace), words.ends_with(char::is_whitespace));
+                let joined = words.split_whitespace().collect::<Vec<_>>().join(" ");
+                words = format!("{}{joined}{}", if starts { " " } else { "" }, if ends && !joined.is_empty() { " " } else { "" });
+            }
+            markup.push_str(&escape(&words));
+        }
+        while !rest.is_empty() {
+            let Some(at) = rest.find('<') else {
+                text(&mut markup, rest);
+                break;
+            };
+            text(&mut markup, &rest[..at]);
+            rest = &rest[at..];
+            if let Some(comment) = rest.strip_prefix("<!--") {
+                rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+                continue;
+            }
+            if !rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')) {
+                markup.push_str("&lt;");
+                rest = &rest[1..];
+                continue;
+            }
+            let (tag, after) = Tag::read(rest);
+            rest = after;
+            let name = tag.name.as_str();
+            if tag.closing {
+                // Whatever is still open inside it ends with it
+                if let Some(at) = open.iter().rposition(|o| o == name) {
+                    for ended in open.drain(at..).rev() {
+                        if ended == "a" {
+                            flush(&mut markup, &mut styled.parts);
+                            styled.parts.push(Part::LinkEnd);
+                        } else {
+                            markup.push_str(&format!("</{ended}>"));
+                        }
+                    }
+                }
+                continue;
+            }
+            if name == "style" && !tag.empty {
+                let end = rest.to_ascii_lowercase().find("</style").unwrap_or(rest.len());
+                styled.style.extend(rest[..end].chars().filter(|c| matches!(c, ' '..='~') && !matches!(c, '<' | '&')));
+                rest = skip_element(rest, name);
+                continue;
+            }
+            if name == "title" || (SKIPPED.contains(&name) && !tag.empty) {
+                rest = skip_element(rest, name);
+                continue;
+            }
+            if !KEPT.contains(&name) {
+                continue;
+            }
+            let mut start = format!("<{name}");
+            for attribute in KEPT_ATTRIBUTES {
+                if let Some(value) = tag.attribute(attribute) {
+                    start.push_str(&format!(" {attribute}=\"{}\"", escape(&value).replace('"', "&quot;")));
+                }
+            }
+            match name {
+                "a" => {
+                    // A link inside a link is none
+                    if let Some(at) = open.iter().rposition(|o| o == "a") {
+                        for ended in open.drain(at..).rev() {
+                            if ended == "a" {
+                                flush(&mut markup, &mut styled.parts);
+                                styled.parts.push(Part::LinkEnd);
+                            } else {
+                                markup.push_str(&format!("</{ended}>"));
+                            }
+                        }
+                    }
+                    if let Some(target) = tag.attribute("href").and_then(|href| base.join(href.trim()).ok()) {
+                        flush(&mut markup, &mut styled.parts);
+                        styled.parts.push(Part::Link { start, target });
+                        open.push(name.to_string());
+                    }
+                }
+                "img" => {
+                    if tag.attribute("alt").is_none() {
+                        start.push_str(" alt=\"\"");
+                    }
+                    if let Some(source) = tag.attribute("src").and_then(|src| base.join(src.trim()).ok()) {
+                        flush(&mut markup, &mut styled.parts);
+                        styled.parts.push(Part::Image { start, source });
+                    }
+                }
+                _ if KEPT_EMPTY.contains(&name) => markup.push_str(&format!("{start}/>")),
+                _ if tag.empty => markup.push_str(&format!("{start}></{name}>")),
+                _ => {
+                    markup.push_str(&format!("{start}>"));
+                    open.push(name.to_string());
+                }
+            }
+        }
+        for ended in open.drain(..).rev() {
+            if ended == "a" {
+                flush(&mut markup, &mut styled.parts);
+                styled.parts.push(Part::LinkEnd);
+            } else {
+                markup.push_str(&format!("</{ended}>"));
+            }
+        }
+        flush(&mut markup, &mut styled.parts);
+        styled
+    }
+
+    /// The whole page. `path_of` gives the path of a link or of a picture (`true`) at the gateway, or
+    /// `None` for one that the radio must not get: of a link its text remains.
+    pub fn markup(&self, mut path_of: impl FnMut(&Url, bool) -> Option<String>) -> String {
+        let mut out = String::from("<html>");
+        if !self.style.is_empty() {
+            out.push_str(&format!("{STYLE_START}{}{STYLE_END}", self.style));
+        }
+        out.push_str("<body>");
+        let mut links = Vec::new();
+        for part in &self.parts {
+            match part {
+                Part::Markup(markup) => out.push_str(markup),
+                Part::Link { start, target } => {
+                    let path = path_of(target, false);
+                    if let Some(path) = &path {
+                        out.push_str(&format!("{start} href=\"{path}\">"));
+                    }
+                    links.push(path.is_some());
+                }
+                Part::LinkEnd => {
+                    if links.pop() == Some(true) {
+                        out.push_str("</a>");
+                    }
+                }
+                Part::Image { start, source } => {
+                    if let Some(path) = path_of(source, true) {
+                        out.push_str(&format!("{start} src=\"{path}\"/>"));
+                    }
+                }
+            }
+        }
+        out.push_str("</body></html>");
+        out
+    }
+}
+
+const STYLE_START: &str = "<head><style type=\"text/css\">";
+const STYLE_END: &str = "</style></head>";
+/// What [`Styled::markup`] puts around the style sheet and the content of a page
+pub const STYLED_FRAME_OCTETS: usize = "<html>".len() + STYLE_START.len() + STYLE_END.len() + "<body></body></html>".len();
 
 struct OpenLink {
     target: Option<Url>,
@@ -229,7 +423,19 @@ impl Document {
                 pieces = main.to_vec();
             }
         }
-        Document { pieces: tidy(pieces) }
+        Document {
+            pieces: tidy(pieces),
+            styled: None,
+        }
+    }
+
+    /// A page that is built for the browser of a radio: with its own markup, and as [`Document::parse`]
+    /// for a radio that it does not fit
+    pub fn parse_styled(html: &str, base: &Url) -> Document {
+        Document {
+            styled: Some(Styled::parse(html, base)),
+            ..Document::parse(html, base)
+        }
     }
 
     pub fn from_plain_text(text: &str) -> Document {
@@ -237,7 +443,10 @@ impl Document {
             .lines()
             .flat_map(|line| [Piece::Text(line.split_whitespace().collect::<Vec<_>>().join(" ")), Piece::Break])
             .collect();
-        Document { pieces: tidy(pieces) }
+        Document {
+            pieces: tidy(pieces),
+            styled: None,
+        }
     }
 
     /// The document in parts of at most `max` octets of markup. `path_of` gives the path under which
@@ -621,6 +830,64 @@ mod tests {
             assert_eq!(document.paginate(100, |_, _| None).len(), 1, "{html}");
         }
         assert_eq!(flat("1 < 2 &amp; 3 &lt; 4 &unknown; &auml;&#8364;&#x41;"), "1 < 2 & 3 < 4 &unknown; ä€A");
+    }
+
+    /// The page as the radio gets it, with the gateway paths `/u/<last part of the address>`
+    fn styled(html: &str) -> String {
+        Styled::parse(html, &base()).markup(|url, _| Some(format!("/u/{}", url.path().rsplit('/').next().unwrap())))
+    }
+
+    #[test]
+    fn page_built_for_a_radio_keeps_its_look() {
+        let page = styled(
+            "<!DOCTYPE html><html><head><meta charset=utf-8><title>Menu</title>\
+             <style>.t{background-color:#249;color:#fff}\n.r{border-bottom:1px solid #ccd}</style></head><body>\
+             <div class=\"t\"><img src=\"_icon/menu.png\" alt=\"\"/> Brew-Server</div>\
+             <div class=\"r\"><b class=\"k\">1</b> <a accesskey=\"1\" href=\"stations\">Funkger&#228;te</a> <span class=\"n\">3</span></div>\
+             <table width=\"100%\" cellspacing=\"0\"><tr><td align=\"right\" style=\"color:#667\">a &amp; b</td></tr></table>\
+             Gr\u{f6}\u{df}e<br><hr></body></html>",
+        );
+        assert_eq!(
+            page,
+            "<html><head><style type=\"text/css\">.t{background-color:#249;color:#fff}.r{border-bottom:1px solid #ccd}</style></head><body>\
+             <div class=\"t\"><img alt=\"\" src=\"/u/menu.png\"/> Brew-Server</div>\
+             <div class=\"r\"><b class=\"k\">1</b> <a accesskey=\"1\" href=\"/u/stations\">Funkger&#228;te</a> <span class=\"n\">3</span></div>\
+             <table cellspacing=\"0\" width=\"100%\"><tr><td align=\"right\" style=\"color:#667\">a &amp; b</td></tr></table>\
+             Gr&#246;&#223;e<br/><hr/></body></html>"
+        );
+    }
+
+    #[test]
+    fn page_built_for_a_radio_has_nothing_a_radio_cannot_take() {
+        // Scripts, forms, event handlers and addresses of its own stay out; what is open is closed
+        let page = styled(
+            "<body onload=\"x()\"><script>alert(1)</script><form action=/x><input name=q>Search</form>\
+             <div class=\"r\" onclick=\"x()\" id=\"one\"><b>bold <i>both</div> after</i></b>\
+             <a href=\"one\">one <a href=\"two\">two</a> end</a> <a>none</a> <a href=\"http://[x\">bad</a>\
+             <img alt=\"no source\"><img src=\"p.png\" width=\"16\" onerror=\"x()\"><span style=\"a:&quot;b&quot;\">q</span> 1 < 2\
+             <p>open",
+        );
+        assert_eq!(
+            page,
+            "<html><body>Search<div class=\"r\"><b>bold <i>both</i></b></div> after\
+             <a href=\"/u/one\">one </a><a href=\"/u/two\">two</a> end none bad\
+             <img width=\"16\" alt=\"\" src=\"/u/p.png\"/><span style=\"a:&quot;b&quot;\">q</span> 1 &lt; 2<p>open</p></body></html>"
+        );
+        // A style sheet cannot end the page, and is plain ASCII
+        let page = styled("<style>.a{color:red}</style><style>b{}\u{e4}&lt;</body><p>x</style>text");
+        assert_eq!(page, "<html><head><style type=\"text/css\">.a{color:red}b{}lt;/body>p>x</style></head><body>text</body></html>");
+    }
+
+    #[test]
+    fn page_built_for_a_radio_has_the_size_its_server_counts() {
+        // The Brew server counts the style sheet, the content as it is here and 11 octets for each address
+        let (style, content) = (".t{color:#fff}", "<div class=\"t\">Men&#252;</div><a accesskey=\"1\" href=\"ADDRESS\">Eins</a><br/><img alt=\"\" src=\"ADDRESS\"/>");
+        let html = format!("<html><head><style>{style}</style></head><body>{}</body></html>", content.replace("ADDRESS", "/brew/wap/stations/12"));
+        let page = Styled::parse(&html, &base()).markup(|_, _| Some("/u/12345678".to_string()));
+        assert_eq!(page.len(), style.len() + content.replace("ADDRESS", "/u/12345678").len() + STYLED_FRAME_OCTETS);
+        // What a link cannot have is left out, with nothing else gone
+        let page = Styled::parse(&html, &base()).markup(|_, is_picture| is_picture.then(|| "/u/1".to_string()));
+        assert!(page.ends_with("<body><div class=\"t\">Men&#252;</div>Eins<br/><img alt=\"\" src=\"/u/1\"/></body></html>"), "{page}");
     }
 
     #[test]

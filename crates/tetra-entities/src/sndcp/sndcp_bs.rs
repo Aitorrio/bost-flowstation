@@ -2,6 +2,7 @@ use super::session::Sessions;
 use super::web_gateway::{self, Source, WebGateway};
 use super::{ip, wap_ip, wap_status};
 use crate::{MessageQueue, TetraEntityTrait, packet_data};
+use std::collections::BTreeMap;
 use tetra_config::bluestation::SharedConfig;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BitBuffer, EndpointId, LinkId, Sap, TdmaTime, TetraAddress, TxReporter};
@@ -60,6 +61,11 @@ const RESPONSE_WAIT_TIMER: u64 = 8; // 8 = 10 s (28.116)
 const TIA_IPV4_STATIC: u64 = 1; // Type identifier in accept: 1 = IPv4 Static Address (28.126)
 const TIA_IPV4_DYNAMIC: u64 = 2; // 2 = IPv4 Dynamic Address
 const MTU_1500: u64 = 4; // 4 = 1500 octets (28.79)
+/// The largest N-PDU, as assigned with [`MTU_1500`] (28.4.2)
+const MTU_OCTETS: usize = 1500;
+/// In front of the N-PDU in the TL-SDU of an SN-DATA PDU: MLE protocol discriminator and SN-DATA
+/// header, 19 bits
+const SN_DATA_HEADER_OCTETS: usize = 3;
 /// Address handed to a MS that requested a dynamic IPv4 (ATID != 0). Static requests get the address
 /// the MS asked for, echoed back.
 const POOL_IPV4: u64 = 0xC0A8_01B4; // 192.168.1.180
@@ -122,6 +128,8 @@ pub struct Sndcp {
     sessions: Sessions,
     web: WebGateway,
     waiting: Vec<Waiting>,
+    /// By ISSI: the largest WSP SDU the station has said it sends to the browser of this MS
+    client_sdus: BTreeMap<u32, usize>,
 }
 
 impl Sndcp {
@@ -132,6 +140,7 @@ impl Sndcp {
             sessions: Sessions::default(),
             web: WebGateway::default(),
             waiting: Vec::new(),
+            client_sdus: BTreeMap::new(),
         }
     }
 
@@ -297,8 +306,14 @@ impl Sndcp {
             self.handle_web_request(queue, source, request);
             return;
         }
+        let client_max = client_sdu_max(ind);
+        if let Some(offered) = connect_offer(&endpoint, &npdu) {
+            let agreed = wap_ip::agreed_client_sdu(offered, client_max);
+            tracing::info!("SNDCP: WSP session of {:?}: answers of up to {} octets", addr, agreed);
+            self.client_sdus.insert(addr.ssi, agreed as usize);
+        }
         let snapshot = self.build_snapshot();
-        let Some(datagram) = build_wap_response(&endpoint, &npdu, &snapshot) else {
+        let Some(datagram) = build_wap_response(&endpoint, &npdu, &snapshot, client_max) else {
             return; // not UDP, not for the gateway port, a WTP control PDU, or unsupported
         };
         self.send_datagram(queue, ind.into(), ind.advanced_link, nsapi, &datagram);
@@ -323,10 +338,18 @@ impl Sndcp {
         if self.waiting.iter().any(is_repeated) {
             return;
         }
-        match self.web.request(&source, &request.uri, WAP_WSP_STATUS_MAX_BYTES) {
+        let large = self.page_octets(request.route.addr.ssi);
+        match self.web.request(&source, &request.uri, WAP_WSP_STATUS_MAX_BYTES, large) {
             web_gateway::Answer::Page(page) => self.send_web_page(queue, &request, &page),
             web_gateway::Answer::Loading(target) => self.waiting.push(Waiting { request, source, target }),
         }
+    }
+
+    /// What a page for the browser of the MS `issi` may have, when it is built to fill one answer: the
+    /// SDU agreed at its WSP Connect without the Reply header. Without a Connect the 545 of old.
+    fn page_octets(&self, issi: u32) -> usize {
+        let sdu = self.client_sdus.get(&issi).copied().unwrap_or(wap_ip::WSP_CONNECT_REPLY_SDU_MAX as usize);
+        sdu.saturating_sub(wap_ip::WSP_REPLY_OCTETS).max(WAP_WSP_STATUS_MAX_BYTES)
     }
 
     fn send_web_page(&mut self, queue: &mut MessageQueue, request: &WebRequest, page: &web_gateway::Reply) {
@@ -348,7 +371,8 @@ impl Sndcp {
     fn answer_waiting(&mut self, queue: &mut MessageQueue) {
         self.web.collect();
         for waiting in std::mem::take(&mut self.waiting) {
-            let Some(page) = self.web.page(&waiting.source, &waiting.target, WAP_WSP_STATUS_MAX_BYTES) else {
+            let large = self.page_octets(waiting.request.route.addr.ssi);
+            let Some(page) = self.web.page(&waiting.source, &waiting.target, WAP_WSP_STATUS_MAX_BYTES, large) else {
                 self.waiting.push(waiting);
                 continue;
             };
@@ -488,6 +512,28 @@ impl Sndcp {
     }
 }
 
+/// The largest WSP SDU the station can send to the MS this came from. Over its advanced link that is
+/// what an N-PDU of the assigned MTU carries (28.4.2), if a TL-SDU of the link holds it with the
+/// SN-DATA header (N.271), up to the default of WSP; at least, and over the basic link, the 545 of old.
+fn client_sdu_max(ind: &LtpdMleUnitdataInd) -> u32 {
+    let Some(tl_sdu) = ind.max_tl_sdu_octets else {
+        return wap_ip::WSP_CONNECT_REPLY_SDU_MAX;
+    };
+    let npdu = MTU_OCTETS.min(tl_sdu.saturating_sub(SN_DATA_HEADER_OCTETS));
+    let sdu = npdu.saturating_sub(wap_ip::WSP_SDU_FRAME_OCTETS) as u32;
+    sdu.clamp(wap_ip::WSP_CONNECT_REPLY_SDU_MAX, wap_ip::WSP_CLIENT_SDU_LARGE)
+}
+
+/// The Client-SDU a browser names in its WSP Connect, when `npdu` is one for the gateway
+fn connect_offer(endpoint: &wap_ip::WapEndpoint, npdu: &[u8]) -> Option<u32> {
+    let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
+    let udp = ip::parse_udp(ipv4.payload).ok().filter(|udp| udp.dst_port == endpoint.port)?;
+    match wap_ip::classify(udp.payload) {
+        wap_ip::WapRequest::WtpWspConnect { client_sdu, .. } => Some(client_sdu),
+        _ => None,
+    }
+}
+
 /// The request of a browser for a page that is not the status page of the station
 fn web_request(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], ind: &LtpdMleUnitdataInd, nsapi: u64) -> Option<WebRequest> {
     let ipv4 = ip::parse_ipv4(npdu).ok().filter(|ipv4| ipv4.protocol == ip::IPV4_PROTOCOL_UDP)?;
@@ -511,7 +557,12 @@ fn web_request(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], ind: &LtpdMleUnitdat
 /// response, and return the downlink IPv4/UDP datagram — or `None` when the request must be dropped
 /// (not UDP, not addressed to the gateway port, a WTP control PDU, or unsupported). Pure and
 /// side-effect-free so the conformance vectors can exercise it directly.
-fn build_wap_response(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], snapshot: &wap_status::WapStatusSnapshot) -> Option<Vec<u8>> {
+fn build_wap_response(
+    endpoint: &wap_ip::WapEndpoint,
+    npdu: &[u8],
+    snapshot: &wap_status::WapStatusSnapshot,
+    client_sdu_max: u32,
+) -> Option<Vec<u8>> {
     let ipv4 = ip::parse_ipv4(npdu).ok()?;
     if ipv4.protocol != ip::IPV4_PROTOCOL_UDP {
         return None;
@@ -522,7 +573,7 @@ fn build_wap_response(endpoint: &wap_ip::WapEndpoint, npdu: &[u8], snapshot: &wa
     }
     let udp_payload = match wap_ip::classify(udp.payload) {
         wap_ip::WapRequest::WtpWspConnect { tid, client_sdu, server_sdu, .. } => {
-            wap_ip::wtp_result(tid, &wap_ip::wsp_connect_reply(client_sdu, server_sdu))
+            wap_ip::wtp_result(tid, &wap_ip::wsp_connect_reply(client_sdu, server_sdu, client_sdu_max))
         }
         wap_ip::WapRequest::WtpWspGet { tid, path, .. } => {
             let (content_type, body) = wap_status::serve_wsp_path(&path, snapshot, WAP_WSP_STATUS_MAX_BYTES);
@@ -839,6 +890,7 @@ impl TetraEntityTrait for Sndcp {
                 };
                 tracing::info!("SNDCP: -> SN-DEACTIVATE PDP CONTEXT ACCEPT to {addr:?}: NSAPI={nsapi:?}");
                 self.sessions.deactivate(addr.ssi, nsapi.map(|n| n as u8));
+                self.client_sdus.remove(&addr.ssi);
                 self.send_sndcp_downlink(queue, ind.into(), build_deactivate_accept_sdu(nsapi), None, None);
             }
             _ => {}
@@ -1009,7 +1061,7 @@ mod tests {
     fn wap_response_renders_text_get_and_swaps_endpoints() {
         // Uplink IPv4/UDP from the MS (10.0.0.226:49152) to the gateway (10.0.0.1:9200).
         let npdu = ip::build_ipv4_udp([10, 0, 0, 226], [10, 0, 0, 1], 49152, 9200, 7, 32, b"GET /status.xhtml");
-        let datagram = build_wap_response(&test_endpoint(), &npdu, &test_snapshot()).expect("rendered");
+        let datagram = build_wap_response(&test_endpoint(), &npdu, &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX).expect("rendered");
 
         let resp = ip::parse_ipv4(&datagram).unwrap();
         assert_eq!(resp.src, [10, 0, 0, 1], "response source = gateway");
@@ -1025,18 +1077,18 @@ mod tests {
     #[test]
     fn wap_response_drops_wrong_port() {
         let npdu = ip::build_ipv4_udp([10, 0, 0, 226], [10, 0, 0, 1], 49152, 8080, 7, 32, b"GET /");
-        assert!(build_wap_response(&test_endpoint(), &npdu, &test_snapshot()).is_none());
+        assert!(build_wap_response(&test_endpoint(), &npdu, &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX).is_none());
     }
 
     #[test]
     fn wap_response_drops_non_udp() {
         let npdu = ip::build_ipv4_tcp([10, 0, 0, 226], [10, 0, 0, 1], 49152, 9200, 0, 0, 0x002, 0x1000, 7, 32, b"");
-        assert!(build_wap_response(&test_endpoint(), &npdu, &test_snapshot()).is_none());
+        assert!(build_wap_response(&test_endpoint(), &npdu, &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX).is_none());
     }
 
     #[test]
     fn wap_response_drops_garbage_npdu() {
-        assert!(build_wap_response(&test_endpoint(), &[0xff; 4], &test_snapshot()).is_none());
+        assert!(build_wap_response(&test_endpoint(), &[0xff; 4], &test_snapshot(), wap_ip::WSP_CONNECT_REPLY_SDU_MAX).is_none());
     }
 
     #[test]

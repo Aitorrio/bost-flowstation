@@ -49,8 +49,15 @@ const WSP_NO_CACHE: [u8; 2] = [0x88, 0x80]; // 0x80 | 0x08, No-cache = <Octet 12
 pub const WSP_LIVE_OCTETS: usize = WSP_NO_CACHE.len();
 /// Hardcoded server session id in a Connect-Reply.
 const WSP_SERVER_SESSION_ID: u8 = 0x01;
-/// The "545 cap": Client-/Server-SDU are clamped to this in the Connect-Reply.
-const WSP_CONNECT_REPLY_SDU_MAX: u32 = 545;
+/// The "545 cap": what fits into an N-PDU of 576 octets. The Server-SDU is clamped to this in the
+/// Connect-Reply, and the Client-SDU of an MS whose link takes no more.
+pub const WSP_CONNECT_REPLY_SDU_MAX: u32 = 545;
+/// The Client-SDU for an MS whose link takes it: the default of WSP (WAP-230-WSP 8.3.3)
+pub const WSP_CLIENT_SDU_LARGE: u32 = 1400;
+/// Around a WSP SDU in an N-PDU: IPv4 header, UDP header and WTP Result header
+pub const WSP_SDU_FRAME_OCTETS: usize = 20 + 8 + 3;
+/// In front of the body of a page in a WSP SDU: PDU type, status, headers length and content type
+pub const WSP_REPLY_OCTETS: usize = 4;
 
 // ---- uintvar codec (spec §2.11) ---------------------------------------------------------------
 
@@ -268,10 +275,17 @@ fn connect_reply_cap(id: u8, value: u32) -> Vec<u8> {
     cap
 }
 
+/// The largest SDU the station sends to a browser that takes `offered` octets, of the `max` its link
+/// carries. An offer of 0 stands for no limit (WAP-230-WSP 8.3.2.1).
+pub fn agreed_client_sdu(offered: u32, max: u32) -> u32 {
+    if offered == 0 { max } else { offered.min(max) }
+}
+
 /// Build the WSP Connect-Reply PDU: `[0x02, 0x01, uintvar(caps_len), 0x00, <caps>]`. Server session
-/// id hardcoded 0x01, HeadersLength 0x00; only Client-/Server-SDU echoed, each clamped to 545.
-pub fn wsp_connect_reply(client_sdu: u32, server_sdu: u32) -> Vec<u8> {
-    let mut caps = connect_reply_cap(WSP_CAP_CLIENT_SDU, client_sdu.min(WSP_CONNECT_REPLY_SDU_MAX));
+/// id hardcoded 0x01, HeadersLength 0x00; only Client-/Server-SDU echoed: the Client-SDU as
+/// [`agreed_client_sdu`] with `client_max`, the Server-SDU clamped to 545.
+pub fn wsp_connect_reply(client_sdu: u32, server_sdu: u32, client_max: u32) -> Vec<u8> {
+    let mut caps = connect_reply_cap(WSP_CAP_CLIENT_SDU, agreed_client_sdu(client_sdu, client_max));
     caps.extend_from_slice(&connect_reply_cap(
         WSP_CAP_SERVER_SDU,
         server_sdu.min(WSP_CONNECT_REPLY_SDU_MAX),
@@ -395,10 +409,21 @@ mod tests {
     // SDUs clamped 327680 -> 545.
     #[test]
     fn connect_reply_vector() {
-        let wsp = wsp_connect_reply(327680, 327680);
+        let wsp = wsp_connect_reply(327680, 327680, WSP_CONNECT_REPLY_SDU_MAX);
         let out = wtp_result(0x13cc, &wsp);
         let want = hex("12 93 cc 02 01 08 00 03 80 84 21 03 81 84 21");
         assert_eq!(out, want);
+    }
+
+    // An MS whose link carries more gets a Client-SDU of 1 400 octets (0x8a78); what it may send stays 545
+    #[test]
+    fn connect_reply_names_a_larger_client_sdu() {
+        let wsp = wsp_connect_reply(327680, 327680, WSP_CLIENT_SDU_LARGE);
+        assert_eq!(wsp, hex("02 01 08 00 03 80 8a 78 03 81 84 21"));
+        // Never more than the browser takes; 0 stands for no limit
+        assert_eq!(agreed_client_sdu(800, WSP_CLIENT_SDU_LARGE), 800);
+        assert_eq!(agreed_client_sdu(0, WSP_CLIENT_SDU_LARGE), 1400);
+        assert_eq!(agreed_client_sdu(327680, WSP_CONNECT_REPLY_SDU_MAX), 545);
     }
 
     // §7.4 WSP GET response prefix (TID 0x1234, XHTML content-type 0xC5).

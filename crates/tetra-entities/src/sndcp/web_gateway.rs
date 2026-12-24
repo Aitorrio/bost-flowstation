@@ -16,7 +16,7 @@ use reqwest::{Certificate, StatusCode, Url};
 use tetra_config::bluestation::{CfgBrew, SecretField};
 
 use super::wap_ip::{WSP_CT_GIF, WSP_CT_JPEG, WSP_CT_PNG, WSP_CT_WBMP, WSP_CT_XHTML, WSP_LIVE_OCTETS};
-use super::web_page::{Document, decode_text, escape};
+use super::web_page::{Document, STYLED_FRAME_OCTETS, decode_text, escape};
 use crate::network::transports::websocket::{build_digest_response, parse_digest_challenge};
 use crate::packet_data;
 
@@ -26,6 +26,13 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(6);
 /// The pages of the Brew server, on the address of its login
 const BREW_PATH: &str = "/brew/wap";
 const ISSI_HEADER: &str = "X-Brew-Issi";
+/// Tells the Brew server how many octets of a page the station can pass on to this radio in one
+/// answer: style sheet and content, with 11 octets for the address of each link and picture
+const ROOM_HEADER: &str = "X-Brew-Wap-Room";
+/// With this the Brew server marks a page that it has built for the browser of a radio and that fits
+/// the room: its markup is passed on
+const PAGE_HEADER: &str = "X-Brew-Wap-Page";
+const PAGE_READY: &str = "ready";
 /// What is read of a web page
 const MAX_OCTETS: u64 = 512 * 1024;
 const MAX_LOADS: usize = 8;
@@ -272,8 +279,9 @@ fn is_public(ip: IpAddr) -> bool {
 }
 
 impl WebGateway {
-    /// Answers the request for `uri` of a radio with at most `max` octets
-    pub fn request(&mut self, source: &Source, uri: &str, max: usize) -> Answer {
+    /// Answers the request for `uri` of a radio with at most `max` octets. A page that the Brew server
+    /// has built for the radio may have `large` octets, which is not less.
+    pub fn request(&mut self, source: &Source, uri: &str, max: usize, large: usize) -> Answer {
         self.collect();
         let start = &source.start;
         let (url, site, page) = self
@@ -288,7 +296,7 @@ impl WebGateway {
             site,
             page,
         };
-        if let Some(page) = self.page(source, &target, max) {
+        if let Some(page) = self.page(source, &target, max, large) {
             return Answer::Page(page);
         }
         if !self.loading.contains_key(&target.key) {
@@ -300,9 +308,10 @@ impl WebGateway {
             // The operator of the station has chosen the address of the web page. A link comes from
             // whoever writes the pages of the Brew server.
             let is_linked = source.login.is_some();
+            let room = large.saturating_sub(WSP_LIVE_OCTETS + STYLED_FRAME_OCTETS);
             let spawned = std::thread::Builder::new().name("wap-page".into()).spawn(move || {
                 let _ = tx.send(match login {
-                    Some(login) => load_brew_page(&url, &login),
+                    Some(login) => load_brew_page(&url, &login, room),
                     None if is_linked => load_linked(&site, url),
                     None => load(&site, &url),
                 });
@@ -366,7 +375,7 @@ impl WebGateway {
     }
 
     /// `None` as long as it is being loaded
-    pub fn page(&mut self, source: &Source, target: &Target, max: usize) -> Option<Reply> {
+    pub fn page(&mut self, source: &Source, target: &Target, max: usize, large: usize) -> Option<Reply> {
         let kept = self.documents.get_mut(&target.key)?;
         kept.is_shown = true;
         let document = match &kept.content {
@@ -383,7 +392,7 @@ impl WebGateway {
         let is_brew_page = target.key.issi.is_some();
         // A page of the Brew server tells the browser not to keep it, which comes out of the same answer
         let max = max - if is_brew_page { WSP_LIVE_OCTETS } else { 0 };
-        let pages = document.paginate(max.saturating_sub(FRAME_OCTETS), |url, is_picture| {
+        let mut path_of = |url: &Url, is_picture: bool| {
             if source.is_brew_page(url) {
                 is_brew_page.then(|| links.path(url, start, start))
             } else if is_picture {
@@ -395,7 +404,17 @@ impl WebGateway {
             } else {
                 same_site(site, url).then(|| links.path(url, site, start))
             }
-        });
+        };
+        // A page that the Brew server has built for the radio goes out with its own markup, if it fits.
+        // The server has the ways on in it, and it comes in one part.
+        if let Some(styled) = document.styled.as_ref().filter(|_| is_brew_page && target.page == 0) {
+            let markup = styled.markup(&mut path_of);
+            if markup.len() <= large.saturating_sub(WSP_LIVE_OCTETS) {
+                return Some(Reply::page(markup, true));
+            }
+            tracing::info!("WAP: {} is built for {} octets too many, sending its text", target.key.url, markup.len() + WSP_LIVE_OCTETS - large);
+        }
+        let pages = document.paginate(max.saturating_sub(FRAME_OCTETS), path_of);
         let index = target.page.min(pages.len() - 1);
         let own = links.path(&target.key.url, site, start);
         let mut nav = Vec::new();
@@ -421,8 +440,10 @@ impl WebGateway {
     fn failure(&mut self, source: &Source, target: &Target, error: &LoadError) -> Reply {
         let retry = self.links.path(&target.key.url, &target.site, &source.start);
         let error: String = escape(&error.to_string()).chars().take(100).collect();
+        // From a page behind the first one that is the way back; the first one itself is the one to try again
+        let home = if target.key.url == source.start { "" } else { "<a href=\"/\">Home</a> " };
         let markup = format!(
-            "<html><body>Page not available<br/>{error}<br/><a href=\"{retry}\">Retry</a> <a href=\"/status.wml?s=1\">Station</a></body></html>"
+            "<html><body>Page not available<br/>{error}<br/><a href=\"{retry}\">Retry</a> {home}<a href=\"/status.wml?s=1\">Station</a></body></html>"
         );
         Reply::page(markup, true)
     }
@@ -461,7 +482,7 @@ fn failed(e: reqwest::Error) -> LoadError {
 }
 
 /// A page of the Brew server, with the HTTP digest login of the station as at the Brew login
-fn load_brew_page(url: &Url, login: &Login) -> Loaded {
+fn load_brew_page(url: &Url, login: &Login, room: usize) -> Loaded {
     // Trusts the same certificates as the Brew connection
     let mut builder = client(reqwest::redirect::Policy::none());
     if url.scheme() == "https" {
@@ -492,7 +513,7 @@ fn load_brew_page(url: &Url, login: &Login) -> Loaded {
         "GET",
         params.get("opaque").map(String::as_str),
     );
-    let request = get(&client, url).header(AUTHORIZATION, authorization).header(ISSI_HEADER, login.issi);
+    let request = get(&client, url).header(AUTHORIZATION, authorization).header(ISSI_HEADER, login.issi).header(ROOM_HEADER, room);
     let response = request.send().map_err(failed)?;
     // Its refusals are pages for the radio too
     read(response, true)
@@ -530,6 +551,9 @@ fn read(response: Response, keep_errors: bool) -> Loaded {
         return Err(host.map_or(LoadError::Status(status.as_u16()), LoadError::OtherSite));
     }
     let is_page = keep_errors && header(CONTENT_TYPE).starts_with("text/html");
+    // Only the Brew server, behind the login of the station, has a say in the markup
+    let page_header = response.headers().get(PAGE_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
+    let is_ready = keep_errors && status.is_success() && page_header.eq_ignore_ascii_case(PAGE_READY);
     if !status.is_success() && !is_page {
         return Err(LoadError::Status(status.as_u16()));
     }
@@ -562,7 +586,13 @@ fn read(response: Response, keep_errors: bool) -> Loaded {
         }));
     }
     let text = decode_text(&octets);
-    Ok(Content::Document(if plain { Document::from_plain_text(&text) } else { Document::parse(&text, &base) }))
+    Ok(Content::Document(if plain {
+        Document::from_plain_text(&text)
+    } else if is_ready {
+        Document::parse_styled(&text, &base)
+    } else {
+        Document::parse(&text, &base)
+    }))
 }
 
 #[cfg(test)]
@@ -619,18 +649,23 @@ mod tests {
     }
 
     fn reply_from(web: &mut WebGateway, source: &Source, uri: &str) -> Reply {
-        let reply = match web.request(source, uri, MAX) {
+        large_reply_from(web, source, uri, MAX)
+    }
+
+    /// For a radio whose browser takes answers of `large` octets
+    fn large_reply_from(web: &mut WebGateway, source: &Source, uri: &str, large: usize) -> Reply {
+        let reply = match web.request(source, uri, MAX, large) {
             Answer::Page(reply) => reply,
             Answer::Loading(target) => loop {
                 std::thread::sleep(Duration::from_millis(2));
                 web.collect();
-                if let Some(reply) = web.page(source, &target, MAX) {
+                if let Some(reply) = web.page(source, &target, MAX, large) {
                     break reply;
                 }
             },
         };
         let header = if reply.is_live { WSP_LIVE_OCTETS } else { 0 };
-        assert!(reply.body.len() + header <= MAX, "{} octets", reply.body.len());
+        assert!(reply.body.len() + header <= large, "{} octets", reply.body.len());
         reply
     }
 
@@ -640,6 +675,7 @@ mod tests {
         page[..end].rsplit('"').next().unwrap().to_string()
     }
 
+    /// TEMPORARY, not to be committed: every page of a real Brew server as a radio gets it.
     #[test]
     fn links_of_the_page_lead_through_the_gateway() {
         let (start, requests) = serve(|path| match path {
@@ -710,10 +746,12 @@ mod tests {
         ] {
             let page = get(&mut web, &start, &link(&menu, name));
             assert!(page.contains(expected), "{name}: {page}");
+            // The way back to the first page, next to the one to try again
+            assert!(name == "moved" || page.ends_with("\">Retry</a> <a href=\"/\">Home</a> <a href=\"/status.wml?s=1\">Station</a></body></html>"), "{name}: {page}");
         }
         let nobody = Url::parse("http://127.0.0.1:1/").unwrap();
         let page = get(&mut web, &nobody, "/");
-        assert!(page.contains("No connection") && page.contains("/status.wml"), "{page}");
+        assert!(page.contains("No connection") && page.contains("/status.wml") && !page.contains("Home"), "the first page has no way back to itself: {page}");
         // Links of a page that was set before are not served any more
         assert!(get(&mut web, &nobody, &link(&menu, "moved")).contains("No connection"));
     }
@@ -761,8 +799,26 @@ mod tests {
             match path {
                 "/brew/wap" => html(&format!(
                     "Radio {issi}<br><a href=/brew/wap/closed>closed</a><a href=/brew/session>session</a><a href=http://127.0.0.1:1/>router</a>\
-                     <a href=/brew/wap/map>map</a><a href=/brew/wap/long>long</a>"
+                     <a href=/brew/wap/map>map</a><a href=/brew/wap/long>long</a><a href=/brew/wap/styled>styled</a>\
+                     <a href=/brew/wap/wide>wide</a>"
                 )),
+                // Built for the radio, and it says how much room the station has named
+                "/brew/wap/styled" => (
+                    "200 OK\r\nContent-Type: text/html\r\nX-Brew-Wap-Page: ready".to_string(),
+                    format!(
+                        "<html><head><style>.t{{color:#fff}}</style></head><body><div class=\"t\">Room {}</div>\
+                         <a accesskey=\"1\" href=\"/brew/wap\">Menu</a> <a href=\"http://127.0.0.1:1/\">router</a>\
+                         <img src=\"/brew/wap/map/2.wbmp\" alt=\"\"/>{}</body></html>",
+                        value("x-brew-wap-room").unwrap(),
+                        "<br/>line".repeat(60),
+                    )
+                    .into_bytes(),
+                ),
+                // Built for more room than there is
+                "/brew/wap/wide" => (
+                    "200 OK\r\nContent-Type: text/html\r\nX-Brew-Wap-Page: ready".to_string(),
+                    format!("<div class=\"t\">Wide</div>{}<a href=\"/brew/wap\">Menu</a>", "<b>word</b> ".repeat(200)).into_bytes(),
+                ),
                 // Fills a part of the answer to the last octet
                 "/brew/wap/long" => html(&format!("ab {}", "a ".repeat(600))),
                 "/brew/wap/map" => html(
@@ -848,6 +904,53 @@ mod tests {
         let text = part.strip_prefix("<html><body>").unwrap().split("<br/>").next().unwrap();
         assert!(text.starts_with("ab a a") && part.contains("1/"), "{part}");
         assert_eq!(text.len() + FRAME_OCTETS + WSP_LIVE_OCTETS, MAX - 1, "one more word would not fit: {}", text.len());
+    }
+
+    #[test]
+    fn page_built_by_the_brew_server_keeps_its_look() {
+        const LARGE: usize = 1396;
+        let (server, _) = brew_server();
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        let menu = get_from(&mut web, &source, "/");
+        let reply = large_reply_from(&mut web, &source, &link(&menu, "styled"), LARGE);
+        let page = String::from_utf8(reply.body).unwrap();
+        // The station has named what is left of an answer for the style sheet and the content
+        let room = LARGE - WSP_LIVE_OCTETS - STYLED_FRAME_OCTETS;
+        let start = format!("<html><head><style type=\"text/css\">.t{{color:#fff}}</style></head><body><div class=\"t\">Room {room}</div><a accesskey=\"1\" href=\"/u/");
+        assert!(page.starts_with(&start), "{page}");
+        // Links and pictures have paths of the gateway, as on a page of text
+        assert!(page.contains("\">Menu</a> <a href=\"/u/") && page.contains("\">router</a><img alt=\"\" src=\"/u/"), "{page}");
+        assert!(page.ends_with("<br/>line</body></html>"), "{page}");
+        assert!(page.len() > MAX && reply.is_live && !page.contains("Home"), "{} octets", page.len());
+        assert!(get_from(&mut web, &source, &link(&page, "Menu")).contains("Radio 2320972"));
+        // A radio that takes no more than the answers of old gets the text of the page, in parts
+        let other = brew_source(&server, 2320973);
+        let menu = get_from(&mut web, &other, "/");
+        let page = get_from(&mut web, &other, &link(&menu, "styled"));
+        let room = MAX - WSP_LIVE_OCTETS - STYLED_FRAME_OCTETS;
+        assert!(page.starts_with(&format!("<html><body>Room {room}<br/><a href=\"/u/")) && page.contains("&gt;&gt;</a>"), "{page}");
+        assert!(!page.contains("class") && !page.contains("style"), "{page}");
+    }
+
+    #[test]
+    fn page_built_for_more_room_than_there_is_comes_as_text() {
+        let (server, _) = brew_server();
+        let mut web = WebGateway::default();
+        let source = brew_source(&server, 2320972);
+        let menu = get_from(&mut web, &source, "/");
+        let reply = large_reply_from(&mut web, &source, &link(&menu, "wide"), 1396);
+        let page = String::from_utf8(reply.body).unwrap();
+        assert!(page.starts_with("<html><body>Wide<br/>word word") && page.contains("&gt;&gt;</a>") && !page.contains("<b>"), "{page}");
+        assert!(page.len() + WSP_LIVE_OCTETS <= MAX, "{} octets", page.len());
+    }
+
+    #[test]
+    fn only_the_brew_server_sets_the_look_of_a_page() {
+        let (start, _) = serve(|_| ("200 OK\r\nContent-Type: text/html\r\nX-Brew-Wap-Page: ready".to_string(), b"<div class=\"t\">Site</div>".to_vec()));
+        let mut web = WebGateway::default();
+        let reply = large_reply_from(&mut web, &Source::web(start), "/", 1396);
+        assert_eq!(String::from_utf8(reply.body).unwrap(), "<html><body>Site</body></html>");
     }
 
     #[test]

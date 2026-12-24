@@ -13,10 +13,15 @@ plus an IPv4/UDP stack and a WTP/WSP/WAE gateway on the base station.
 
 ---
 
-## The feature is OFF until you configure it
+## The feature is OFF until you switch it on
 
-There is **no WAP service unless you add the `[cell_info.wap_ip]` section** to
-your `config.toml` with `enabled = true`. If the section is absent (or
+Switch it on with the switch **WAP gateway** on the dashboard page
+**WAP/Packet data**. It works at once, the station does not restart. With Fleet
+Control the same switch is on the Brew server (Fleet Control, Edit, card
+**WAP / packet data**).
+
+Both write `enabled = true` into the `[cell_info.wap_ip]` section of your
+`config.toml`; you can also do that by hand. If the section is absent (or
 `enabled = false`), the base station does not advertise or answer packet data
 at all — that is by design, not a bug.
 
@@ -66,8 +71,11 @@ custom_url                = "https://example.org/"
 | `custom_page` | bool | `false` | Show the web page `custom_url` instead of the status page. |
 | `custom_url` | string | `""` | Address of that web page, `http://` or `https://`. |
 
-`[cell_info.wap_ip]` is a sub-table of `[cell_info]`, so it must appear **after**
-the plain `[cell_info]` keys and before the next top-level `[section]`.
+`[cell_info.wap_ip]` is a sub-table of `[cell_info]`: it stands after the plain
+`[cell_info]` keys, and every line down to the next `[section]` belongs to it.
+The section may be in the config only once. The dashboard uses the section your
+config documents (the commented block of the example config), with its
+documented lines, or adds it at the end of the file.
 
 ## Radio-side setup
 
@@ -122,6 +130,14 @@ server's dashboard under Integrations, **WAP**, with rights per ISSI.
   radio not to keep them, and loads a page again once the radio has gone on to
   another one. Until then it keeps a page for 30 seconds, for its further parts.
   Pictures are kept by the station and by the browser.
+- A server that offers the looks **Colours and number keys** or **Symbols** (its
+  page WAP, Settings; brew-server 2.0.15 or newer) builds
+  pages with a title band, lines, number keys and small symbols. The station
+  tells it how much fits into one answer and passes such a page on as it is. The
+  answer has up to 1400 octets where the advanced link and the browser of the
+  radio take them (TS 100 392-2 clause 28.4.2, WAP-230-WSP 8.3.3), 545 octets as
+  before otherwise, and takes about twice as long to load. What a radio draws of
+  the colours depends on its browser: the server's picture test has a style test.
 - An older server has no such pages; the radio then shows "No WAP pages on the
   Brew server".
 
@@ -140,9 +156,17 @@ A TOML syntax error. The most common cause is an **unquoted IP address** —
 write `address = "10.0.0.1"`, not `address = 10.0.0.1`. Also check the
 `[cell_info.wap_ip]` header is placed after the plain `[cell_info]` keys.
 
+**WAP stays off although the config says `enabled = true`**
+The section `[cell_info.wap_ip]` is in the config twice, or a setting of
+`[cell_info]` stands below it. The station cannot read such a config and starts
+from its fallback config; the dashboard shows "FALLBACK CONFIG ACTIVE". Earlier
+versions added the section right behind the settings of `[cell_info]` when the
+page was saved, far above the documented one. Keep one section and comment out the other. The switch on the page names
+the line of the error.
+
 **WAP isn't working but the station starts fine**
-Check `[cell_info.wap_ip].enabled = true` is actually set and the section is
-placed after the plain `[cell_info]` keys. Enabling it is all that is needed;
+Check that the switch on the page WAP/Packet data is on
+(`[cell_info.wap_ip].enabled = true`). Enabling it is all that is needed;
 `sndcp_service`/`advanced_link` are advertised automatically. (Disabling WAP
 never prevents startup — if the station won't boot, it is a different config
 error; read the message on the dashboard Config page.)

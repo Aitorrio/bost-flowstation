@@ -56,6 +56,8 @@ pub struct Habits {
     pub ends_data: bool,
     /// Tries to take its advanced link along to another cell (clause 28.3.4.4)
     pub roams_with_link: bool,
+    /// N.271 in its AL-SETUP: 6 stands for TL-SDUs of 2 048 octets, 5 for 1 024
+    pub max_tl_sdu_len: u8,
 }
 
 impl Habits {
@@ -68,6 +70,7 @@ impl Habits {
             segment_len: 214,
             ends_data: false,
             roams_with_link: false,
+            max_tl_sdu_len: 6,
         }
     }
 
@@ -79,6 +82,7 @@ impl Habits {
             segment_len: 100 + rng.below(115) as usize,
             ends_data: rng.percent(50),
             roams_with_link: rng.percent(50),
+            max_tl_sdu_len: 6,
         }
     }
 }
@@ -145,7 +149,7 @@ impl Radio {
             browser: Browser::new(pages),
             mac: Mac::new(issi, habits.clone()),
             basic: BasicLink::default(),
-            advanced: AdvancedLink::new(habits.segment_len),
+            advanced: AdvancedLink::new(habits.segment_len, habits.max_tl_sdu_len),
             habits,
             rng: Rng::new(seed),
             sndcp: Sndcp::Idle,

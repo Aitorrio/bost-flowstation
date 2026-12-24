@@ -35,6 +35,8 @@ pub struct Browser {
     pub content_types: Vec<u8>,
     /// Whether it may show each page again without asking the gateway for it
     pub kept: Vec<bool>,
+    /// The largest WSP SDU the gateway has said it sends in this session
+    pub client_sdu: usize,
     /// How often the user has read "Server not responding" and has tried again
     pub failures: u32,
 }
@@ -53,6 +55,7 @@ impl Browser {
             pages: Vec::new(),
             content_types: Vec::new(),
             kept: Vec::new(),
+            client_sdu: 1400,
             failures: 0,
         }
     }
@@ -98,8 +101,9 @@ impl Browser {
         self.repeats += self.asked.is_some() as u32;
         self.asked = Some(now);
         match self.step {
-            // WSP Connect: version 1.0, capabilities Client-SDU and Server-SDU of 1 400 octets
-            Step::Connect => payload.extend([0x01, 0x10, 0x08, 0x00, 0x03, 0x80, 0x8a, 0x78, 0x03, 0x81, 0x8a, 0x78]),
+            // WSP Connect: version 1.0, capabilities Client-SDU and Server-SDU of 327 680 octets, as the
+            // radio in the field log names them
+            Step::Connect => payload.extend([0x01, 0x10, 0x0a, 0x00, 0x04, 0x80, 0x94, 0x80, 0x00, 0x04, 0x81, 0x94, 0x80, 0x00]),
             _ => {
                 payload.extend([0x40, self.path.len() as u8]);
                 payload.extend(self.path.as_bytes());
@@ -124,8 +128,21 @@ impl Browser {
             return; // answer to a request that was repeated and answered before
         }
         match (self.step, wsp) {
-            (Step::Connect, [0x02, ..]) => self.next(Step::Get),
+            (Step::Connect, [0x02, _session, caps_len, _headers_len, rest @ ..]) => {
+                // Capabilities (WAP-230-WSP 8.3.2): length, identifier, value; 0x80 is the Client-SDU
+                let mut caps = &rest[..usize::from(*caps_len)];
+                while let [len, id, more @ ..] = caps {
+                    let (value, after) = more.split_at(usize::from(*len) - 1);
+                    if *id == 0x80 {
+                        self.client_sdu = value.iter().fold(0, |sdu, octet| sdu << 7 | usize::from(octet & 0x7f));
+                    }
+                    caps = after;
+                }
+                self.next(Step::Get);
+            }
             (Step::Get, [0x04, 0x20, headers_len, rest @ ..]) => {
+                // A larger one a browser refuses (MRUEXCEEDED, WAP-230-WSP 7.1.5)
+                assert!(wsp.len() <= self.client_sdu, "an SDU of {} octets, {} are agreed", wsp.len(), self.client_sdu);
                 // Reply PDU (WAP-230-WSP 8.2.3.3): the content type and the headers count as the headers
                 let (headers, page) = rest.split_at(usize::from(*headers_len));
                 let [content_type, headers @ ..] = headers else {

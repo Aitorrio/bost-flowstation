@@ -114,6 +114,10 @@ pub struct TlaTlDataIndAl {
     pub endpoint_id: EndpointId,
     pub tl_sdu: BitBuffer,
     pub air_interface_encryption: Todo,
+
+    // Custom field for BS stack:
+    /// What a TL-SDU to this MS may hold on the link, without its FCS (N.271, set at the link set-up)
+    pub max_tl_sdu_octets: usize,
 }
 
 /// Clause 20.3.5.1.4

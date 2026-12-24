@@ -4599,6 +4599,15 @@ fn handle_connection(
             },
             None => http_response(inner, 503, "the station is not running"),
         }
+    } else if req_line.contains("POST /api/wap-enabled") {
+        let (inner, body_str) = read_post_body(stream);
+        match &shared_config {
+            Some(cfg) => match crate::net_dashboard::wap_page::switch(cfg, &config_path, &body_str) {
+                Ok(applied) => http_json_response(inner, 200, &serde_json::json!({"applied": applied}).to_string()),
+                Err((status, error)) => http_response(inner, status, &error),
+            },
+            None => http_response(inner, 503, "the station is not running"),
+        }
     } else if req_line.contains("GET /api/packet-data") {
         let mut s = stream;
         drain_http_headers(&mut s);

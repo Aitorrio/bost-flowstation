@@ -6683,6 +6683,16 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
       </div>
       <div class="card">
         <div class="card-head">
+          <div class="card-title" data-i18n="pd_service">WAP gateway</div>
+          <label class="mn-switch" title="WAP gateway on / off" data-i18n-title="pd_switch_title"><input type="checkbox" id="pd-enabled" role="switch" aria-label="WAP gateway" data-i18n-aria-label="pd_service" onchange="pdToggle(this)"><span class="mn-slider"></span><span id="pd-enabled-state">—</span></label>
+        </div>
+        <div class="card-body">
+          <div class="help-text" data-i18n="pd_switch_help">Radios with a WAP browser open pages over packet data. The switch works at once, the station does not restart.</div>
+          <div class="config-msg" id="pd-switch-msg" role="status"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
           <div class="card-title" data-i18n="pd_page">Page on the radio</div>
           <div class="card-actions"><button class="btn btn-primary" id="pd-page-save" onclick="pdSavePage()"><span class="btn-icon" data-icon="save"></span><span data-i18n="save">Save</span></button></div>
         </div>
@@ -8822,7 +8832,13 @@ const LANGS={
     pd_login:'User name and password',
     pd_login_val:'Any, the station accepts all',
     pd_setup_help:'The address exists only over the air, it is not the LAN address of the station.',
-    pd_off_help:'Packet data is switched off. Set enabled = true under [cell_info.wap_ip] in the config and restart the station.',
+    pd_off_help:'Packet data is switched off. Switch on the WAP gateway at the top of this page.',
+    pd_switch_title:'WAP gateway on / off',
+    pd_switch_help:'Radios with a WAP browser open pages over packet data. The switch works at once, the station does not restart.',
+    pd_config_error:'The config has an error. Correct it on the page Config first:',
+    pd_switched_on:'The WAP gateway is on.',
+    pd_switched_off:'The WAP gateway is off.',
+    pd_switch_restart:'Saved. The config holds other changes that need a restart: restart the station.',
     pd_failed:'Packet data status not available',
     roaming:'Infrastructure',roam_title:'Cells, networks, neighbours and roaming',roam_reload:'Reload',roam_help:'Everything that decides when and how radios move between cells: the cells of this station and their location areas, the neighbour cells each cell broadcasts, the reselection values and the presence check. Saving checks the whole config first and restarts the station.',
     roam_cells_title:'Location areas',roam_cells_help:'Same location area on all cells: radios change cell without registering, so group calls and individual call setups run on every cell of the area. Own location area per cell: radios register on every change and station and server always know the exact cell (TS 100 392-2 clause 18.3.4.7.1a). Empty = the primary\'s location area. New cells are added in the Cells card above.',
@@ -10022,7 +10038,13 @@ const LANGS={
     pd_login:'Benutzername und Passwort',
     pd_login_val:'Beliebig, die Station nimmt alle an',
     pd_setup_help:'Die Adresse gibt es nur über Funk, sie ist nicht die LAN-Adresse der Station.',
-    pd_off_help:'Paketdaten sind ausgeschaltet. In der Config unter [cell_info.wap_ip] enabled = true setzen und die Station neu starten.',
+    pd_off_help:'Paketdaten sind ausgeschaltet. Oben auf dieser Seite das WAP-Gateway einschalten.',
+    pd_switch_title:'WAP-Gateway ein / aus',
+    pd_switch_help:'Funkgeräte mit WAP-Browser öffnen Seiten über Paketdaten. Der Schalter gilt sofort, die Station startet nicht neu.',
+    pd_config_error:'In der Config ist ein Fehler. Zuerst auf der Seite Config beheben:',
+    pd_switched_on:'Das WAP-Gateway ist ein.',
+    pd_switched_off:'Das WAP-Gateway ist aus.',
+    pd_switch_restart:'Gespeichert. In der Config stehen noch andere Änderungen, die einen Neustart brauchen: Station neu starten.',
     pd_failed:'Paketdaten-Status nicht verfügbar',
     roaming:'Infrastruktur',
     roam_title:'Zellen, Netze, Nachbarn und Roaming',
@@ -10881,7 +10903,13 @@ const LANGS={
     pd_login:'Usuario y contraseña',
     pd_login_val:'Cualquiera, la estación acepta todos',
     pd_setup_help:'La dirección solo existe por radio, no es la dirección LAN de la estación.',
-    pd_off_help:'Los datos por paquetes están apagados. Ponga enabled = true en [cell_info.wap_ip] de la configuración y reinicie la estación.',
+    pd_off_help:'Los datos por paquetes están apagados. Encienda la pasarela WAP arriba en esta página.',
+    pd_switch_title:'Pasarela WAP encendida / apagada',
+    pd_switch_help:'Los equipos con navegador WAP abren páginas por datos por paquetes. El interruptor actúa al momento, la estación no se reinicia.',
+    pd_config_error:'La configuración tiene un error. Corríjalo primero en la página Config:',
+    pd_switched_on:'La pasarela WAP está encendida.',
+    pd_switched_off:'La pasarela WAP está apagada.',
+    pd_switch_restart:'Guardado. La configuración tiene otros cambios que necesitan un reinicio: reinicie la estación.',
     pd_failed:'Estado de los datos por paquetes no disponible',
     roaming:'Infraestructura',roam_title:'Celdas, redes, vecinas y roaming',roam_reload:'Recargar',roam_help:'Todo lo que decide cuándo y cómo pasan las radios de una celda a otra: las celdas de esta estación y sus áreas de localización, las celdas vecinas que anuncia cada celda, los valores de reselección y la comprobación de presencia. Al guardar se comprueba toda la configuración y la estación se reinicia.',
     roam_cells_title:'Áreas de localización',roam_cells_help:'Misma área de localización en todas las celdas: las radios cambian de celda sin registrarse, así que las llamadas de grupo y los establecimientos de llamada individual se emiten en todas las celdas del área. Área propia por celda: las radios se registran en cada cambio y la estación y el servidor siempre conocen la celda exacta (TS 100 392-2 cláusula 18.3.4.7.1a). Vacío = el área de la primaria. Las celdas nuevas se añaden en la tarjeta Celdas de arriba.',
@@ -13167,7 +13195,13 @@ const LANGS={
     "pd_login": "Nome de utilizador e palavra-passe",
     "pd_login_val": "Qualquer um, a estação aceita todos",
     "pd_setup_help": "O endereço só existe via rádio, não é o endereço LAN da estação.",
-    "pd_off_help": "Os dados por pacotes estão desligados. Defina enabled = true em [cell_info.wap_ip] na configuração e reinicie a estação.",
+    "pd_off_help": "Os dados por pacotes estão desligados. Ligue o gateway WAP no topo desta página.",
+    "pd_switch_title": "Gateway WAP ligado / desligado",
+    "pd_switch_help": "Os rádios com navegador WAP abrem páginas por dados por pacotes. O interruptor atua de imediato, a estação não reinicia.",
+    "pd_config_error": "A configuração tem um erro. Corrija-o primeiro na página Config:",
+    "pd_switched_on": "O gateway WAP está ligado.",
+    "pd_switched_off": "O gateway WAP está desligado.",
+    "pd_switch_restart": "Guardado. A configuração tem outras alterações que precisam de um reinício: reinicie a estação.",
     "pd_failed": "Estado dos dados por pacotes indisponível",
     "roaming": "Infraestrutura",
     "roam_title": "Células, redes, células vizinhas e roaming",
@@ -15135,7 +15169,13 @@ const LANGS={
     "pd_login": "Nom d'utilisateur et mot de passe",
     "pd_login_val": "Au choix, la station accepte tout",
     "pd_setup_help": "L'adresse n'existe que par radio, ce n'est pas l'adresse LAN de la station.",
-    "pd_off_help": "Les données par paquets sont désactivées. Mettez enabled = true sous [cell_info.wap_ip] dans la configuration et redémarrez la station.",
+    "pd_off_help": "Les données par paquets sont désactivées. Activez la passerelle WAP en haut de cette page.",
+    "pd_switch_title": "Passerelle WAP activée / désactivée",
+    "pd_switch_help": "Les radios avec un navigateur WAP ouvrent des pages par données par paquets. L'interrupteur agit tout de suite, la station ne redémarre pas.",
+    "pd_config_error": "La configuration contient une erreur. Corrigez-la d'abord sur la page Config :",
+    "pd_switched_on": "La passerelle WAP est activée.",
+    "pd_switched_off": "La passerelle WAP est désactivée.",
+    "pd_switch_restart": "Enregistré. La configuration contient d'autres modifications qui demandent un redémarrage : redémarrez la station.",
     "pd_failed": "État des données par paquets indisponible",
     "roaming": "Infrastructure",
     "roam_title": "Cellules, réseaux, voisinage et itinérance",
@@ -23455,6 +23495,23 @@ async function pdSavePage(){
   }catch(e){say(e.message||t('pd_failed'),false);}
   btn.disabled=false;
 }
+// The switch of the gateway: saved in the config and applied at once. A config that holds other
+// changes waiting for a restart keeps the switch as set until then.
+let pdSwitchSet=null,pdSwitchBusy=false;
+async function pdToggle(el){
+  const on=!!el.checked,msg=document.getElementById('pd-switch-msg');
+  const say=(text,ok)=>{msg.textContent=text;msg.style.color=ok?'var(--accent)':'var(--danger)';};
+  pdSwitchBusy=true;el.disabled=true;say('',true);
+  try{
+    const r=await fetch('/api/wap-enabled',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:on})});
+    if(!r.ok)throw new Error((r.status===409?t('pd_config_error')+' ':'')+await r.text());
+    const applied=(await r.json()).applied;
+    pdSwitchSet=applied?null:on;
+    say(t(applied?(on?'pd_switched_on':'pd_switched_off'):'pd_switch_restart'),true);
+  }catch(e){pdSwitchSet=null;say(e.message||t('pd_failed'),false);}
+  pdSwitchBusy=false;el.disabled=false;
+  await loadPacketData();
+}
 function pdAgo(s){
   return t('pd_ago',{v:s<60?s+' s':s<3600?Math.floor(s/60)+' min':Math.floor(s/3600)+' h'});
 }
@@ -23467,6 +23524,9 @@ function renderPacketData(){
   document.getElementById('page-packetdata').classList.toggle('one-cell',d.cells.length<2);
   document.getElementById('pd-tile-service').className='stat-card '+(on.length?'is-ok':'is-idle');
   set('service',on.length?t('pd_on'):t('pd_off'));
+  const sw=document.getElementById('pd-enabled');
+  if(!pdSwitchBusy)sw.checked=pdSwitchSet===null?!!d.cells[0].enabled:pdSwitchSet;
+  set('enabled-state',sw.checked?t('pd_on'):t('pd_off'));
   set('service-sub',each(c=>c.address+':'+c.port));
   set('channel',d.radios.filter(r=>r.state==='ready').length);
   set('channel-sub',t('pd_channel_sub',{ts:d.timeslot}));
@@ -27926,6 +27986,17 @@ mod tests {
         let (render, _) = render.split_once("async function loadSdrs(){").unwrap();
         for id in ["service", "service-sub", "channel", "channel-sub", "links", "answers", "last", "messages", "segments", "fcs", "help", "address", "port", "home", "loaded", "brew-host"] {
             assert!(page.contains(&format!(r#"id="pd-{id}""#)) && render.contains(&format!("set('{id}'")), "{id}");
+        }
+        // The gateway is switched on the page itself, nobody has to edit the config by hand
+        assert_eq!(page.matches(r#"id="pd-enabled" role="switch""#).count(), 1);
+        assert!(page.contains(r#"onchange="pdToggle(this)""#) && H.contains("fetch('/api/wap-enabled',{method:'POST'"));
+        assert!(render.contains("sw.checked=pdSwitchSet===null?!!d.cells[0].enabled:pdSwitchSet"), "the switch shows what runs");
+        for lang in ["en", "de", "es", "pt", "fr"] {
+            let table = lang_table(lang);
+            assert!(!table["pd_off_help"].to_string().contains("enabled = true"), "{lang}");
+            for key in ["pd_switch_title", "pd_switch_help", "pd_switched_on", "pd_switched_off", "pd_switch_restart", "pd_config_error"] {
+                assert!(table.contains_key(key), "{lang} {key}");
+            }
         }
         let en = lang_table("en");
         let keys: Vec<&str> = en.keys().map(String::as_str).filter(|key| key.starts_with("pd_")).chain(["packetdata"]).collect();
