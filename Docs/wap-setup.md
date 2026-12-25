@@ -197,7 +197,8 @@ takes an answer in several packets (segmentation of WTP, WAP-224-WTP clause
   in one packet, as before. One that says it does but then stays silent or aborts
   loses that one page: load it again. The station remembers the radio until its
   own restart and answers it in one packet from then on.
-- Pages that the Brew server builds for the radio stay in one packet.
+- A page that the Brew server builds for the radio may fill two packets, so its menu
+  has room for an entry on each number key.
 - The station tells the Brew server how large a picture may be for the asking
   radio: one packet of its session, or about 8 kB where the browser takes an
   answer in several packets. A server that knows this (brew-server 2.0.15 with

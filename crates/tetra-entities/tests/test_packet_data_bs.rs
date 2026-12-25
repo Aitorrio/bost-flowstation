@@ -1070,18 +1070,43 @@ fn open_styled_page_as(max_tl_sdu_len: u8, prepare: impl FnOnce(&mut Browser)) -
 
 #[test]
 fn radio_opens_a_page_that_the_brew_server_has_built_for_it() {
-    // The browser takes 327 680 octets and the link TL-SDUs of 2 048: the station has named the 1 400
-    // octets of WSP, and the page fills such an answer
+    // The browser says that it takes its answers in segments: the station has named the room of two
+    // packets of 1 400 octets, and the page fills them
     let browser = open_styled_page(6);
     let page = String::from_utf8_lossy(&browser.pages[0]);
-    // The browser says that it takes its answers in segments, so the station names more than a packet
-    // carries. The page that the server has built for the radio fills one packet all the same.
-    assert_eq!((browser.client_sdu, page.len()), (8192, 1400 - 4 - 2), "Reply header and Cache-Control come off");
-    assert_eq!(browser.assembled, 0);
+    assert_eq!((browser.client_sdu, page.len()), (8192, 2 * (1400 - 4) - 2), "Reply header and Cache-Control come off");
+    assert_eq!((browser.assembled, browser.repeated_packets), (1, 0));
     let start = "<html><head><style type=\"text/css\">.t{color:#fff}</style></head><body><div class=\"t\">Radio 2320972 room ";
     assert!(page.starts_with(start) && page.ends_with("x</body></html>"), "{page}");
     assert_eq!((browser.content_types[0], browser.kept[0]), (0xC5, false));
     assert_eq!(browser.reconnects, 0);
+}
+
+/// A browser that takes one packet only gets the page that the Brew server has built for it in one.
+#[test]
+fn page_built_for_a_browser_without_segmentation_fits_one_packet() {
+    let browser = open_styled_page_as(6, |browser| browser.segments = Segments::Refuses);
+    let page = String::from_utf8_lossy(&browser.pages[0]);
+    assert_eq!((browser.client_sdu, page.len(), browser.assembled), (1400, 1400 - 4 - 2, 0));
+    assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
+}
+
+/// A browser that says it takes several packets and then aborts them: the page fails once, and the next
+/// one is built for one packet.
+#[test]
+fn page_built_for_a_browser_that_aborts_segments_fits_one_packet_the_next_time() {
+    let habits = Habits { max_tl_sdu_len: 6, ..Habits::field() };
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, habits, 1, 1)]);
+    show_brew_server(&mut cell, styled_brew_server(), 100001, "secret");
+    cell.radios[0].browser.path = "/".to_string();
+    cell.radios[0].browser.segments = Segments::Aborts;
+    cell.run_until(40, Cell::all_pages_arrived);
+    cell.radios[0].browser.open(1);
+    cell.run_until(40, Cell::all_pages_arrived);
+    let browser = &cell.radios[0].browser;
+    let page = String::from_utf8_lossy(browser.pages.last().unwrap());
+    assert_eq!((browser.aborts, browser.assembled, page.len()), (1, 0, 1400 - 4 - 2));
+    assert!(page.contains("<div class=\"t\">Radio 2320972 room "), "{page}");
 }
 
 /// A radio keeps the session of its browser when the station restarts. The station has no such
@@ -1093,7 +1118,7 @@ fn radio_with_a_session_from_before_a_restart_connects_again() {
         let browser = open_styled_page_as(6, |browser| if resumes { browser.resume_session() } else { browser.keep_session() });
         assert_eq!(browser.reconnects, 1, "resumes: {resumes}");
         let page = String::from_utf8_lossy(&browser.pages[0]);
-        assert_eq!((browser.client_sdu, page.len()), (8192, 1400 - 4 - 2), "resumes: {resumes}");
+        assert_eq!((browser.client_sdu, page.len()), (8192, 2 * (1400 - 4) - 2), "resumes: {resumes}");
         assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
     }
 }
@@ -1103,7 +1128,7 @@ fn radio_with_a_shorter_link_gets_a_page_that_fits_it() {
     // TL-SDUs of 1 024 octets: FCS, SN-DATA header, IP, UDP and WTP headers come off (4 + 3 + 31)
     let browser = open_styled_page(5);
     let page = String::from_utf8_lossy(&browser.pages[0]);
-    assert_eq!((browser.client_sdu, page.len()), (8192, 1024 - 38 - 4 - 2));
+    assert_eq!((browser.client_sdu, page.len()), (8192, 2 * (1024 - 38 - 4) - 2));
     assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
 }
 
@@ -1126,7 +1151,7 @@ fn radio_with_a_browser_of_wap_1_gets_its_pages_as_wml() {
     assert_eq!((old.content_types[0], old.kept[0]), (0x94, false));
     assert_eq!(packet_radio::read_deck(&old.pages[0]), ("Radio 2320972 room 0".to_string(), Vec::new()));
     let page = String::from_utf8_lossy(&new.pages[0]);
-    assert_eq!((new.content_types[0], page.len()), (0xC5, 1400 - 4 - 2));
+    assert_eq!((new.content_types[0], page.len()), (0xC5, 2 * (1400 - 4) - 2));
     assert!(page.contains("<div class=\"t\">Radio 2320973 room "), "{page}");
 
     // The status page of the station comes as WML too
