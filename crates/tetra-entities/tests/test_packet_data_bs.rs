@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::ComponentTest;
-use packet_radio::{Browser, Burst, Habits, MCCH, Radio, Rng};
+use packet_radio::{Browser, Burst, Habits, MCCH, Radio, Rng, Segments};
 use tetra_config::bluestation::sec_brew::{CfgBrewDto, apply_brew_patch};
 use tetra_config::bluestation::{CfgWapIp, CfgWapPage, StackMode};
 use tetra_core::tetra_entities::TetraEntity;
@@ -257,6 +257,35 @@ fn radio_as_in_the_field_log_opens_the_status_page() {
     });
 }
 
+/// Radios that leave their address to the station each get their own, and use it.
+#[test]
+fn every_radio_has_an_address_of_its_own() {
+    let radios = (0..3).map(|i| Radio::new(2320972 + i, Habits::field(), 1, i as u64)).collect();
+    let mut cell = Cell::new(1, 0, radios);
+    cell.run_until(30, Cell::all_pages_arrived);
+    let addresses: Vec<_> = cell.radios.iter().map(|radio| radio.browser.address).collect();
+    assert_eq!(addresses, [[10, 35, 106, 76], [10, 35, 106, 77], [10, 35, 106, 78]]);
+    for radio in &cell.radios {
+        check_pages(&radio.browser, 1);
+        assert_eq!(radio.refused, None);
+    }
+}
+
+/// Two radios that are set up with the same address: the second one is told so (clause 28.3.3.0,
+/// activation reject cause "Static address in use"), the first one works.
+#[test]
+fn radio_with_the_address_of_another_radio_is_turned_down() {
+    let address = [192, 168, 1, 50];
+    let first = Radio::new(2320972, Habits::field(), 1, 1).with_address(address);
+    let second = Radio::new(2320973, Habits::field(), 1, 2).with_address(address).later(90);
+    let mut cell = Cell::new(1, 0, vec![first, second]);
+    cell.run_until(30, |cell| cell.radios[0].browser.is_done() && cell.radios[1].refused.is_some());
+    check_pages(&cell.radios[0].browser, 1);
+    assert_eq!(cell.radios[0].browser.address, address);
+    assert_eq!(cell.radios[1].refused, Some(9));
+    assert!(cell.radios[1].browser.pages.is_empty());
+}
+
 #[test]
 fn pages_arrive_on_a_bad_channel() {
     for seed in 0..12 {
@@ -424,6 +453,77 @@ fn web_site(delay: Duration) -> String {
     address
 }
 
+/// A web site with a search form, and one that takes a note with POST. Returns its address.
+fn web_site_with_forms() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (mut request, mut octet) = (Vec::new(), [0]);
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut octet).unwrap_or(0) == 1 {
+                request.push(octet[0]);
+            }
+            let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let length = head.split("content-length:").nth(1).and_then(|rest| rest.lines().next()?.trim().parse().ok());
+            let mut sent = vec![0; length.unwrap_or(0)];
+            stream.read_exact(&mut sent).unwrap();
+            let sent = String::from_utf8_lossy(&sent);
+            let line = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_string();
+            let body = match line.split(' ').collect::<Vec<_>>()[..] {
+                ["GET", "/", _] => "<html><body><h2>Suche</h2><form method=\"get\" action=\"find\"><label for=\"q\">Begriff:</label><br/>\
+                                    <input type=\"text\" id=\"q\" name=\"q\" size=\"20\" maxlength=\"100\"/><br/><input type=\"submit\" value=\"Suchen\"/></form>\
+                                    <form method=\"post\" action=\"note\"><input name=\"note\"/><input type=\"submit\" value=\"Merken\"/></form></body></html>"
+                    .to_string(),
+                ["GET", path, _] if path.starts_with("/find?") => format!("<html><body><p>Gefunden: {}</p></body></html>", &path[6..]),
+                ["POST", "/note", _] => format!("<html><body><p>Gemerkt: {sent}</p></body></html>"),
+                _ => "<html><body>?</body></html>".to_string(),
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    address
+}
+
+/// The page has an input field and a button. What the user types goes through the station to the web
+/// site, with GET in the address and with POST behind it.
+#[test]
+fn radio_fills_in_the_forms_of_a_web_page() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+            brew: false,
+            custom: true,
+            url: web_site_with_forms(),
+            open: false,
+        });
+        cell.radios[0].browser.path = "/".to_string();
+        cell.run_until(10, Cell::all_pages_arrived);
+        let page = String::from_utf8(cell.radios[0].browser.pages[0].clone()).unwrap();
+        let field = "<input type=\"text\" name=\"q\" value=\"\" maxlength=\"100\"/><br/><input type=\"submit\" value=\"Suchen\"/></form>";
+        assert!(page.starts_with("<html><body>Suche<br/>Begriff:<br/><form action=\"/u/") && page.contains(field), "{page}");
+        let action = |method: &str| {
+            let end = page.find(&format!("\" method=\"{method}\">")).unwrap();
+            page[..end].rsplit('"').next().unwrap().to_string()
+        };
+
+        // The browser puts what was typed behind the address of the form
+        cell.radios[0].browser.path = format!("http://10.0.0.1{}?q=tetra+funk", action("get"));
+        cell.radios[0].browser.open(1);
+        cell.run_until(10, Cell::all_pages_arrived);
+        assert_eq!(String::from_utf8_lossy(&cell.radios[0].browser.pages[1]), "<html><body>Gefunden: q=tetra+funk<br/><a href=\"/\">Home</a></body></html>");
+
+        // With POST it sends it behind its request
+        cell.radios[0].browser.path = action("post");
+        cell.radios[0].browser.sent = Some(b"note=Sked+um+8".to_vec());
+        cell.radios[0].browser.open(1);
+        cell.run_until(10, Cell::all_pages_arrived);
+        assert_eq!(String::from_utf8_lossy(&cell.radios[0].browser.pages[2]), "<html><body>Gemerkt: note=Sked+um+8<br/><a href=\"/\">Home</a></body></html>");
+        // The answer to a POST is not kept by the browser
+        assert_eq!((cell.radios[0].browser.kept.clone(), cell.radios[0].browser.failures), (vec![true, true, false], 0));
+    });
+}
+
 /// A radio opens the page of the operator's choice and follows a link in it
 fn open_web_page(delay: Duration, seconds: u32) -> Cell {
     let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
@@ -431,12 +531,15 @@ fn open_web_page(delay: Duration, seconds: u32) -> Cell {
         brew: false,
         custom: true,
         url: web_site(delay),
+        open: false,
     });
     cell.radios[0].browser.path = "/".to_string();
     cell.run_until(seconds, Cell::all_pages_arrived);
     let page = String::from_utf8(cell.radios[0].browser.pages[0].clone()).unwrap();
     assert!(page.starts_with("<html><body>Verein<br/><a href=\"/u/") && page.ends_with("</body></html>"), "{page}");
-    assert!(page.contains("1/3 ") && page.len() <= 541, "{page}");
+    // The page fills one answer of the browser, which takes 1 400 octets, and so comes in one part
+    assert!(page.contains(&"Funk ".repeat(199)) && !page.contains("1/") && page.len() <= 1400 - 4, "{page}");
+    assert_eq!(cell.radios[0].browser.assembled, 0, "one packet");
 
     let link = page.split('"').nth(1).unwrap().to_string();
     cell.radios[0].browser.path = link;
@@ -450,6 +553,318 @@ fn open_web_page(delay: Duration, seconds: u32) -> Cell {
     cell
 }
 
+/// A web site whose first page has 7 500 octets of text. Returns its address.
+fn long_web_site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 1024];
+            let _ = stream.read(&mut head).unwrap();
+            let body = format!("<html><body><h1>Chronik</h1><p>{}Ende</p></body></html>", "Funk ".repeat(1500));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+/// A radio whose browser `prepare` has changed opens [`long_web_site`], then the parts behind the first
+fn open_long_page(prepare: impl FnOnce(&mut Browser), seconds: u32) -> Cell {
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+        brew: false,
+        custom: true,
+        url: long_web_site(),
+        open: false,
+    });
+    cell.radios[0].browser.path = "/".to_string();
+    prepare(&mut cell.radios[0].browser);
+    cell.run_until(seconds, Cell::all_pages_arrived);
+    loop {
+        let page = String::from_utf8(cell.radios[0].browser.pages.last().unwrap().clone()).unwrap();
+        assert!(page.starts_with("<html><body>") && page.ends_with("</body></html>"), "{page}");
+        // The link to the next part
+        let Some(next) = page.split("<a href=\"").find(|link| link.split('"').nth(1).is_some_and(|text| text.starts_with(">&gt;&gt;</a>"))) else {
+            break;
+        };
+        cell.radios[0].browser.path = next.split('"').next().unwrap().to_string();
+        cell.radios[0].browser.open(1);
+        cell.run_until(seconds, Cell::all_pages_arrived);
+    }
+    cell
+}
+
+/// The text of the parts of [`long_web_site`], without what the station puts around them
+fn text_of_parts(browser: &Browser) -> String {
+    let parts = browser.pages.iter().map(|page| {
+        let page = String::from_utf8_lossy(page).into_owned();
+        let text = page.strip_prefix("<html><body>").unwrap().to_string();
+        text.split("<br/>").filter(|line| !line.contains("<a href=")).collect::<Vec<_>>().join(" ")
+    });
+    parts.collect::<Vec<_>>().join(" ")
+}
+
+fn whole_text() -> String {
+    format!("Chronik {}Ende", "Funk ".repeat(1500))
+}
+
+/// A browser that takes its answers in segments, as the one of the radio in the field log says with
+/// its Invoke and with the 327 680 octets of its Client-SDU: a long page comes in parts of up to
+/// 4 000 octets, each in several packets that the browser acknowledges one by one (WAP-224-WTP 7.14).
+#[test]
+fn long_page_comes_in_answers_of_several_packets() {
+    Warnings::none_in(|| {
+        let cell = open_long_page(|_| {}, 60);
+        let browser = &cell.radios[0].browser;
+        assert_eq!(text_of_parts(browser), whole_text());
+        let sizes: Vec<usize> = browser.pages.iter().map(Vec::len).collect();
+        assert_eq!(sizes.len(), 2, "{sizes:?}");
+        assert!(sizes[0] > 3 * 1399 - 500 && sizes[0] <= 4000, "{sizes:?}");
+        assert_eq!((browser.assembled, browser.failures, browser.repeated_packets), (2, 0, 0));
+        assert_eq!(browser.kept, [true, true]);
+    });
+}
+
+/// The Ack of a packet gets lost: the station sends the packet again, with the re-transmission
+/// indicator, and the answer arrives all the same (WAP-224-WTP 7.14.3).
+#[test]
+fn packet_without_an_acknowledgement_is_sent_again() {
+    // The first and the second packet of the first part, and the last packet of the last part: the
+    // browser has the whole answer then, and acknowledges the packet when it comes again
+    for lost in [(0, 0), (0, 1), (1, 2)] {
+        let mut cell = open_long_page(|browser| browser.loses_ack_of = Some(lost), 90);
+        cell.run_until(30, |cell| cell.radios[0].browser.repeated_packets > 0 && cell.all_pages_arrived());
+        let browser = &cell.radios[0].browser;
+        assert_eq!(text_of_parts(browser), whole_text(), "{lost:?}");
+        assert_eq!((browser.assembled, browser.failures, browser.repeated_packets), (2, 0, 1), "{lost:?}");
+        // The station has the acknowledgement and sends nothing more
+        cell.run_for(30 * SECOND);
+        assert_eq!(cell.radios[0].browser.repeated_packets, 1, "{lost:?}");
+    }
+}
+
+/// A packet arrives damaged, and the browser asks for it again with a Negative Ack (WAP-224-WTP
+/// 7.14.4): the station sends it again at once.
+#[test]
+fn packet_that_the_browser_asks_for_is_sent_again() {
+    Warnings::none_in(|| {
+        let cell = open_long_page(|browser| browser.nacks_once = Some(1), 60);
+        let browser = &cell.radios[0].browser;
+        assert_eq!(text_of_parts(browser), whole_text());
+        assert_eq!((browser.assembled, browser.failures, browser.repeated_packets), (2, 0, 1));
+    });
+}
+
+/// The same browser, but one that is slow to ask again: the station sends the first packet three
+/// times, gives the answer up, and has the part of one packet ready when the browser asks.
+#[test]
+fn browser_that_stays_silent_gets_its_pages_in_one_packet() {
+    let cell = open_long_page(
+        |browser| {
+            browser.segments = Segments::Ignores;
+            browser.retry_interval = 60 * SECOND as i32;
+        },
+        200,
+    );
+    let browser = &cell.radios[0].browser;
+    assert_eq!(text_of_parts(browser), whole_text());
+    assert_eq!((browser.assembled, browser.failures, browser.dropped_packets), (0, 0, 3));
+    assert!(browser.pages.iter().all(|page| page.len() <= 1400 - 4));
+}
+
+/// A browser whose Invoke says that it takes segments, but that drops an answer in several packets
+/// and asks again: the station sends the first packet again, then takes the browser at what it does
+/// and answers the repeated request with a part that fills one packet. From then on the pages of
+/// this radio come that way.
+#[test]
+fn browser_that_drops_segments_gets_its_pages_in_one_packet() {
+    let cell = open_long_page(|browser| browser.segments = Segments::Ignores, 120);
+    let browser = &cell.radios[0].browser;
+    assert_eq!(text_of_parts(browser), whole_text());
+    assert_eq!((browser.assembled, browser.failures, browser.dropped_packets), (0, 0, 2));
+    assert!(browser.pages.len() >= 6 && browser.pages.iter().all(|page| page.len() <= 1400 - 4), "{} parts", browser.pages.len());
+}
+
+/// A browser that aborts an answer in several packets, because its WTP has no segmentation
+/// (WAP-224-WTP table 19): the user tries again and gets the page in parts of one packet.
+#[test]
+fn browser_that_aborts_segments_gets_its_pages_in_one_packet() {
+    let cell = open_long_page(|browser| browser.segments = Segments::Aborts, 120);
+    let browser = &cell.radios[0].browser;
+    assert_eq!(text_of_parts(browser), whole_text());
+    assert_eq!((browser.assembled, browser.aborts, browser.failures), (0, 1, 0));
+    assert!(browser.pages.iter().all(|page| page.len() <= 1400 - 4));
+}
+
+/// A browser whose Invoke has both trailer flags takes no segments (WAP-224-WTP table 12): the station
+/// names the 1 400 octets of one packet at the Connect, and its pages come in parts of that size.
+#[test]
+fn browser_without_segmentation_gets_its_pages_in_one_packet() {
+    Warnings::none_in(|| {
+        let cell = open_long_page(|browser| browser.segments = Segments::Refuses, 120);
+        let browser = &cell.radios[0].browser;
+        assert_eq!(text_of_parts(browser), whole_text());
+        assert_eq!((browser.client_sdu, browser.assembled, browser.failures), (1400, 0, 0));
+        assert!(browser.pages.len() >= 6 && browser.pages.iter().all(|page| page.len() <= 1400 - 4), "{} parts", browser.pages.len());
+    });
+}
+
+/// The browser of a radio sends the whole address of what it asks for. One that is not the gateway
+/// was typed in on the radio.
+#[test]
+fn address_typed_on_the_radio_needs_the_switch_and_stays_out_of_the_network() {
+    Warnings::none_in(|| {
+        let mut cell = open_web_page(Duration::ZERO, 10);
+        let ask = |cell: &mut Cell, address: &str| {
+            cell.radios[0].browser.path = address.to_string();
+            cell.radios[0].browser.open(1);
+            cell.run_until(10, Cell::all_pages_arrived);
+            String::from_utf8_lossy(cell.radios[0].browser.pages.last().unwrap()).to_string()
+        };
+        // Switched off, only the path counts, as before
+        assert!(ask(&mut cell, "http://192.168.1.1/").contains("Verein"));
+        assert!(ask(&mut cell, "http://192.168.1.1/status.xhtml").contains("Welcome to FlowStation"));
+        let mut page = cell.test.config.effective_wap_page();
+        page.open = true;
+        cell.test.config.state_write().wap_page_override = Some(page);
+        // Switched on, the station asks for the page, but not in its own network
+        for address in ["http://192.168.1.1/", "http://192.168.1.1/status.xhtml", "http://127.0.0.1/u/1"] {
+            let answer = ask(&mut cell, address);
+            assert!(answer.contains("Address not allowed") && answer.contains("<a href=\"/\">Home</a>"), "{address}: {answer}");
+        }
+        // The pages of the station are where they were
+        assert!(ask(&mut cell, "http://10.0.0.1:9200/").contains("Verein"));
+        assert!(ask(&mut cell, "/").contains("Verein"));
+        assert!(ask(&mut cell, "status.xhtml").contains("Verein"));
+        assert!(ask(&mut cell, "http://10.0.0.1:9200/status.xhtml").contains("Welcome to FlowStation"));
+        assert_eq!(cell.radios[0].browser.failures, 0);
+    });
+}
+
+/// A web site whose page links to another web site, as the results of a search do. Returns its address.
+fn web_site_with_results() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 1024];
+            let _ = stream.read(&mut head).unwrap();
+            let body = "<html><body><p>Treffer</p><a href=\"http://192.0.2.7/seite\">Funkseite</a> <a href=\"mehr\">Mehr</a></body></html>";
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    address
+}
+
+/// A search site for old phones. Its results are a deck of WML in which a hit sets a variable and
+/// leads to a card of the same deck, whose timer leads on to what the variable holds. Returns its address.
+fn search_site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (mut request, mut octet) = (Vec::new(), [0]);
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut octet).unwrap_or(0) == 1 {
+                request.push(octet[0]);
+            }
+            let line = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_string();
+            let body = match line.split(' ').nth(1).and_then(|path| path.strip_prefix("/read?")) {
+                Some(query) => format!("<wml><card id=\"read\" title=\"Read\"><p>Gelesen: {}</p></card></wml>", query.replace('&', "&amp;")),
+                None => "<?xml version=\"1.0\"?><!DOCTYPE wml PUBLIC \"-//WAPFORUM//DTD WML 1.1//EN\" \"http://www.wapforum.org/DTD/wml_1.1.xml\">\
+                         <wml><card id=\"results\" title=\"Search\"><p align=\"center\">Results for <b>funk</b></p>\
+                         <p><b>1) <anchor>Erster Treffer<go href=\"#load\"><setvar name=\"to\" value=\"/read?a=https%3A%2F%2Fone.example%2F&amp;k=abc\"/></go>\
+                         </anchor></b><br/><small>one.example</small></p>\
+                         <p><b>2) <anchor>Zweiter Treffer<go href=\"#load\"><setvar name=\"to\" value=\"/read?a=https%3A%2F%2Ftwo.example%2Fx&amp;k=abc\"/></go>\
+                         </anchor></b><br/><small>two.example</small></p></card>\
+                         <card id=\"load\" title=\"Search\"><onevent type=\"onenterbackward\"><prev/></onevent>\
+                         <onevent type=\"ontimer\"><go href=\"$(to:noesc)\"/></onevent><timer value=\"1\"/><p align=\"center\">Loading...</p>\
+                         <p align=\"center\"><small><anchor>Still waiting?<go href=\"$(to:noesc)\"/></anchor></small></p></card></wml>"
+                    .to_string(),
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/vnd.wap.wml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    address
+}
+
+/// The hits of such a search are links on the radio, and each leads to the address its variable holds
+#[test]
+fn hits_that_lead_through_a_card_of_their_deck_open_on_the_radio() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+            brew: false,
+            custom: true,
+            url: search_site(),
+            open: false,
+        });
+        cell.radios[0].browser.path = "/".to_string();
+        cell.run_until(10, Cell::all_pages_arrived);
+        let page = String::from_utf8_lossy(&cell.radios[0].browser.pages[0]).to_string();
+        assert!(page.contains("Results for funk") && !page.contains("Loading") && !page.contains("Still waiting"), "{page}");
+        for (hit, read) in [("Erster Treffer", "a=https%3A%2F%2Fone.example%2F&amp;k=abc"), ("Zweiter Treffer", "a=https%3A%2F%2Ftwo.example%2Fx&amp;k=abc")] {
+            let end = page.find(&format!("\">{hit}</a>")).unwrap_or_else(|| panic!("no link for {hit}: {page}"));
+            cell.radios[0].browser.path = format!("http://10.0.0.1:9200{}", page[..end].rsplit('"').next().unwrap());
+            cell.radios[0].browser.open(1);
+            cell.run_until(10, Cell::all_pages_arrived);
+            let answer = String::from_utf8_lossy(cell.radios[0].browser.pages.last().unwrap()).to_string();
+            assert!(answer.contains(&format!("Gelesen: {read}")), "{answer}");
+        }
+        assert_eq!(cell.radios[0].browser.failures, 0);
+    });
+}
+
+/// The results of a search lead to other web sites. A radio follows them only while it may open web
+/// addresses, and never into the network of the station.
+#[test]
+fn link_to_another_web_site_needs_the_switch_and_stays_out_of_the_network() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+            brew: false,
+            custom: true,
+            url: web_site_with_results(),
+            open: false,
+        });
+        cell.radios[0].browser.path = "/".to_string();
+        cell.run_until(10, Cell::all_pages_arrived);
+        let ask = |cell: &mut Cell, address: &str| {
+            cell.radios[0].browser.path = address.to_string();
+            cell.radios[0].browser.open(1);
+            cell.run_until(10, Cell::all_pages_arrived);
+            String::from_utf8_lossy(cell.radios[0].browser.pages.last().unwrap()).to_string()
+        };
+        let switch = |cell: &mut Cell, is_open: bool| {
+            let mut page = cell.test.config.effective_wap_page();
+            page.open = is_open;
+            cell.test.config.state_write().wap_page_override = Some(page);
+        };
+        // Switched off, the link to the other web site is text
+        let page = String::from_utf8_lossy(&cell.radios[0].browser.pages[0]).to_string();
+        assert!(page.contains("Treffer") && page.contains("Funkseite <a href=\"/u/") && page.contains(">Mehr</a>"), "{page}");
+        // Switched on, it is a link. 192.0.2.7 is no address of the internet (RFC 5737), so the station
+        // does not ask there.
+        switch(&mut cell, true);
+        let page = ask(&mut cell, "http://10.0.0.1:9200/");
+        let end = page.find("\">Funkseite</a>").unwrap_or_else(|| panic!("no link: {page}"));
+        let link = format!("http://10.0.0.1:9200{}", page[..end].rsplit('"').next().unwrap());
+        let answer = ask(&mut cell, &link);
+        assert!(answer.contains("Address not allowed") && answer.contains("<a href=\"/\">Home</a>"), "{answer}");
+        // Switched off again, the path of the link leads to the start page
+        switch(&mut cell, false);
+        let page = ask(&mut cell, &link);
+        assert!(page.contains("Treffer") && !page.contains(">Funkseite</a>"), "{page}");
+        assert_eq!(cell.radios[0].browser.failures, 0);
+    });
+}
+
 #[test]
 fn radio_opens_a_web_page_of_the_operator() {
     Warnings::none_in(|| {
@@ -460,6 +875,8 @@ fn radio_opens_a_web_page_of_the_operator() {
         cell.radios[0].browser.open(1);
         cell.run_until(10, Cell::all_pages_arrived);
         assert!(String::from_utf8_lossy(&cell.radios[0].browser.pages[2]).contains("Welcome to FlowStation"));
+        // Only the pages of the Brew server are marked as not to be kept
+        assert_eq!(cell.radios[0].browser.kept, [true, true, true]);
     });
 }
 
@@ -473,7 +890,7 @@ fn slow_web_page_arrives_with_the_repeated_request() {
     });
 }
 
-/// A Brew server whose start page names the radio that asks. Returns its port.
+/// A Brew server whose start page names the radio that asks and shows a picture. Returns its port.
 fn brew_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -483,20 +900,295 @@ fn brew_server() -> u16 {
             let mut head = [0; 2048];
             let length = stream.read(&mut head).unwrap();
             let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
-            assert!(head.starts_with("get /brew/wap http"), "{head}");
+            let path = head.split(' ').nth(1).unwrap();
+            assert!(path.starts_with("/brew/wap"), "{head}");
             let issi = head.lines().find_map(|line| line.strip_prefix("x-brew-issi: "));
             let (status, body) = match issi {
-                Some(issi) if head.contains("authorization: digest username=\"100001\"") => ("200 OK", format!("<p>Radio {issi}</p>")),
-                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", String::new()),
+                Some(_) if path == "/brew/wap/map.png" => ("200 OK", picture()),
+                Some(issi) if head.contains("authorization: digest username=\"100001\"") => ("200 OK", format!("<p>Radio {issi}</p><img src=/brew/wap/map.png alt=Map>").into_bytes()),
+                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", Vec::new()),
             };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let kind = if path.ends_with(".png") { "image/png" } else { "text/html" };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.into_bytes(), body].concat());
         }
     });
     port
+}
+
+/// A Brew server that cuts its map to what the station names for a picture of this radio: one picture
+/// of 5 000 octets where that fits, three strips of one small packet otherwise. Its page says what
+/// was named.
+fn sized_brew_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 2048];
+            let length = stream.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
+            let path = head.split(' ').nth(1).unwrap();
+            let value = |name: &str| head.lines().find_map(|line| line.strip_prefix(name));
+            let named: usize = value("x-brew-wap-picture: ").map_or(0, |octets| octets.trim().parse().unwrap());
+            let (status, body) = match value("x-brew-issi: ") {
+                Some(_) if path == "/brew/wap/whole.png" => ("200 OK", sized_picture(5000)),
+                Some(_) if path.starts_with("/brew/wap/strip-") => ("200 OK", sized_picture(541)),
+                Some(issi) if head.contains("authorization: digest username=\"100001\"") => {
+                    let pictures = match named {
+                        5000.. => "<img src=/brew/wap/whole.png alt=Map>".to_string(),
+                        _ => (0..3).map(|strip| format!("<img src=/brew/wap/strip-{strip}.png alt=Map>")).collect(),
+                    };
+                    ("200 OK", format!("<p>Radio {issi} picture {named}</p>{pictures}").into_bytes())
+                }
+                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", Vec::new()),
+            };
+            let kind = if path.ends_with(".png") { "image/png" } else { "text/html" };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.into_bytes(), body].concat());
+        }
+    });
+    port
+}
+
+fn sized_picture(octets: u32) -> Vec<u8> {
+    (0..octets).map(|i| (i * 7) as u8).collect()
+}
+
+/// The page of [`sized_brew_server`] on a radio, and then each of its pictures. Returns what the
+/// station has named for a picture and the paths of the pictures.
+fn open_map_of_sized_server(cell: &mut Cell, seconds: u32) -> (String, Vec<String>) {
+    cell.radios[0].browser.path = "/".to_string();
+    if cell.radios[0].browser.pages.is_empty() {
+        cell.run_until(seconds, Cell::all_pages_arrived);
+    } else {
+        cell.radios[0].browser.open(1);
+        cell.run_until(seconds, Cell::all_pages_arrived);
+    }
+    let page = String::from_utf8_lossy(cell.radios[0].browser.pages.last().unwrap()).to_string();
+    let named = page.split("picture ").nth(1).unwrap_or_else(|| panic!("{page}")).split('<').next().unwrap().to_string();
+    let paths: Vec<String> = page.split("<img src=\"").skip(1).map(|rest| rest.split('"').next().unwrap().to_string()).collect();
+    for path in &paths {
+        cell.radios[0].browser.path = path.clone();
+        cell.radios[0].browser.open(1);
+        cell.run_until(seconds, Cell::all_pages_arrived);
+    }
+    (named, paths)
+}
+
+/// The station tells the Brew server how large a picture may be for the radio that asks. A browser
+/// that takes answers of several packets gets the map as one picture, one that takes a packet of
+/// 1 400 octets gets it in strips, as before.
+#[test]
+fn brew_server_cuts_its_map_for_what_the_browser_takes() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        show_brew_server(&mut cell, sized_brew_server(), 100001, "secret");
+        let (named, paths) = open_map_of_sized_server(&mut cell, 60);
+        let browser = &cell.radios[0].browser;
+        assert_eq!((named.as_str(), paths.len()), ("8188", 1), "the Client-SDU of 8 192 without the Reply header");
+        assert_eq!((browser.content_types[1], &browser.pages[1]), (0xA0, &sized_picture(5000)));
+        assert_eq!((browser.assembled, browser.failures), (1, 0), "the picture came in several packets");
+
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        show_brew_server(&mut cell, sized_brew_server(), 100001, "secret");
+        cell.radios[0].browser.segments = Segments::Refuses;
+        let (named, paths) = open_map_of_sized_server(&mut cell, 60);
+        let browser = &cell.radios[0].browser;
+        assert_eq!((named.as_str(), paths.len()), ("1396", 3), "one packet of 1 400 octets without the Reply header");
+        assert!(browser.pages[1..].iter().all(|strip| *strip == sized_picture(541)) && browser.pages.len() == 4);
+        assert_eq!((browser.assembled, browser.failures), (0, 0));
+    });
+}
+
+/// A browser that says it takes answers of several packets and then aborts them: the one picture
+/// fails once. The station then names the room of one packet, and the map comes in strips.
+#[test]
+fn browser_that_aborts_segments_gets_the_map_in_strips_the_next_time() {
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    show_brew_server(&mut cell, sized_brew_server(), 100001, "secret");
+    cell.radios[0].browser.segments = Segments::Aborts;
+    let (named, paths) = open_map_of_sized_server(&mut cell, 120);
+    assert_eq!((named.as_str(), paths.len()), ("8188", 1));
+    let browser = &cell.radios[0].browser;
+    assert_eq!((browser.aborts, browser.assembled), (1, 0));
+    assert_ne!(browser.pages[1], sized_picture(5000), "the picture did not arrive");
+    // The user opens the map again
+    let (named, paths) = open_map_of_sized_server(&mut cell, 120);
+    let browser = &cell.radios[0].browser;
+    assert_eq!((named.as_str(), paths.len()), ("1396", 3));
+    let strips = &browser.pages[browser.pages.len() - 3..];
+    assert!(strips.iter().all(|strip| *strip == sized_picture(541)), "{:?}", strips.iter().map(Vec::len).collect::<Vec<_>>());
+    assert_eq!((browser.aborts, browser.assembled), (1, 0));
+}
+
+/// A Brew server whose menu is built for the browser of the radio. It fills the room that the station
+/// has named for it to the last octet.
+fn styled_brew_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 2048];
+            let length = stream.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
+            let value = |name: &str| head.lines().find_map(|line| line.strip_prefix(name)).map(str::to_string);
+            let (status, body) = match (value("x-brew-issi: "), value("x-brew-wap-room: ")) {
+                (Some(issi), Some(room)) => {
+                    let style = ".t{color:#fff}";
+                    let content = format!("<div class=\"t\">Radio {issi} room {room}</div>");
+                    let rest = room.parse::<usize>().unwrap().saturating_sub(style.len() + content.len());
+                    let page = format!("<html><head><style>{style}</style></head><body>{content}{}</body></html>", "x".repeat(rest));
+                    ("200 OK\r\nX-Brew-Wap-Page: ready", page)
+                }
+                _ => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", String::new()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.into_bytes(), body.into_bytes()].concat());
+        }
+    });
+    port
+}
+
+/// The menu of [`styled_brew_server`] on a radio whose link takes TL-SDUs of N.271 `max_tl_sdu_len`
+fn open_styled_page(max_tl_sdu_len: u8) -> Browser {
+    open_styled_page_as(max_tl_sdu_len, |_| {})
+}
+
+/// The same with a browser that `prepare` has changed before
+fn open_styled_page_as(max_tl_sdu_len: u8, prepare: impl FnOnce(&mut Browser)) -> Browser {
+    let habits = Habits { max_tl_sdu_len, ..Habits::field() };
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, habits, 1, 1)]);
+    show_brew_server(&mut cell, styled_brew_server(), 100001, "secret");
+    cell.radios[0].browser.path = "/".to_string();
+    prepare(&mut cell.radios[0].browser);
+    cell.run_until(40, Cell::all_pages_arrived);
+    assert_eq!(cell.radios[0].browser.failures, 0);
+    cell.radios.remove(0).browser
+}
+
+#[test]
+fn radio_opens_a_page_that_the_brew_server_has_built_for_it() {
+    // The browser takes 327 680 octets and the link TL-SDUs of 2 048: the station has named the 1 400
+    // octets of WSP, and the page fills such an answer
+    let browser = open_styled_page(6);
+    let page = String::from_utf8_lossy(&browser.pages[0]);
+    // The browser says that it takes its answers in segments, so the station names more than a packet
+    // carries. The page that the server has built for the radio fills one packet all the same.
+    assert_eq!((browser.client_sdu, page.len()), (8192, 1400 - 4 - 2), "Reply header and Cache-Control come off");
+    assert_eq!(browser.assembled, 0);
+    let start = "<html><head><style type=\"text/css\">.t{color:#fff}</style></head><body><div class=\"t\">Radio 2320972 room ";
+    assert!(page.starts_with(start) && page.ends_with("x</body></html>"), "{page}");
+    assert_eq!((browser.content_types[0], browser.kept[0]), (0xC5, false));
+    assert_eq!(browser.reconnects, 0);
+}
+
+/// A radio keeps the session of its browser when the station restarts. The station has no such
+/// session and says so (WAP-230-WSP clause 7.1.5): the browser connects again and gets the page that
+/// is made for it, not the text of a browser the station knows nothing about.
+#[test]
+fn radio_with_a_session_from_before_a_restart_connects_again() {
+    for resumes in [false, true] {
+        let browser = open_styled_page_as(6, |browser| if resumes { browser.resume_session() } else { browser.keep_session() });
+        assert_eq!(browser.reconnects, 1, "resumes: {resumes}");
+        let page = String::from_utf8_lossy(&browser.pages[0]);
+        assert_eq!((browser.client_sdu, page.len()), (8192, 1400 - 4 - 2), "resumes: {resumes}");
+        assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
+    }
+}
+
+#[test]
+fn radio_with_a_shorter_link_gets_a_page_that_fits_it() {
+    // TL-SDUs of 1 024 octets: FCS, SN-DATA header, IP, UDP and WTP headers come off (4 + 3 + 31)
+    let browser = open_styled_page(5);
+    let page = String::from_utf8_lossy(&browser.pages[0]);
+    assert_eq!((browser.client_sdu, page.len()), (8192, 1024 - 38 - 4 - 2));
+    assert!(page.contains("<div class=\"t\">Radio 2320972 room ") && page.ends_with("x</body></html>"), "{page}");
+}
+
+/// A radio with a browser of WAP 1 beside one with a browser of WAP 2, at a Brew server that builds
+/// its menu for the radio: the first gets the text of the menu as a deck of WML in its binary form, the
+/// other the page that is built for it, as before.
+#[test]
+fn radio_with_a_browser_of_wap_1_gets_its_pages_as_wml() {
+    let habits = Habits { max_tl_sdu_len: 6, ..Habits::field() };
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, habits.clone(), 1, 1), Radio::new(2320973, habits, 1, 2)]);
+    show_brew_server(&mut cell, styled_brew_server(), 100001, "secret");
+    cell.radios[0].browser.of_wap_1();
+    for radio in &mut cell.radios {
+        radio.browser.path = "/".to_string();
+    }
+    cell.run_until(40, Cell::all_pages_arrived);
+    let (old, new) = (&cell.radios[0].browser, &cell.radios[1].browser);
+    assert_eq!((old.failures, new.failures), (0, 0));
+    // The Brew server was told that there is no room for a page built for this radio
+    assert_eq!((old.content_types[0], old.kept[0]), (0x94, false));
+    assert_eq!(packet_radio::read_deck(&old.pages[0]), ("Radio 2320972 room 0".to_string(), Vec::new()));
+    let page = String::from_utf8_lossy(&new.pages[0]);
+    assert_eq!((new.content_types[0], page.len()), (0xC5, 1400 - 4 - 2));
+    assert!(page.contains("<div class=\"t\">Radio 2320973 room "), "{page}");
+
+    // The status page of the station comes as WML too
+    cell.radios[0].browser.path = "/status.wml?s=1".to_string();
+    cell.radios[0].browser.open(1);
+    cell.run_until(30, Cell::all_pages_arrived);
+    let old = &cell.radios[0].browser;
+    let (text, links) = packet_radio::read_deck(&old.pages[1]);
+    assert_eq!(old.content_types[1], 0x94);
+    assert!(text.starts_with("Health 2/") && text.contains("\nHealth "), "{text}");
+    assert_eq!(links, ["/status.wml?s=0", "/status.wml?s=2", "/"]);
+}
+
+/// A Brew server whose operator has chosen WML for all radios. Its pages are plain ones.
+fn wml_brew_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 2048];
+            let length = stream.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..length]).to_ascii_lowercase();
+            let path = head.split(' ').nth(1).unwrap();
+            let issi = head.lines().find_map(|line| line.strip_prefix("x-brew-issi: "));
+            let (status, body) = match issi {
+                Some(issi) if path == "/brew/wap" => ("200 OK\r\nX-Brew-Wap-Markup: wml", format!("Radio {issi}<br><a href=/brew/wap/two>Two</a>")),
+                Some(_) => ("200 OK\r\nX-Brew-Wap-Markup: wml", "Gr&uuml;&szlig;e<br><a href=/brew/wap>Menu</a>".to_string()),
+                None => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"brew\", nonce=\"n\", qop=\"auth\"", String::new()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.into_bytes(), body.into_bytes()].concat());
+        }
+    });
+    port
+}
+
+/// The operator of the Brew server has chosen WML: a browser that names no markup, which would get
+/// XHTML, gets decks of WML, and its links lead on through the station.
+#[test]
+fn brew_server_has_the_station_send_wml() {
+    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    show_brew_server(&mut cell, wml_brew_server(), 100001, "secret");
+    cell.radios[0].browser.path = "/".to_string();
+    cell.run_until(30, Cell::all_pages_arrived);
+    let browser = &cell.radios[0].browser;
+    let (text, links) = packet_radio::read_deck(&browser.pages[0]);
+    assert_eq!((browser.content_types[0], text.as_str(), links.len()), (0x94, "Radio 2320972\nTwo", 1), "{links:?}");
+    assert!(links[0].starts_with("/u/"), "{links:?}");
+
+    cell.radios[0].browser.path = links[0].clone();
+    cell.radios[0].browser.open(1);
+    cell.run_until(30, Cell::all_pages_arrived);
+    let browser = &cell.radios[0].browser;
+    let (text, links) = packet_radio::read_deck(&browser.pages[1]);
+    assert_eq!((browser.content_types[1], text.as_str(), links.len()), (0x94, "Grüße\nMenu", 1), "{links:?}");
+    assert_eq!(browser.failures, 0);
+}
+
+/// As large as one answer to a radio can be
+fn picture() -> Vec<u8> {
+    (0..541u32).map(|i| (i * 7) as u8).collect()
 }
 
 fn show_brew_server(cell: &mut Cell, port: u16, username: u32, password: &str) {
@@ -512,6 +1204,7 @@ fn show_brew_server(cell: &mut Cell, port: u16, username: u32, password: &str) {
         brew: true,
         custom: false,
         url: String::new(),
+        open: false,
     };
     cell.test.config.replace_config(config).unwrap();
 }
@@ -526,9 +1219,19 @@ fn radios_open_the_pages_of_the_brew_server() {
     }
     cell.run_until(30, Cell::all_pages_arrived);
     for (radio, issi) in cell.radios.iter().zip(issis) {
-        assert_eq!(
-            String::from_utf8_lossy(&radio.browser.pages[0]),
-            format!("<html><body>Radio {issi}</body></html>")
-        );
+        let page = String::from_utf8_lossy(&radio.browser.pages[0]);
+        assert!(page.starts_with(&format!("<html><body>Radio {issi}<br/><img src=\"/u/")), "{page}");
+        assert!(page.ends_with("\" alt=\"Map\"/></body></html>"), "{page}");
+        assert!(!radio.browser.kept[0], "the browser asks for the page again the next time");
+    }
+    for radio in &mut cell.radios {
+        let path = String::from_utf8_lossy(&radio.browser.pages[0]).split('"').nth(1).unwrap().to_string();
+        radio.browser.path = path;
+        radio.browser.open(1);
+    }
+    cell.run_until(30, Cell::all_pages_arrived);
+    for radio in &cell.radios {
+        assert_eq!((radio.browser.content_types[1], &radio.browser.pages[1]), (0xA0, &picture()));
+        assert!(radio.browser.kept[1], "a picture does not change");
     }
 }

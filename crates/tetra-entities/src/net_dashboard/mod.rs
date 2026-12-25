@@ -27,7 +27,7 @@ pub mod station_bundle;
 pub mod telegram;
 pub mod tx_signal;
 pub mod update_check;
-mod wap_page;
+pub(crate) mod wap_page;
 pub mod whitelist;
 pub mod wx_service;
 

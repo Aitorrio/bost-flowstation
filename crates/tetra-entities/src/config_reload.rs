@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn a_reload_replaces_the_wap_page_set_on_the_dashboard() {
         let shared = SharedConfig::from_parts(base(), None);
-        let shown = |brew, url: &str| tetra_config::bluestation::CfgWapPage { brew, custom: !brew, url: url.to_string() };
+        let shown = |brew, url: &str| tetra_config::bluestation::CfgWapPage { open: false, brew, custom: !brew, url: url.to_string() };
         shared.state_write().wap_page_override = Some(shown(false, "http://dashboard.example/"));
         let mut new = base();
         new.cell.wap_page = shown(true, "");

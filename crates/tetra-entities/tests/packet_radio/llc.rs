@@ -116,11 +116,14 @@ pub struct AdvancedLink {
 }
 
 impl AdvancedLink {
-    pub fn new(segment_len: usize) -> Self {
+    /// `max_tl_sdu_len`: N.271, 6 as in the field log
+    pub fn new(segment_len: usize, max_tl_sdu_len: u8) -> Self {
+        let mut setup = AlSetup::from_bitbuf(&mut BitBuffer::from_bitstr("100010011000111110000011001")).unwrap();
+        setup.max_tl_sdu_len = max_tl_sdu_len;
         AdvancedLink {
             state: State::Closed,
             segment_len,
-            setup: AlSetup::from_bitbuf(&mut BitBuffer::from_bitstr("100010011000111110000011001")).unwrap(),
+            setup,
             waiting: VecDeque::new(),
             ns: 0,
             sending: None,

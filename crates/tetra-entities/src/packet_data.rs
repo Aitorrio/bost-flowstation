@@ -129,6 +129,7 @@ pub fn status_json(primary: &SharedConfig) -> Value {
         "brew": page.brew,
         "custom": page.custom,
         "url": page.url,
+        "open": page.open,
         "brew_host": primary.config().brew.as_ref().filter(|b| b.username.is_some()).map(|b| b.host.clone()),
     });
     status

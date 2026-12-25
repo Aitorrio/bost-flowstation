@@ -514,6 +514,13 @@ pub fn apply_changes(original: &str, changes: &JsonValue) -> Result<String, Stri
                 return Err("command.password: enter a password for this manual destination".into());
             }
         }
+        // A new [cell_info.wap_ip] is the one the config documents, as on the station's own page
+        if let Some(wap) = table.get("cell_info").and_then(|c| c.get("wap_ip")).and_then(TomlValue::as_table) {
+            let keys: Vec<&str> = wap.keys().map(String::as_str).collect();
+            if let Ok(prepared) = crate::net_dashboard::wap_page::with_section(&text, &keys) {
+                text = prepared;
+            }
+        }
         text = crate::net_dashboard::profiles::render_keeping_comments(&text, &table)?;
     }
 
@@ -1110,6 +1117,25 @@ fleet_control = true
         assert!(!apply_live(path, &shared), "a new dashboard port needs the restart");
         assert_eq!(shared.config().cell.location_area, 7, "nothing applied");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_wap_section_from_the_brew_server_is_the_one_the_config_documents() {
+        let example = include_str!("../../../../example_config/config.toml");
+        let raw = |values: JsonValue| json!({"raw": values.as_object().unwrap().iter().map(|(k, v)| json!({"path": ["cell_info", "wap_ip", k], "value": v})).collect::<Vec<_>>()});
+        let on = apply_changes(example, &raw(json!({"enabled": true, "brew_page": true, "custom_page": false}))).unwrap();
+        assert_eq!(on.lines().count(), example.lines().count(), "no line more or less");
+        let changed: Vec<&str> = example.lines().zip(on.lines()).filter(|(a, b)| a != b).map(|(_, b)| b).collect();
+        assert_eq!(changed.len(), 4, "{changed:?}");
+        assert!(changed[0] == "[cell_info.wap_ip]" && changed[1].starts_with("enabled                   = true ") && changed[1].contains("# master switch"), "{changed:?}");
+        let config = tetra_config::bluestation::parsing::from_toml_str(&on).unwrap();
+        assert!(config.cell.wap_enabled() && config.cell.wap_page.brew);
+        // A documented setting of [cell_info] typed in by hand afterwards is still one of [cell_info]
+        let by_hand = on.replace("# hangtime_secs = 5", "hangtime_secs = 7");
+        assert_eq!(tetra_config::bluestation::parsing::from_toml_str(&by_hand).expect("still reads").cell.hangtime_secs, 7);
+        // Switched off again from the server: the same line
+        let off = apply_changes(&on, &raw(json!({"enabled": false}))).unwrap();
+        assert!(off.contains("\n[cell_info.wap_ip]\nenabled                   = false ") && off.matches("[cell_info.wap_ip]").count() == example.matches("[cell_info.wap_ip]").count());
     }
 
     #[test]

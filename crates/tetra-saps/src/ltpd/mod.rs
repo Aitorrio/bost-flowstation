@@ -223,6 +223,8 @@ pub struct LtpdMleUnitdataInd {
     pub link_id: LinkId,
     /// Received on the advanced link of this MS, not on the basic link
     pub advanced_link: bool,
+    /// On the advanced link: what a TL-SDU to this MS may hold (N.271 without the FCS)
+    pub max_tl_sdu_octets: Option<usize>,
     pub received_tetra_address: TetraAddress, // ITSI/GSSI
     pub chan_change_resp_req: bool,
     pub chan_change_handle: Option<Todo>,
