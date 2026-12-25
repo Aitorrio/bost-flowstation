@@ -318,6 +318,8 @@ struct Task {
     is_post: bool,
     /// Names and values of its `postfield` elements
     fields: Vec<(String, String)>,
+    /// Names and values of its `setvar` elements: the variables it sets before it leads on
+    vars: Vec<(String, String)>,
 }
 
 struct Builder<'a> {
@@ -328,6 +330,10 @@ struct Builder<'a> {
     /// XHTML: the form that is open, and whether it has a button yet
     form: Option<usize>,
     has_submit: bool,
+    /// WML: the cards of the deck that lead on by themselves, see [`relay_cards`], and how many cards
+    /// have begun
+    relays: Vec<(String, String)>,
+    cards: usize,
     is_wml: bool,
     /// WML: the task that is open, and the label of the `do` element around it
     task: Option<Task>,
@@ -391,11 +397,14 @@ impl Builder<'_> {
     /// WML: the end of the task that is open. With fields to send, or with a variable in its address,
     /// it is a form (WAP-191-WML clause 9.5.1), else a link.
     fn end_task(&mut self) {
-        let Some(task) = self.task.take() else { return };
+        let Some(mut task) = self.task.take() else { return };
         let label = self.do_label.clone();
+        if !task.is_post && task.fields.is_empty() {
+            task.href = self.onward(&task.href, &task.vars);
+        }
         let is_form = task.is_post || !task.fields.is_empty() || has_variable(&task.href);
         if !is_form {
-            let target = self.resolve(&task.href);
+            let target = self.resolve(&without_variables(&task.href));
             match (&mut self.link, target, label) {
                 (Some(link), target, _) => link.target = link.target.take().or(target),
                 (None, Some(target), Some(label)) => {
@@ -474,6 +483,15 @@ impl Builder<'_> {
         }
     }
 
+    /// WML: the address a task with the address `href` ends at. One that leads to a card of its own
+    /// deck which leads on by itself ends where that card leads, with the variables in that address
+    /// that the task sets: the task takes the address, then sets its variables, then the card is
+    /// entered and its own task runs (WAP-191-WML clause 12.5.1). Every other address is left as it is.
+    fn onward(&self, href: &str, vars: &[(String, String)]) -> String {
+        let relay = href.trim().strip_prefix('#').and_then(|id| self.relays.iter().find(|(card, _)| card == id));
+        relay.map_or_else(|| href.to_string(), |(_, onward)| substituted(onward, vars))
+    }
+
     /// Where a link goes, if that is another web page
     fn resolve(&self, href: &str) -> Option<Url> {
         let href = href.trim();
@@ -547,6 +565,161 @@ pub(super) fn variable(text: &str) -> Option<(&str, &str)> {
 /// Whether `text` of WML refers to a variable: a dollar sign that is not written twice
 fn has_variable(text: &str) -> bool {
     text.replace("$$", "").contains('$')
+}
+
+/// An address of WML with the variables that `vars` sets replaced by their values. A reference to
+/// any other variable stays, and so does one whose value refers to a variable itself. The value is
+/// escaped unless the reference says `noesc` or `unesc`, as in every address (WAP-191-WML clause
+/// 10.3.1, table 3). The result is WML again: a dollar sign of a value is written twice.
+fn substituted(href: &str, vars: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(href.len());
+    let mut rest = href;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let from = &rest[at..];
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix('$') {
+            out.push_str("$$");
+            rest = after;
+            continue;
+        }
+        let Some((name, after)) = variable(rest) else {
+            out.push('$');
+            continue;
+        };
+        let reference = &from[..from.len() - after.len()];
+        rest = after;
+        // The last element that sets a variable is the one that counts
+        let value = vars.iter().rev().find(|(set, _)| set == name).map(|(_, value)| value).filter(|value| !has_variable(value));
+        let Some(value) = value else {
+            out.push_str(reference);
+            continue;
+        };
+        let value = value.replace("$$", "$");
+        let conversion = reference.split_once(':').map_or("", |(_, conversion)| conversion.trim_end_matches(')'));
+        let value = match conversion.to_ascii_lowercase().as_str() {
+            "n" | "noesc" => value,
+            "u" | "unesc" => unescaped(&value),
+            _ => escaped(&value),
+        };
+        out.push_str(&value.replace('$', "$$"));
+    }
+    out + rest
+}
+
+/// `text` with every octet escaped that is not among the unreserved characters of an address
+/// (RFC 2396 clause 2.3), which is the `escape` conversion of WML
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for octet in text.bytes() {
+        if octet.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&octet) {
+            out.push(octet as char);
+        } else {
+            out.push_str(&format!("%{octet:02X}"));
+        }
+    }
+    out
+}
+
+/// `text` with its escaped octets as they are, which is the `unesc` conversion of WML
+fn unescaped(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes.get(at + 1..at + 3).and_then(|hex| std::str::from_utf8(hex).ok()).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[at], hex) {
+            (b'%', Some(octet)) => {
+                out.push(octet);
+                at += 2;
+            }
+            (octet, _) => out.push(octet),
+        }
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// WML: the cards of a deck that lead on by themselves, each with its name and the address it leads
+/// to. A browser that enters such a card runs the `go` of its `onenterforward` event at once, or
+/// starts its timer and runs the `go` of its `ontimer` event when that has run out (WAP-191-WML
+/// clauses 9.10, 11.5.1 and 11.7, clause 12.5.1 steps 8 and 9). A task that sends something is not
+/// taken, and a timer whose value is not a positive number does not run.
+fn relay_cards(wml: &str) -> Vec<(String, String)> {
+    struct Card {
+        id: String,
+        on_enter: Option<String>,
+        on_timer: Option<String>,
+        has_timer: bool,
+    }
+    fn close(card: Option<Card>, out: &mut Vec<(String, String)>) {
+        let Some(card) = card else { return };
+        let onward = card.on_enter.or(card.on_timer.filter(|_| card.has_timer));
+        if let Some(onward) = onward.filter(|_| !card.id.is_empty()) {
+            out.push((card.id, onward));
+        }
+    }
+    let mut out = Vec::new();
+    let mut card: Option<Card> = None;
+    // The event of the `onevent` element that is open
+    let mut event = String::new();
+    let mut rest = wml;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+            continue;
+        }
+        if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+            rest = cdata.find("]]>").map_or("", |end| &cdata[end + 3..]);
+            continue;
+        }
+        if !rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/') {
+            rest = &rest[1..];
+            continue;
+        }
+        let (tag, after) = Tag::read(rest);
+        rest = after;
+        match (tag.name.as_str(), tag.closing) {
+            ("card", is_end) => {
+                close(card.take(), &mut out);
+                event.clear();
+                if !is_end {
+                    card = Some(Card {
+                        id: tag.attribute("id").unwrap_or_default(),
+                        on_enter: tag.attribute("onenterforward"),
+                        on_timer: tag.attribute("ontimer"),
+                        has_timer: false,
+                    });
+                }
+            }
+            ("onevent", is_end) => {
+                event = match is_end || tag.empty {
+                    true => String::new(),
+                    false => tag.attribute("type").unwrap_or_default().trim().to_ascii_lowercase(),
+                };
+            }
+            ("timer", false) => {
+                if let Some(card) = &mut card {
+                    card.has_timer = tag.attribute("value").and_then(|value| value.trim().parse::<u32>().ok()).is_some_and(|value| value > 0);
+                }
+            }
+            ("go", false) if !event.is_empty() => {
+                let sends = tag.attribute("method").is_some_and(|method| method.eq_ignore_ascii_case("post"))
+                    || !(tag.empty || rest.trim_start().get(..4).is_some_and(|next| next.eq_ignore_ascii_case("</go")));
+                if let (Some(card), Some(href), false) = (&mut card, tag.attribute("href"), sends) {
+                    match event.as_str() {
+                        "onenterforward" => _ = card.on_enter.get_or_insert(href),
+                        "ontimer" => _ = card.on_timer.get_or_insert(href),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    close(card, &mut out);
+    out
 }
 
 /// Text of WML as it reads with no variable set: the references are gone, `$$` is a dollar sign
@@ -642,6 +815,8 @@ impl Document {
             forms: Vec::new(),
             form: None,
             has_submit: false,
+            relays: if is_wml { relay_cards(html) } else { Vec::new() },
+            cards: 0,
             is_wml,
             task: None,
             do_label: None,
@@ -699,18 +874,19 @@ impl Document {
             }
             match name {
                 "title" => rest = skip_element(rest, "title"),
-                "a" => match tag.attribute("href").filter(|href| is_wml && has_variable(href)) {
+                "a" => match tag.attribute("href").map(|href| b.onward(&href, &[])) {
                     // WML: a link that sends what the fields hold
-                    Some(href) => {
+                    Some(href) if is_wml && has_variable(&href) => {
                         b.open_link(None);
                         b.task = Some(Task {
                             href,
                             is_post: false,
                             fields: Vec::new(),
+                            vars: Vec::new(),
                         });
                         b.end_task();
                     }
-                    None => b.open_link(tag.attribute("href").as_deref()),
+                    href => b.open_link(href.as_deref()),
                 },
                 "anchor" => b.open_link(None),
                 // WML: what its key does, named by its label
@@ -726,9 +902,29 @@ impl Document {
                         href: tag.attribute("href").unwrap_or_default(),
                         is_post: tag.attribute("method").is_some_and(|method| method.eq_ignore_ascii_case("post")),
                         fields: Vec::new(),
+                        vars: Vec::new(),
                     });
                     if tag.empty {
                         b.end_task();
+                    }
+                }
+                // WML: a variable that the task sets before it leads on (WAP-191-WML clause 10.3.4)
+                "setvar" => {
+                    if let (Some(task), Some(name)) = (&mut b.task, tag.attribute("name")) {
+                        task.vars.push((name, tag.attribute("value").unwrap_or_default()));
+                    }
+                }
+                // WML: the task of an event is run by the browser, it is nothing to press (WAP-191-WML
+                // clause 9.10)
+                "onevent" if is_wml && !tag.empty => rest = skip_element(rest, name),
+                // WML: a card that only leads on to where a variable says is one that no browser rests
+                // on. The first card is the one a browser opens the deck with.
+                "card" if is_wml => {
+                    b.line_break();
+                    b.cards += 1;
+                    let id = tag.attribute("id").unwrap_or_default();
+                    if b.cards > 1 && !tag.empty && b.relays.iter().any(|(card, onward)| *card == id && has_variable(onward)) {
+                        rest = skip_element(rest, name);
                     }
                 }
                 "postfield" => {
@@ -1562,6 +1758,94 @@ mod tests {
         let wml = "<?xml version=\"1.0\"?><!DOCTYPE wml PUBLIC \"-//WAPFORUM//DTD WML 1.1//EN\" \"x\"><wml><card id=\"a\" title=\"T\">\
                    <p>Hallo<br/>Welt</p><p><anchor>Weiter<go href=\"2.wml\"/></anchor></p></card></wml>";
         assert_eq!(flat(wml), "Hallo|Welt|[Weiter](https://example.org/news/2.wml)");
+    }
+
+    /// The results of a search site for old phones: a hit sets a variable and leads to a card of the
+    /// same deck, whose timer leads on to what the variable holds
+    const RESULTS: &str = "<?xml version=\"1.0\"?><!DOCTYPE wml PUBLIC \"-//WAPFORUM//DTD WML 1.1//EN\" \"http://www.wapforum.org/DTD/wml_1.1.xml\">\
+        <wml><card id=\"results\" title=\"Search\"><p align=\"center\">Results for <b>radio</b></p>\
+        <p><b>1) <anchor>First hit...<go href=\"#load\"><setvar name=\"to\" value=\"/read?a=https%3A%2F%2Fone.example%2F&amp;k=abc\"/></go></anchor></b>\
+        <br/><small>one.example</small></p>\
+        <p><b>2) <anchor>Second hit<go href=\"#load\"><setvar name=\"to\" value=\"/read?a=https%3A%2F%2Ftwo.example%2Fdb%2FX&amp;k=abc\"/></go></anchor></b>\
+        <br/><small>two.example</small></p>\
+        <p align=\"center\"><a href=\"/?q=radio&amp;p=2\">&gt;</a></p></card>\
+        <card id=\"load\" title=\"Search\"><onevent type=\"onenterbackward\"><prev/></onevent>\
+        <onevent type=\"ontimer\"><go href=\"$(to:noesc)\"/></onevent><timer value=\"1\"/><p align=\"center\">Loading...</p>\
+        <p align=\"center\"><small><anchor>Still waiting?<go href=\"$(to:noesc)\"/></anchor></small></p></card></wml>";
+
+    #[test]
+    fn results_that_lead_through_a_card_of_their_deck_are_links() {
+        assert_eq!(
+            flat(RESULTS),
+            "Results for radio|1) [First hit...](https://example.org/read?a=https%3A%2F%2Fone.example%2F&k=abc)|one.example|\
+             2) [Second hit](https://example.org/read?a=https%3A%2F%2Ftwo.example%2Fdb%2FX&k=abc)|two.example|[>](https://example.org/?q=radio&p=2)"
+        );
+        // A radio gets them as links of the gateway, in both kinds of markup
+        for is_wml in [false, true] {
+            let page = parts(RESULTS, 2000, is_wml).join("");
+            assert!(page.contains("href=\"/u/read\""), "{page}");
+            assert!(!page.contains("Loading"), "{page}");
+        }
+    }
+
+    #[test]
+    fn card_that_leads_on_by_itself_is_followed_as_a_browser_would() {
+        let deck = |first: &str, second: &str| format!("<wml><card id=\"a\"><p>{first}</p></card>{second}</wml>");
+        // The event as an attribute of the card, which a go task into it runs at once
+        let entered = "<card id=\"b\" onenterforward=\"$(to:noesc)\"><p>Never read</p></card>";
+        let hit = "<anchor>Hit<go href=\"#b\"><setvar name=\"to\" value=\"/x?y=1\"/></go></anchor>";
+        assert_eq!(flat(&deck(hit, entered)), "[Hit](https://example.org/x?y=1)");
+        // A key of the radio does the same
+        let key = "<do type=\"accept\" label=\"On\"><go href=\"#b\"><setvar name=\"to\" value=\"/x\"/></go></do>";
+        assert_eq!(flat(&deck(key, entered)), "[On](https://example.org/x)");
+        // The last element that sets the variable counts, and a dollar sign is written twice
+        let twice = "<anchor>Hit<go href=\"#b\"><setvar name=\"to\" value=\"/1\"/><setvar name=\"to\" value=\"/2?p=$$\"/></go></anchor>";
+        assert_eq!(flat(&deck(twice, entered)), "[Hit](https://example.org/2?p=$)");
+
+        // In an address a value is escaped unless the reference says otherwise
+        let word = "<anchor>Hit<go href=\"#b\"><setvar name=\"w\" value=\"a b/c\"/></go></anchor>";
+        for (reference, address) in [("$w", "a%20b%2Fc"), ("$(w)", "a%20b%2Fc"), ("$(w:escape)", "a%20b%2Fc"), ("$(w:e)", "a%20b%2Fc"), ("$(w:N)", "a%20b/c")] {
+            let card = format!("<card id=\"b\" onenterforward=\"/find/{reference}\"/>");
+            assert_eq!(flat(&deck(word, &card)), format!("[Hit](https://example.org/find/{address})"), "{reference}");
+        }
+        let escaped = "<anchor>Hit<go href=\"#b\"><setvar name=\"w\" value=\"%2Fdeep%2Fpage\"/></go></anchor>";
+        assert_eq!(flat(&deck(escaped, "<card id=\"b\" onenterforward=\"$(w:unesc)\"/>")), "[Hit](https://example.org/deep/page)");
+
+        // A card that leads to a fixed address: a plain link to it leads there, and its text is read
+        let fixed = "<card id=\"b\"><onevent type=\"onenterforward\"><go href=\"next.wml\"></go></onevent><p>Second</p></card>";
+        assert_eq!(flat(&deck("<a href=\"#b\">On</a>", fixed)), "[On](https://example.org/news/next.wml)|Second");
+
+        // A variable that a field of the page fills: the link sends that field
+        let filled = "<input name=\"q\"/><anchor>Find<go href=\"#b\"/></anchor>";
+        let form = Document::parse(&deck(filled, "<card id=\"b\" onenterforward=\"/find?q=$(q)\"/>"), &base());
+        assert_eq!(form.forms.len(), 1);
+        assert_eq!(form.forms[0].action.as_str(), "https://example.org/find");
+        assert!(matches!(&form.pieces[0], Piece::Field { form: 0, field: Field::Text { name, .. } } if name == "q"), "{:?}", form.pieces);
+
+        // What no browser would follow stays text
+        let plain = "<anchor>Hit<go href=\"#b\"><setvar name=\"to\" value=\"/x\"/></go></anchor>";
+        for (first, second, read) in [
+            // The variable is set somewhere else
+            ("<anchor>Hit<go href=\"#b\"/></anchor>", entered, "Hit"),
+            ("<anchor>Hit<go href=\"#b\"><setvar name=\"other\" value=\"/x\"/></go></anchor>", entered, "Hit"),
+            ("<anchor>Hit<go href=\"#b\"><setvar name=\"to\" value=\"$(elsewhere)\"/></go></anchor>", entered, "Hit"),
+            // No such card, a card without a task, a timer that does not run, an event of the way back
+            (plain, "<card id=\"c\" onenterforward=\"$(to:noesc)\"/>", "Hit"),
+            (plain, "<card id=\"b\"><p>Second</p></card>", "Hit|Second"),
+            (plain, "<card id=\"b\" ontimer=\"/y\"><timer value=\"0\"/><p>Second</p></card>", "Hit|Second"),
+            (plain, "<card id=\"b\" ontimer=\"/y\"><p>Second</p></card>", "Hit|Second"),
+            (plain, "<card id=\"b\" onenterbackward=\"/y\"><p>Second</p></card>", "Hit|Second"),
+            // A task of the card that sends something
+            (plain, "<card id=\"b\"><onevent type=\"onenterforward\"><go href=\"/y\"><postfield name=\"n\" value=\"1\"/></go></onevent><p>Second</p></card>", "Hit|Second"),
+            (plain, "<card id=\"b\"><onevent type=\"onenterforward\"><go method=\"post\" href=\"/y\"/></onevent><p>Second</p></card>", "Hit|Second"),
+        ] {
+            assert_eq!(flat(&deck(first, second)), read, "{first} {second}");
+        }
+        // The card a browser opens the deck with is read whatever it leads to
+        let first = "<wml><card id=\"a\" ontimer=\"$(to:noesc)\"><timer value=\"30\"/><p>Welcome</p></card><card id=\"b\"><p>Second</p></card></wml>";
+        assert_eq!(flat(first), "Welcome|Second");
+        // Nothing of this in a page that is not WML
+        assert_eq!(flat("<a href=\"#b\">Down</a><div id=\"b\" onenterforward=\"/x\">Text</div>"), "Down|Text");
     }
 
     #[test]

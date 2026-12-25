@@ -762,6 +762,65 @@ fn web_site_with_results() -> String {
     address
 }
 
+/// A search site for old phones. Its results are a deck of WML in which a hit sets a variable and
+/// leads to a card of the same deck, whose timer leads on to what the variable holds. Returns its address.
+fn search_site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (mut request, mut octet) = (Vec::new(), [0]);
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut octet).unwrap_or(0) == 1 {
+                request.push(octet[0]);
+            }
+            let line = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_string();
+            let body = match line.split(' ').nth(1).and_then(|path| path.strip_prefix("/read?")) {
+                Some(query) => format!("<wml><card id=\"read\" title=\"Read\"><p>Gelesen: {}</p></card></wml>", query.replace('&', "&amp;")),
+                None => "<?xml version=\"1.0\"?><!DOCTYPE wml PUBLIC \"-//WAPFORUM//DTD WML 1.1//EN\" \"http://www.wapforum.org/DTD/wml_1.1.xml\">\
+                         <wml><card id=\"results\" title=\"Search\"><p align=\"center\">Results for <b>funk</b></p>\
+                         <p><b>1) <anchor>Erster Treffer<go href=\"#load\"><setvar name=\"to\" value=\"/read?a=https%3A%2F%2Fone.example%2F&amp;k=abc\"/></go>\
+                         </anchor></b><br/><small>one.example</small></p>\
+                         <p><b>2) <anchor>Zweiter Treffer<go href=\"#load\"><setvar name=\"to\" value=\"/read?a=https%3A%2F%2Ftwo.example%2Fx&amp;k=abc\"/></go>\
+                         </anchor></b><br/><small>two.example</small></p></card>\
+                         <card id=\"load\" title=\"Search\"><onevent type=\"onenterbackward\"><prev/></onevent>\
+                         <onevent type=\"ontimer\"><go href=\"$(to:noesc)\"/></onevent><timer value=\"1\"/><p align=\"center\">Loading...</p>\
+                         <p align=\"center\"><small><anchor>Still waiting?<go href=\"$(to:noesc)\"/></anchor></small></p></card></wml>"
+                    .to_string(),
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/vnd.wap.wml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    address
+}
+
+/// The hits of such a search are links on the radio, and each leads to the address its variable holds
+#[test]
+fn hits_that_lead_through_a_card_of_their_deck_open_on_the_radio() {
+    Warnings::none_in(|| {
+        let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+        cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
+            brew: false,
+            custom: true,
+            url: search_site(),
+            open: false,
+        });
+        cell.radios[0].browser.path = "/".to_string();
+        cell.run_until(10, Cell::all_pages_arrived);
+        let page = String::from_utf8_lossy(&cell.radios[0].browser.pages[0]).to_string();
+        assert!(page.contains("Results for funk") && !page.contains("Loading") && !page.contains("Still waiting"), "{page}");
+        for (hit, read) in [("Erster Treffer", "a=https%3A%2F%2Fone.example%2F&amp;k=abc"), ("Zweiter Treffer", "a=https%3A%2F%2Ftwo.example%2Fx&amp;k=abc")] {
+            let end = page.find(&format!("\">{hit}</a>")).unwrap_or_else(|| panic!("no link for {hit}: {page}"));
+            cell.radios[0].browser.path = format!("http://10.0.0.1:9200{}", page[..end].rsplit('"').next().unwrap());
+            cell.radios[0].browser.open(1);
+            cell.run_until(10, Cell::all_pages_arrived);
+            let answer = String::from_utf8_lossy(cell.radios[0].browser.pages.last().unwrap()).to_string();
+            assert!(answer.contains(&format!("Gelesen: {read}")), "{answer}");
+        }
+        assert_eq!(cell.radios[0].browser.failures, 0);
+    });
+}
+
 /// The results of a search lead to other web sites. A radio follows them only while it may open web
 /// addresses, and never into the network of the station.
 #[test]

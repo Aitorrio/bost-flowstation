@@ -170,8 +170,15 @@ names.
 - A form stays whole in one part of a page. One that is too large for a part is
   left out, its text remains.
 - In WML one field can feed several tasks; the station gives it to the first
-  task that sends it. Decks with several cards are shown as one page, and timers
-  and events of WML are left out.
+  task that sends it. Decks with several cards are shown as one page.
+- A link of WML may lead to a card of its own deck that leads on by itself: a
+  card with an `onenterforward` event, or with a timer and an `ontimer` event.
+  The station follows that as a browser does, so the link leads where the card
+  leads. Where the link sets a variable for that address (`setvar`), the
+  address is the one the variable holds. Some search sites for old phones write
+  their results that way; such a hit is a link on the radio. A card that only
+  leads on to where a variable says is not shown.
+- Other timers and events of WML are left out.
 - Not yet confirmed on a radio.
 
 ## Long pages and larger pictures
