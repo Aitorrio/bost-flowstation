@@ -4,7 +4,7 @@ Notas para operadores. El dashboard OTA muestra las secciones posteriores a tu v
 
 English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
-## Sin publicar — Publicación de versiones desde un fork
+## v0.8.5 — WAP por datos por paquetes, telemetría y control automáticos
 
 - **Fleet Control** conserva el canal automático o manual al guardar otros ajustes de Infraestructura. Si falla la validación o la escritura, se conserva la autorización anterior. El panel distingue el permiso local, los fallos de autenticación y la disponibilidad real del canal. La estación deja de mostrar la oferta del canal de control al desconectarse y comprueba las llamadas de todas las células aunque no haya panel local.
 - **Brew y estaciones multicélula.** Las células enlazadas reciben los cambios de acceso a grupos. Un cambio de servidor se aplica aunque el anterior siga sin responder. Los reintentos respetan el plazo de pérdida de red. Los textos SDS pendientes no se reenvían a una cuenta o un servidor distintos. Las renovaciones de una alarma de estado se comparten entre las células de la misma red.
@@ -17,7 +17,7 @@ English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 - El panel ya dispone de una traducción completa al portugués de Portugal, incluidos los ajustes de telemetría y Fleet Control.
 
 - **Infraestructura → Telemetría** permite elegir entre Automático · Servidor Brew, Manual y Desactivada. Cambiar de modo conserva la configuración manual. Las estaciones sin telemetría configurada siguen con el envío desactivado.
-- **La estación no lleva ningún servidor de telemetría incorporado.** El modo de telemetría automático de esta beta enviaba los datos de la estación a un servidor concreto escrito en el código (PR #138). Se ha quitado: Automático es ahora la dirección que indica el propio servidor Brew de la estación al iniciar sesión en Brew, y Manual el receptor que tú introduces.
+- **La estación no lleva ningún servidor de telemetría incorporado.** El modo de telemetría automático de la beta enviaba los datos de la estación a un servidor concreto escrito en el código (PR #138). Se ha quitado: Automático es ahora la dirección que indica el propio servidor Brew de la estación al iniciar sesión en Brew, y Manual el receptor que tú introduces.
 - **Telemetría y control automáticos (`link-announce`).** Un servidor Brew que lo admita (brew-server 2.0.11 o posterior) indica a la estación, al iniciar sesión en Brew, dónde están su canal de telemetría y su canal de control. En el modo «Automático · Servidor Brew» (Infraestructura → Telemetría y Comando / control remoto) la estación se conecta allí con su acceso de Brew: solo introduces el servidor Brew. El enlace Brew tiene que usar TLS.
 - **Un acceso no autorizado no insiste.** Si el servidor no ha autorizado tu acceso para un canal, o la dirección indicada rechaza el acceso, la estación espera al siguiente inicio de sesión en Brew (reconexión o reinicio) y la página explica el motivo. Con un servidor que no indica ninguna dirección, elige Manual e introduce el servidor como antes. Las conexiones manuales funcionan como antes.
 - **Asistente de configuración: «Servidor Brew: configuración sencilla».** Introduce el servidor Brew y tu acceso y deja activado «Telemetría y control automáticos»; el asistente conecta y muestra el resultado. Con el interruptor «Fleet Control» activado, Fleet Control se activa solo cuando Brew, telemetría y control están conectados; si no, sigue desactivado.

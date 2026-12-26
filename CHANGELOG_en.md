@@ -2,7 +2,7 @@
 
 Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), which the dashboard OTA reads and shows the sections after your current version from. Both files carry the same entries.
 
-## Unreleased — Releases from a fork
+## v0.8.5 — WAP over packet data, automatic telemetry and control
 
 - **Fleet Control** keeps the automatic or manual channel when saving other Infrastructure settings. If validation or writing fails, the previous consent stays in place. The dashboard distinguishes local consent, rejected logins and actual control channel availability. Disconnecting clears the control channel’s offer. The station checks for calls across all cells even without a local dashboard.
 - **Brew and multi-cell stations.** Linked cells receive group access changes. Switching servers works while the previous server is unreachable. Retries respect the network loss delay. Queued SDS texts are never forwarded to another account or server. Cells on the same network share emergency status renewals.
@@ -14,7 +14,7 @@ Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), whi
 - The dashboard now has a complete European Portuguese translation, including the telemetry and Fleet Control settings.
 
 - **Infrastructure → Telemetry** now offers Automatic · Brew server, Manual and Off. Switching modes keeps saved manual settings. A station without telemetry configured stays off.
-- **No telemetry server is built into the station.** The automatic telemetry mode of this beta sent station data to one particular server written into the code (PR #138). That is removed: Automatic now means the address the station's own Brew server gives at the Brew login, and Manual the receiver you enter yourself.
+- **No telemetry server is built into the station.** The automatic telemetry mode of the beta sent station data to one particular server written into the code (PR #138). That is removed: Automatic now means the address the station's own Brew server gives at the Brew login, and Manual the receiver you enter yourself.
 - **Automatic telemetry and control (`link-announce`).** A Brew server that supports it (brew-server 2.0.11 or newer) tells the station at the Brew login where its telemetry and its control channel are. In the mode "Automatic · Brew server" (Infrastructure → Telemetry and Remote command / control) the station connects there with its Brew login: you enter only the Brew server. The Brew link has to use TLS.
 - **A login that is not released does not keep knocking.** If the server has not released your login for a channel, or the address it named refuses the login, the station waits for the next Brew login (reconnect or restart) and the page says why. With a server that names no address, choose Manual and enter the server as before. Manual connections work as before.
 - **Setup wizard: "Brew server: simple set-up".** Enter the Brew server and your login and leave "Telemetry and control automatic" on; the wizard connects and shows what came of it. With the "Fleet Control" switch set, Fleet Control goes on by itself once Brew, telemetry and control are all connected; otherwise it stays off.
