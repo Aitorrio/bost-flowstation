@@ -190,22 +190,22 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn page(markup: String, is_live: bool) -> Reply {
+    fn page(markup: String) -> Reply {
         Reply {
             content_type: WSP_CT_XHTML,
             body: markup.into_bytes(),
-            is_live,
+            is_live: true,
         }
     }
 
     /// A page of text, links, forms and line breaks, as the browser takes it. For WML `content` has
     /// every dollar sign twice.
-    fn framed(content: &str, markup: Markup, is_live: bool) -> Reply {
+    fn framed(content: &str, markup: Markup) -> Reply {
         if markup == Markup::Xhtml {
-            return Reply::page(format!("<html><body>{content}</body></html>"), is_live);
+            return Reply::page(format!("<html><body>{content}</body></html>"));
         }
         let (content_type, body) = wml::encode(&wml::deck(content), markup);
-        Reply { content_type, body, is_live }
+        Reply { content_type, body, is_live: true }
     }
 }
 
@@ -279,8 +279,9 @@ impl Links {
 
     /// The path of the page that `url` answers with to what a form has `sent`
     fn path_of_answer(&mut self, url: &Url, site: &Url, source: &Source, sent: Option<&[u8]>) -> String {
-        // FNV-1a
-        let octets = url.as_str().bytes().chain(sent.into_iter().flatten().copied());
+        // FNV-1a. The first octet keeps the paths apart from those of earlier versions: a browser may
+        // still have pages of theirs.
+        let octets = std::iter::once(2).chain(url.as_str().bytes()).chain(sent.into_iter().flatten().copied());
         let key = octets.fold(0x811c_9dc5u32, |hash, b| (hash ^ b as u32).wrapping_mul(0x0100_0193));
         let link = Link {
             url: url.clone(),
@@ -546,10 +547,10 @@ impl WebGateway {
         let (start, site) = (&source.start, &target.site);
         let (is_typed, is_open) = (source.typed, source.open);
         let is_brew_page = target.key.issi.is_some();
-        // A page of the Brew server tells the browser not to keep it, which comes out of the same
-        // answer. So does the answer to a form.
-        let is_live = is_brew_page || target.key.sent.is_some();
-        let max = max - if is_live { WSP_LIVE_OCTETS } else { 0 };
+        // Every page tells the browser not to keep it, which comes out of the same answer. A browser
+        // that keeps one shows it again without asking, for days, and its links lead nowhere once the
+        // gateway has forgotten them.
+        let max = max - WSP_LIVE_OCTETS;
         let mut path_of = |url: &Url, is_picture: bool| {
             if is_picture && markup != Markup::Xhtml {
                 // A browser of WAP 1 takes none of the picture formats of the pages
@@ -576,7 +577,7 @@ impl WebGateway {
         if let Some(styled) = document.styled.as_ref().filter(|_| is_brew_page && target.page == 0 && markup == Markup::Xhtml) {
             let markup = styled.markup(&mut path_of);
             if markup.len() <= large.saturating_sub(WSP_LIVE_OCTETS) {
-                return Some(Reply::page(markup, true));
+                return Some(Reply::page(markup));
             }
             tracing::info!("WAP: {} is built for {} octets too many, sending its text", target.key.url, markup.len() + WSP_LIVE_OCTETS - large);
         }
@@ -604,7 +605,7 @@ impl WebGateway {
         }
         let text = if pages[index].is_empty() { "(empty page)" } else { &pages[index] };
         let line = if nav.is_empty() { "" } else { "<br/>" };
-        Some(Reply::framed(&format!("{text}{line}{}", nav.join(" ")), markup, is_live))
+        Some(Reply::framed(&format!("{text}{line}{}", nav.join(" ")), markup))
     }
 
     fn failure(&mut self, source: &Source, target: &Target, error: &LoadError, markup: Markup) -> Reply {
@@ -613,7 +614,7 @@ impl WebGateway {
         // From a page behind the first one that is the way back; the first one itself is the one to try again
         let home = if target.key.url == source.start && !source.typed { "" } else { "<a href=\"/\">Home</a> " };
         let content = format!("Page not available<br/>{error}<br/><a href=\"{retry}\">Retry</a> {home}<a href=\"/status.wml?s=1\">Station</a>");
-        Reply::framed(&content, markup, true)
+        Reply::framed(&content, markup)
     }
 }
 
@@ -1383,6 +1384,21 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 10);
         assert!(get_from(&mut web, &two, "/").contains(">Menu<"), "the page of the other radio is still kept");
         assert_eq!(requests.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn radio_keeps_no_page_of_a_web_site() {
+        let (start, requests) = serve(|path| html(if path.contains("q=") { "<a href=/hit>Hit</a>" } else { "<form action=/find><input name=q><input type=submit></form>" }));
+        let (mut web, source) = (WebGateway::default(), Source::web(start.clone()));
+        let form = reply_from(&mut web, &source, "/");
+        assert!(form.is_live);
+        // The answer to a search too: the same search asks the station again
+        let find = action(&String::from_utf8(form.body).unwrap(), "get");
+        for _ in 0..2 {
+            let hits = reply_from(&mut web, &source, &format!("{find}?q=Test"));
+            assert!(hits.is_live && String::from_utf8(hits.body).unwrap().contains(">Hit</a>"));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "the station still has it for a moment");
     }
 
     #[test]

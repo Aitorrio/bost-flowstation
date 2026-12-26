@@ -126,6 +126,8 @@ page over its own internet connection.
   of the internet nor your network. A web server in your own network works if you
   enter its address. For the rest of the internet see *Web addresses typed on the
   radio* below.
+- The station tells the browser of the radio not to keep web pages, so the same
+  search asks again.
 - The station waits up to 6 seconds for a page and keeps it for 2 minutes. If it
   cannot be loaded, the radio shows the reason and a link to try again; the
   dashboard page shows the same under "Last loaded".

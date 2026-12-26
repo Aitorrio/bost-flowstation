@@ -519,8 +519,8 @@ fn radio_fills_in_the_forms_of_a_web_page() {
         cell.radios[0].browser.open(1);
         cell.run_until(10, Cell::all_pages_arrived);
         assert_eq!(String::from_utf8_lossy(&cell.radios[0].browser.pages[2]), "<html><body>Gemerkt: note=Sked+um+8<br/><a href=\"/\">Home</a></body></html>");
-        // The answer to a POST is not kept by the browser
-        assert_eq!((cell.radios[0].browser.kept.clone(), cell.radios[0].browser.failures), (vec![true, true, false], 0));
+        // The browser is told to keep none of them: the same search asks again
+        assert_eq!((cell.radios[0].browser.kept.clone(), cell.radios[0].browser.failures), (vec![false, false, false], 0));
     });
 }
 
@@ -626,7 +626,8 @@ fn long_page_comes_in_answers_of_several_packets() {
         assert_eq!(sizes.len(), 2, "{sizes:?}");
         assert!(sizes[0] > 3 * 1399 - 500 && sizes[0] <= 4000, "{sizes:?}");
         assert_eq!((browser.assembled, browser.failures, browser.repeated_packets), (2, 0, 0));
-        assert_eq!(browser.kept, [true, true]);
+        // The browser is told to keep no web page
+        assert_eq!(browser.kept, [false, false]);
     });
 }
 
@@ -875,8 +876,8 @@ fn radio_opens_a_web_page_of_the_operator() {
         cell.radios[0].browser.open(1);
         cell.run_until(10, Cell::all_pages_arrived);
         assert!(String::from_utf8_lossy(&cell.radios[0].browser.pages[2]).contains("Welcome to FlowStation"));
-        // Only the pages of the Brew server are marked as not to be kept
-        assert_eq!(cell.radios[0].browser.kept, [true, true, true]);
+        // The web pages are marked as not to be kept
+        assert_eq!(cell.radios[0].browser.kept, [false, false, true]);
     });
 }
 
