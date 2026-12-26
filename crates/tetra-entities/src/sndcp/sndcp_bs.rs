@@ -44,6 +44,9 @@ const WAP_DEFAULT_RESPONSE_TTL: u8 = 32;
 const WAP_WSP_STATUS_MAX_BYTES: usize = 541;
 /// The text of a page in an answer that goes out in several packets
 const SEGMENTED_PART_OCTETS: usize = 4000;
+/// Packets for a page that the Brew server builds for the radio, where the browser takes several. Its
+/// menu has room for an entry on each number key in them, and is still there after a few seconds.
+const BUILT_PAGE_PACKETS: usize = 2;
 /// How long the browser has for the acknowledgement of a packet of such an answer, once the link has
 /// carried the packet, before the station sends it again, and how often it does. WAP-224-WTP
 /// appendix A has no values for TETRA: those for bearers with IP (3 s for a packet group, 8 times)
@@ -529,15 +532,15 @@ impl Sndcp {
     }
 
     /// What an answer for the browser of the MS `issi` may have. Text and pictures fill one answer.
-    /// For a browser that takes its answers in segments they may be larger; a page that the Brew
-    /// server builds for the radio stays in one packet.
+    /// For a browser that takes its answers in segments they may be larger, also a page that the Brew
+    /// server builds for the radio.
     fn room(&self, issi: u32, advanced_link: bool) -> web_gateway::Room {
         let one = self.page_octets(issi);
         let session = self.wsp_sessions.get(&issi).filter(|_| advanced_link);
         let message = session.map_or(0, |session| session.message_sdu).saturating_sub(wap_ip::WSP_REPLY_OCTETS);
         web_gateway::Room {
             text: if message > one { SEGMENTED_PART_OCTETS.min(message) } else { one },
-            built: one,
+            built: (BUILT_PAGE_PACKETS * one).min(message).max(one),
             picture: message.max(one),
         }
     }
