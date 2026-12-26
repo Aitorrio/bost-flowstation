@@ -11,9 +11,10 @@ config.
 
 - Infrastructure page, Brew line (above the Server features list, always
   visible) → **Fleet Control** ("Station
-  management by SwMI (BrewServer)"). Shown only while the server offers
+  management by SwMI (BrewServer)"). Shown when the server offers
   `fleet-control` (in `X-Brew-Extensions` of the Brew connection or of the
-  control channel). Default **off**.
+  control channel). It remains visible when enabled so you can revoke access
+  even while the automatic link is suspended. Default **off**.
 - Stored as `[command] fleet_control = true` (absent = off). It works at once:
   the config file is written and the running station takes the new value, no
   restart.
@@ -41,10 +42,67 @@ password = "…"
 fleet_control = true
 ```
 
-## Control channel missing
+## Choosing the control channel
 
-Turning the switch on without a usable `[command]` (missing, no host, or
-`enabled = false`) opens a dialog:
+Turning Fleet Control on without an active channel opens a setup dialog.
+For an existing channel, change the mode under **Infrastructure → Remote
+command / control**. **Connect** controls the channel. The separate **Fleet
+Control** switch grants management access. Turn off **Connect** and save
+to close the channel and revoke Fleet Control.
+
+### Automatic
+
+Select **Automatic · Brew server** to let the primary Brew server say where
+the control channel is. A Brew server that offers `link-announce` answers the
+station's Brew login with the address of its control channel (and of its
+telemetry channel, see [`native-telemetry.md`](native-telemetry.md)); the
+station connects there with the same Brew login. Only the Brew server is
+entered on the station, and no address is built in.
+
+- It needs a primary Brew login (`[brew]` or the primary
+  `[networks.<name>.brew]`) over TLS with a user and a password. The announced
+  address is always `wss://`, checked against the system's certificates.
+- The station follows only what the server said at its **current** Brew login
+  (same host, port and user). Every Brew login replaces it; a change of the
+  primary network or of its login starts again from nothing.
+- **Not released**: the server answered that this login may not use the
+  channel. The station does not connect and asks again at the next Brew login
+  (a reconnect or a restart). The same holds when the announced address
+  refuses the login with HTTP 401.
+- **No address**: the server said nothing about the channel (an older server,
+  TetraPack, Brandmeister). Nothing connects; choose Manual and enter the
+  server.
+- An established control channel stays up while the Brew link is down.
+
+The Infrastructure page shows the announced address, the Brew user and which
+of these cases applies. Fleet Control stays a separate switch.
+
+```toml
+[command]
+automatic = true
+fleet_control = true
+```
+
+No Brew credentials are copied to this section or returned to the dashboard.
+Saved manual values stay in the file and are ignored while automatic mode is
+selected.
+
+A new installation starts with `automatic = true` for `[command]` and
+`[telemetry]` (written by the installer) and Fleet Control off. The setup
+wizard's step "Brew server: simple set-up" takes the Brew login, sets both
+links to automatic and shows what connected; with its Fleet Control switch set
+it turns Fleet Control on once Brew, telemetry and control are all connected.
+Existing stations keep their settings.
+
+Selecting a saved Brew profile uses that profile's own login. When editing a
+profile or a network, re-enter its password if the host, port, TLS setting
+or username changes. This also applies before automatic mode is turned on,
+so a hidden password cannot be silently carried over to a different server.
+
+### Manual
+
+Existing manual configurations keep their settings. For a new manual channel
+the dialog uses the following defaults.
 
 | Field | Default |
 | --- | --- |
@@ -52,11 +110,12 @@ Turning the switch on without a usable `[command]` (missing, no host, or
 | Port | 443 |
 | TLS (wss://) | on |
 | Username | the Brew login |
-| Password | empty = take the Brew password (done on the station; the password never goes to the browser) |
+| Password | Empty keeps the saved login for the same destination. Without a saved login, the Brew password can only be reused for the same host, port and user with TLS and system trust. |
 
-Saving writes `[command]` (switched on) with `fleet_control = true`, checks the
-whole config like every dashboard save, and restarts the service: the control
-channel is started at boot.
+Saving the Fleet Control setup dialog writes `[command]` with
+`fleet_control = true`, checks the whole configuration and restarts the service.
+Saving just the control channel from Infrastructure leaves Fleet Control off
+unless it was already enabled.
 
 ## What the station sends
 
@@ -65,7 +124,7 @@ Only on a control connection whose HTTP 101 names `fleet-control`:
 - `StationHello {protocol: 1, version, brew_login, mcc, mnc, fleet_control,
   capabilities}` right after connecting and whenever the switch changes (also
   to off, so the server can drop the station from its list and log it).
-  `capabilities` is e.g. `["fleet-v1", "maintenance-v1", "restart-v1", "rf-standby-v1", "metrics-v1", "config-v1", "update-v1", "update-live-v1"]` while the switch is on
+  `capabilities` is e.g. `["fleet-v1", "maintenance-v1", "restart-v1", "rf-standby-v1", "metrics-v1", "metrics-interval-v1", "config-v1", "update-v1", "update-live-v1"]` while the switch is on
   (`update-v1` only while the dashboard runs, because the OTA lives there),
   empty while off. A hello is sent again when `update-v1` appears later.
 - `CommandResult {handle, ok, code, message}` for every Fleet Control command.
@@ -242,8 +301,10 @@ server still requires a cell for every network.
   `cells_add`, `cells_remove`, `brew`, `ota`, `net_info`, `raw`. `raw`:
   `[{path, value?, remove?}]`, single values of the file (the server's config
   editor, Home Mode Display and ISSI whitelist cards), applied last; paths
-  through a password or key name and `***` values are refused. An empty password
-  keeps the old one; a new carrier moves the cell's SoapySDR frequencies. On
+  through a password or key name and `***` values are refused. An empty Brew
+  password keeps the old one only for the same destination and user. Use the
+  typed fields with a password to change a stored login's destination. A new
+  carrier moves the cell's SoapySDR frequencies. On
   `ok` the station saves `<config>.fleet-backup`, writes
   `<config>.fleet-pending.json` (old/new hash, window, who, when), writes the
   new config and restarts 3 s later.
@@ -258,9 +319,22 @@ server still requires a cell for every network.
 
 ## Metrics (`metrics-v1`, phase 7)
 
-While the server offers `fleet-control` and the switch is on, the control
-worker sends a report 5 s after the connect (or after the switch went on) and
-then every 60 s:
+While the server offers `fleet-control` and the operator has enabled it, the
+control worker sends a report every 60 s. The first report follows 5 s after
+connection or activation. A delayed worker skips missed reports. Servers
+should read `interval_secs` from the report rather than assume a cadence.
+
+The server may set another interval (`metrics-interval-v1`):
+
+```json
+{"SetMetricsInterval": {"handle": 7, "secs": 15}}
+```
+
+`secs` is 5 to 60; the answer is a `CommandResult` (`ok`, `bad_value` for a
+value outside that range, `fleet_control_off`). The interval holds for this
+control connection only: after a reconnect the station reports every 60 s
+again until the server sets it anew. `interval_secs` in each report is the
+interval in use.
 
 ```json
 {"FleetMetrics": {"interval_secs": 60, "cpu_pct": 17.4, "cpu_temp_c": 52.1,
@@ -269,12 +343,16 @@ then every 60 s:
   "radios": 3, "calls": 1, "health": "ok"}}
 ```
 
-- `cpu_pct`: busy share of all cores between two reports, from `/proc/stat`
-  (idle includes iowait), one decimal; `null` on the very first sample.
+- `cpu_pct` is the busy share of all cores since the previous sample, rounded
+  to one decimal place. The worker reads the aggregate line of `/proc/stat`
+  (idle includes iowait). Missing counters yield `null` until the worker has
+  two consecutive samples.
 - `cpu_temp_c`: the first thermal zone whose type names the CPU (`cpu-thermal`
   on a Raspberry Pi, `x86_pkg_temp`), else a hwmon CPU driver (`coretemp`,
   `k10temp`, `cpu_thermal`, `zenpower`), else the first thermal zone; `null`
-  without a sensor.
+  without a sensor. The worker scans for a sensor at most once per minute,
+  even when none is present. Each report reads the cached path directly.
+  If that read fails, the worker sends `null` until the next successful scan.
 - `cells`: one entry per cell (`rf_status`): `rf` is `online`, `off` (no SDR
   configured), `error` (the SDR could not be opened, `detail` says why) or
   `starting`; `sdr_temp_c` is the last `SdrHealth` temperature of that cell

@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use tetra_config::bluestation::CfgBrew;
 use tetra_saps::control::enums::sds_user_data::SdsUserData;
 use tetra_saps::control::sds::CmceSdsData;
 
@@ -45,6 +46,17 @@ pub struct SdsBacklog {
 }
 
 impl SdsBacklog {
+    /// Messages were accepted for a specific server and station login. A change to
+    /// retry timers or a password refresh for the same login keeps the queue.
+    pub(super) fn profile_changed(&mut self, old: &CfgBrew, new: &CfgBrew) {
+        if !self.kept.is_empty()
+            && (!new.feature_sds_enabled || old.host != new.host || old.port != new.port || old.tls != new.tls || old.username != new.username)
+        {
+            tracing::warn!("Brew: SDS destination changed or forwarding disabled, dropping {} queued text messages", self.kept.len());
+            self.kept.clear();
+        }
+    }
+
     /// Keeps `sds`. False: it is not a text message and was not kept.
     pub fn keep(&mut self, sds: CmceSdsData, now: Instant, received_ms: u64) -> bool {
         if !is_text(&sds.user_defined_data) {
@@ -96,6 +108,33 @@ mod tests {
         assert!(!is_text(&sds(&[0x83, 0x00]).user_defined_data), "location system");
         assert!(!is_text(&SdsUserData::Type1(0x8001)), "status");
         assert!(!is_text(&sds(&[]).user_defined_data));
+    }
+
+    #[test]
+    fn queued_text_stays_with_its_server_and_login() {
+        use tetra_config::bluestation::{CfgBrewDto, apply_brew_patch};
+        let old = apply_brew_patch(CfgBrewDto {
+            host: "first.example".into(),
+            port: 443,
+            tls: true,
+            username: 1,
+            feature_sds_enabled: true,
+            ..Default::default()
+        });
+        for new in [
+            CfgBrew { host: "second.example".into(), ..old.clone() },
+            CfgBrew { port: 8443, ..old.clone() },
+            CfgBrew { tls: false, ..old.clone() },
+            CfgBrew { username: Some("2".into()), ..old.clone() },
+            CfgBrew { feature_sds_enabled: false, ..old.clone() },
+        ] {
+            let mut queue = SdsBacklog::default();
+            assert!(queue.keep(sds(&[0x02, 0x01, b'a']), Instant::now(), 1));
+            queue.profile_changed(&old, &CfgBrew { reconnect_delay: Duration::from_secs(8), ..old.clone() });
+            assert_eq!(queue.len(), 1);
+            queue.profile_changed(&old, &new);
+            assert!(queue.is_empty());
+        }
     }
 
     #[test]

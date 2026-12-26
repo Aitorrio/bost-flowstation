@@ -211,6 +211,12 @@ pub enum ControlCommand {
     /// Fleet Control (`config-v1`): go back to the config before the last `SetConfig` at once and
     /// restart. Answered with a [`ControlResponse::CommandResult`]: `ok`, `not_pending`.
     RollbackConfig { handle: u32 },
+
+    /// Fleet Control (`metrics-interval-v1`): send [`ControlResponse::FleetMetrics`] every `secs`
+    /// seconds (5 to 60) from now on. Holds for this control connection: the next connection
+    /// starts at a minute again, until the server says otherwise. Answered with a
+    /// [`ControlResponse::CommandResult`]: `ok`, `bad_value`, `fleet_control_off`.
+    SetMetricsInterval { handle: u32, secs: u32 },
 }
 
 /// A JSON document inside a control message: plain JSON on the wire (the server sends and gets an
@@ -273,7 +279,8 @@ impl ControlCommand {
             | Self::GetConfig { .. }
             | Self::SetConfig { .. }
             | Self::ConfirmConfig { .. }
-            | Self::RollbackConfig { .. } => TetraEntity::Cmce,
+            | Self::RollbackConfig { .. }
+            | Self::SetMetricsInterval { .. } => TetraEntity::Cmce,
             Self::OtarSck { .. } | Self::OtarCck { .. } | Self::Dgna { .. } | Self::CommandA { .. } => TetraEntity::Mm,
         }
     }
@@ -397,7 +404,8 @@ pub enum ControlResponse {
     DgnaGroups { groups: Vec<DgnaReportEntry> },
 
     /// Fleet Control (`metrics-v1`): load and temperatures, sent every `interval_secs` while the
-    /// server offers Fleet Control and the switch is on (graphs and alarms on the server).
+    /// server offers Fleet Control and the switch is on (graphs and alarms on the server). Every
+    /// minute, or as often as the server asked for with [`ControlCommand::SetMetricsInterval`].
     FleetMetrics {
         /// Seconds between two reports.
         interval_secs: u32,

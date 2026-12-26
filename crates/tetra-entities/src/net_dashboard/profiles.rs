@@ -411,16 +411,13 @@ pub fn put_brew_profile(config_path: &str, name: &str, body: &JsonValue) -> Resu
     if host.is_empty() {
         return Err("brew.host is required".into());
     }
-    // Rehydrate masked password from existing profile when the client did not retype it.
-    if matches!(obj.get("password"), Some(JsonValue::String(p)) if p == MASKED_PASSWORD || p.chars().all(|c| c == '•'))
-    {
-        if let Ok(existing) = get_brew_profile_raw(config_path, &name) {
-            if let Some(JsonValue::String(real)) = existing.get("password") {
-                obj.insert("password".into(), JsonValue::String(real.clone()));
-            }
-        } else {
-            return Err("password is masked; re-enter the password when creating a new brew profile".into());
-        }
+    if needs_saved_brew_password(obj.get("password").and_then(JsonValue::as_str)) {
+        let existing = get_brew_profile_raw(config_path, &name)
+            .map_err(|_| "brew.password: enter a password when creating a new Brew profile")?;
+        let saved = json_to_toml(&existing)?;
+        let next = json_to_toml(body)?;
+        let password = saved_brew_password(next.as_table().ok_or("invalid Brew profile")?, Some(&saved))?;
+        obj.insert("password".into(), JsonValue::String(password.to_string()));
     }
     obj.remove("password_set");
     save_json_profile(&brew_dir(config_path), &name, &JsonValue::Object(obj))
@@ -754,7 +751,7 @@ pub fn write_visual_config(config_path: &str, body: &JsonValue) -> Result<(), St
             if !brew_obj.contains_key("lip_forward_issi") {
                 brew_toml.remove("lip_forward_issi");
             }
-            rehydrate_brew_password(&mut brew_toml, table.get("brew"));
+            rehydrate_brew_password(&mut brew_toml, table.get("brew"))?;
             // Also set on the Infrastructure page: a form without the field keeps it, 0 = off
             // removes it.
             if let Some(v) = table.get("brew").and_then(|b| b.get("reregister_minutes")).cloned() {
@@ -1301,16 +1298,23 @@ pub fn save_brew_from_visual(config_path: &str, name: &str, visual: &JsonValue) 
     put_brew_profile(config_path, name, &brew)
 }
 
-fn rehydrate_brew_password(brew_toml: &mut toml::Table, existing: Option<&TomlValue>) {
-    let incoming = brew_toml.get("password").and_then(|v| v.as_str()).unwrap_or("");
-    let masked = incoming == MASKED_PASSWORD || incoming.chars().all(|c| c == '•');
-    if masked {
-        if let Some(TomlValue::Table(prev)) = existing {
-            if let Some(TomlValue::String(real)) = prev.get("password") {
-                brew_toml.insert("password".into(), TomlValue::String(real.clone()));
-            }
-        }
+// An omitted, empty or masked field asks to keep the current login.
+fn needs_saved_brew_password(password: Option<&str>) -> bool {
+    password.is_none_or(|p| p.chars().all(|c| c == '•'))
+}
+
+fn saved_brew_password<'a>(next: &toml::Table, existing: Option<&'a TomlValue>) -> Result<&'a str, String> {
+    let saved = existing.and_then(TomlValue::as_table).ok_or("brew.password: enter a password for this Brew profile")?;
+    roaming::check_brew_destination(saved, next)?;
+    saved.get("password").and_then(TomlValue::as_str).ok_or_else(|| "brew.password: no saved password".into())
+}
+
+fn rehydrate_brew_password(brew_toml: &mut toml::Table, existing: Option<&TomlValue>) -> Result<(), String> {
+    if needs_saved_brew_password(brew_toml.get("password").and_then(TomlValue::as_str)) {
+        let password = saved_brew_password(brew_toml, existing)?;
+        brew_toml.insert("password".into(), TomlValue::String(password.to_string()));
     }
+    Ok(())
 }
 
 fn validate_toml_str(toml_str: &str) -> Result<(), String> {
@@ -1576,6 +1580,48 @@ password = "secret"
         let active = read_active(cfg.to_str().unwrap());
         assert_eq!(active.cell, "Default");
         assert!(active.brew.is_some());
+    }
+
+    #[test]
+    fn brew_profile_and_visual_edit_keep_password_only_for_the_same_destination() {
+        let dir = tempfile_dir();
+        let cfg = dir.join("config.toml");
+        let path = cfg.to_str().unwrap();
+        fs::write(&cfg, minimal_toml()).unwrap();
+        ensure_seeded(path).unwrap();
+        let name = read_active(path).brew.unwrap();
+        let profile = get_brew_profile(path, &name, true).unwrap();
+        assert_eq!(profile["password"], MASKED_PASSWORD);
+        let visual = |brew: &JsonValue| serde_json::json!({"brew": brew});
+        put_brew_profile(path, &name, &profile).unwrap();
+        write_visual_config(path, &visual(&profile)).unwrap();
+        let original = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(get_brew_profile_raw(path, &name).unwrap()["password"], "secret");
+        assert_eq!(toml::from_str::<toml::Table>(&original).unwrap()["brew"]["password"].as_str(), Some("secret"));
+        for (key, value) in [
+            ("host", serde_json::json!("other.example")),
+            ("port", serde_json::json!(8443)),
+            ("tls", serde_json::json!(false)),
+            ("username", serde_json::json!(12346)),
+        ] {
+            let mut changed = profile.clone();
+            changed[key] = value;
+            for password in [MASKED_PASSWORD, ""] {
+                changed["password"] = serde_json::json!(password);
+                assert!(put_brew_profile(path, &name, &changed).is_err(), "{key}");
+                assert!(write_visual_config(path, &visual(&changed)).is_err(), "{key}");
+            }
+        }
+        assert_eq!(get_brew_profile(path, &name, true).unwrap(), profile);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), original);
+        let mut changed = profile;
+        changed["host"] = serde_json::json!("other.example");
+        changed["password"] = serde_json::json!("new-secret");
+        put_brew_profile(path, &name, &changed).unwrap();
+        write_visual_config(path, &visual(&changed)).unwrap();
+        assert_eq!(get_brew_profile_raw(path, &name).unwrap()["password"], "new-secret");
+        let live: toml::Table = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(live["brew"]["password"].as_str(), Some("new-secret"));
     }
 
     #[test]

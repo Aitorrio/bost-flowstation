@@ -720,10 +720,20 @@ pub struct AirChange {
 pub struct FleetControlState {
     /// The local switch (`[command] fleet_control`); the dashboard changes it at run time.
     pub enabled: bool,
-    /// The control server offered `fleet-control` (`X-Brew-Extensions`) on its last connect.
+    /// The current control connection offers `fleet-control` (`X-Brew-Extensions`).
     pub offered: bool,
     /// The control channel is connected now.
     pub connected: bool,
+    /// The most recent control WebSocket handshake for this profile returned HTTP 401.
+    pub auth_failed: bool,
+}
+
+/// What a link worker reports about its connection, for the dashboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoLinkReport {
+    pub connected: bool,
+    /// The address the Brew server gave answered the Brew login with HTTP 401.
+    pub refused: bool,
 }
 
 /// Mutable, stack-editable state (mutex-protected).
@@ -739,6 +749,14 @@ pub struct StackState {
     pub brew_server_extensions: Vec<String>,
     /// Fleet Control: the local switch and what the control channel reports.
     pub fleet_control: FleetControlState,
+    /// What the Brew server said at the last login about the telemetry and the control link
+    /// (`link-announce`). Kept while Brew is down: the links follow the next login.
+    pub link_announce: super::LinkAnnounce,
+    /// The automatic telemetry link: connected now, and refused (HTTP 401) by the address the
+    /// Brew server gave. For the dashboard.
+    pub telemetry_link: AutoLinkReport,
+    /// The same for the control link.
+    pub control_link: AutoLinkReport,
     /// The Brew server's cell directory as last received (`None` until one arrives on this
     /// connection, or when the server does not offer `cell-directory`).
     pub brew_cell_directory: Option<Vec<BrewDirectoryCell>>,
@@ -783,6 +801,8 @@ pub struct StackState {
     pub issi_whitelist_override: Option<Vec<u32>>,
     /// Runtime override for the WX/METAR service (dashboard toggle). See WxRuntimeOverride.
     pub wx_override: Option<WxRuntimeOverride>,
+    /// What the WAP gateway shows, as set on the dashboard.
+    pub wap_page_override: Option<super::CfgWapPage>,
     /// Runtime override for the APRS weather service. See AprsWxRuntimeOverride.
     pub aprs_wx_override: Option<AprsWxRuntimeOverride>,
     /// Runtime override for Telegram alerts (dashboard editing). See TelegramRuntimeOverride.
@@ -1011,6 +1031,9 @@ impl Default for StackState {
             brew_link_up: false,
             brew_server_extensions: Vec::new(),
             fleet_control: FleetControlState::default(),
+            link_announce: Default::default(),
+            telemetry_link: Default::default(),
+            control_link: Default::default(),
             brew_cell_directory: None,
             brew_group_access: BTreeMap::new(),
             brew_managed_groups: None,
@@ -1026,6 +1049,7 @@ impl Default for StackState {
             next_live_sds_id: 1,
             issi_whitelist_override: None,
             wx_override: None,
+            wap_page_override: None,
             aprs_wx_override: None,
             telegram_override: None,
             dapnet_override: None,

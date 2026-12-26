@@ -74,7 +74,9 @@ The Setup wizard starts with the station language. It is stored as `[dashboard] 
    - **High port:** `https://<pi-ip>:8443/`
 2. Log in with `admin` / `1234` (change password in System → Panel access when convenient)
 3. The **Setup** wizard appears if `setup.json` has `setup_complete=false`
-4. Steps: welcome → SDR scan / install driver (SXceiver / Lime / µCell / USRP) → RF/net/Brew (or defaults) → enable RF + restart → ensure systemd autostart → finish
+4. Steps: welcome → SDR scan / install driver (SXceiver / Lime / µCell / USRP) → frequency → Brew server: simple set-up (or skip) → enable RF + restart → ensure systemd autostart → finish
+
+**Brew server: simple set-up.** Enter the Brew server (name, port, TLS) and your Brew login and press Connect. With "Telemetry and control automatic" on (the default) nothing else is entered: a Brew server that supports it (brew-server 2.0.11 or newer) tells the station at the Brew login where its telemetry and control channels are, and the station connects there with the Brew login. The step shows Brew, telemetry and control as they connect, or why one does not (the server names no address, or your login is not released for it). With the "Fleet Control" switch set, Fleet Control goes on by itself once all three are connected; it stays off otherwise and can be switched on later on the Infrastructure page. A new installation already has both links on automatic (`[telemetry]` / `[command]` `automatic = true`); they connect nowhere until a Brew login over TLS is entered and the server names an address for it.
 
 You can switch presets later under **System → Panel access → Dashboard ports** (applies config and restarts the service). Existing installs keep their current ports until you change them.
 

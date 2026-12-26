@@ -9,6 +9,7 @@ use tetra_saps::{SapMsg, SapMsgInner};
 
 use super::components::pc_bs::{ControlRoute, LcmcRoute, PcBs};
 use super::subentities::cc_bs::CcBsSubentity;
+pub use super::subentities::sds_bs::EmergencySessions;
 use super::subentities::sds_bs::{SdsBsSubentity, SdsPendingAction};
 use super::subentities::ss_bs::SsBsSubentity;
 
@@ -55,6 +56,10 @@ impl CmceBs {
 
     pub fn set_dashboard_control(&mut self, endpoint: ControlEndpoint) {
         self.dashboard_control = Some(endpoint);
+    }
+
+    pub fn share_emergency_sessions(&mut self, sessions: std::sync::Arc<EmergencySessions>) {
+        self.sds.share_emergency_sessions(sessions);
     }
 
     pub fn set_wx_cmd_sender(&mut self, tx: crossbeam_channel::Sender<ControlCommand>) {

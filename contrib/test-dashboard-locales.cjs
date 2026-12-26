@@ -10,9 +10,13 @@ const dashboard = source.split('pub const DASHBOARD_HTML: &str = r#"')[1].split(
 const login = source.split('pub const LOGIN_HTML: &str = r##"')[1].split('"##;')[0];
 const dictionary = dashboard.slice(dashboard.indexOf('const LANGS={'), dashboard.indexOf('// Fill gaps from English'));
 const langs = vm.runInNewContext(dictionary + ';LANGS');
+const translate = dashboard.slice(dashboard.indexOf('function t(k,v)'), dashboard.indexOf('function applyLang()'));
+const pt = vm.runInNewContext(translate + ';t', {LANGS: langs, currentLang: 'pt'});
+assert.equal(pt('txs_range', {m: 0.05}), 'I e Q têm de ser números entre -0.05 e 0.05.');
+assert.equal(pt('invalid_list_value', {field:'SDS', value:'$&'}), 'Valor inválido em SDS ($&).');
 const placeholders = value => [...value.matchAll(/\{\w+\}/g)].map(match => match[0]).sort();
 
-for (const language of ['pt', 'fr']) {
+for (const language of ['pt', 'fr', 'de']) {
   assert.deepEqual(Object.keys(langs[language]).sort(), Object.keys(langs.en).sort(), `${language}: dictionary coverage`);
   for (const [key, english] of Object.entries(langs.en)) {
     const value = langs[language][key];
@@ -29,8 +33,20 @@ for (const language of ['pt', 'fr']) {
 for (const match of dashboard.matchAll(/data-i18n(?:-tab|-section|-placeholder|-title|-aria-label)?="([^"]+)"/g)) {
   assert.ok(langs.en[match[1]], `Missing UI key: ${match[1]}`);
 }
-for (const match of dashboard.matchAll(/\bt\(['"]([^'"]+)['"]/g)) {
-  assert.ok(langs.en[match[1]], `Missing dynamic key: ${match[1]}`);
+const dynamicKeys = {
+  secp_phase_: 'not_authenticated challenge awaiting_r2 awaiting_result_ack awaiting_registration_ack active failed timeout',
+  secp_cck_: 'registration_sent registration_unconfirmed not_sent sent accepted rejected unconfirmed',
+  roam_types_: '0 1 2 3',
+  roam_svc_: 'registration deregistration system_wide_services voice_service circuit_mode_data_service sndcp_service aie_service advanced_link priority_cell no_minimum_mode migration',
+};
+for (const match of dashboard.matchAll(/\bt\(['"]([^'"]+)['"]\s*(\+)?/g)) {
+  const [, key, concatenated] = match;
+  if (concatenated) {
+    assert.ok(dynamicKeys[key], 'Unknown dynamic translation prefix: ' + key);
+    for (const suffix of dynamicKeys[key].split(' ')) assert.ok(langs.en[key + suffix], 'Missing dynamic key: ' + key + suffix);
+  } else {
+    assert.ok(langs.en[key], 'Missing key: ' + key);
+  }
 }
 
 // Parse all embedded scripts, including the login page, without executing APIs.
@@ -43,7 +59,7 @@ assert.ok(dashboard.includes("s.enabled==='enabled'"));
 const languageFunction = dashboard.slice(dashboard.indexOf('function dashboardLanguage('), dashboard.indexOf('let currentLang='));
 const context = vm.createContext({});
 vm.runInContext(dictionary + languageFunction, context);
-for (const [input, expected] of [['pt-PT', 'pt'], ['pt', 'pt'], ['fr-FR', 'fr'], ['fr-CA', 'fr'], ['FR', 'fr'], ['es', 'es'], ['unsupported', 'es']]) {
+for (const [input, expected] of [['pt-PT', 'pt'], ['pt', 'pt'], ['fr-FR', 'fr'], ['fr-CA', 'fr'], ['FR', 'fr'], ['es', 'es'], ['unsupported', 'en']]) {
   context.input = input;
   assert.equal(vm.runInContext('dashboardLanguage(input)', context), expected);
 }
@@ -109,7 +125,7 @@ const saved = new Map();
 const menuContext = vm.createContext({
   document: menuDocument, currentLang: 'pt', applyLang() {},
   localStorage: {setItem: (key, value) => saved.set(key, value)},
-  dashboardLanguage: value => Object.hasOwn(langs, value) ? value : 'es',
+  dashboardLanguage: value => Object.hasOwn(langs, value) ? value : 'en',
   t: key => langs[menuContext.currentLang][key] || langs.en[key],
   closeReadPop() {}, closePowerPop() {}, closePrefsPop() {}, syncPrefsMenuUi() {}
 });
@@ -257,6 +273,7 @@ function makeProfileSelect(id, selection) {
 const homeBrew = makeProfileSelect('home-brew-profile', 'Core Lisbon');
 const configBrew = makeProfileSelect('vc-brew-profile', '__lst_dispatch__');
 const profileOptions = [...homeBrew.options, ...configBrew.options];
+for (const id of ['fleet-cmd-modal', 'fleet-badge', 'fleet-badge-label', 'maint-banner']) element(id);
 const apiCalls = [];
 const refreshWarnings = [];
 const forbiddenRequest = name => (...args) => { apiCalls.push([name, ...args]); throw new Error(`Unexpected language refresh request: ${name}`); };
@@ -285,7 +302,7 @@ const refreshGlobals = {
   fetch: forbiddenRequest('fetch'), console: {...console, warn: (...args) => refreshWarnings.push(args)},
   PAGE_TITLES: pageTitles,
   state: {ms: {}, calls: {}, emergencies: {}, brewOnline: false, brewVer: 1, cellSec: null},
-  serviceStandby: false, dashLinkState: 'online', dcState: {}, tsCarrierInfo: {}, tsCells: [], rfCellsCache: null,
+  roamData: null, fleetState: {offered:true, enabled:true, connected:false}, serviceStandby: false, dashLinkState: 'online', dcState: {}, tsCarrierInfo: {}, tsCells: [], rfCellsCache: null,
   BTS_TOWER_ICON: '<svg></svg>', BTS_CLOCK_ICON: '<svg></svg>',
   setText(id, text) { const el = refreshDocument.getElementById(id); if (el) el.textContent = text; },
   escHtml: text => String(text).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])),
@@ -306,7 +323,7 @@ const refreshGlobals = {
 for (const name of ['renderStations', 'renderCalls', 'renderLastHeard', 'renderEmergencyBanner', 'renderDgnaPage', 'renderSdsLog', 'renderDapnetLog', 'renderGeoalarmEvents', 'renderRemoteIssis', 'renderRemoteCmds', 'renderTgChips', 'lstRenderRoster', 'lstRenderScan', 'lstRenderActivity', 'lstRenderSdsInbox', 'updateTsBlocksCarrier', 'updateWhitelistBanner', 'renderWhitelist', 'applyServiceStateUi', 'updateHwRfUi', 'installCfgHelp', 'setDcSub', 'tsEnsureCarrierInfo', 'renderTsGridCarrier', 'renderRfCells', 'updateSysHero', 'syncLanguageMenuUi', 'applyTableStackLabels', 'renderHealthIntegrations', 'updateRfStatusBanner']) refreshGlobals[name] = noop;
 for (const name of ['loadConfig', 'loadVisualConfig', 'loadBtsInfo', 'loadBtsInfoLegacy', 'loadCells', 'loadDualCarrier', 'refreshProfileSelects', 'networkLoadStatus', 'networkLoadEthernetSaved', 'wifiLoadSaved', 'wifiLoadStatus', 'wifiScan', 'loadSystemInfo']) refreshGlobals[name] = forbiddenRequest(name);
 const refreshContext = vm.createContext(refreshGlobals);
-for (const name of ['t', 'dashboardLanguage', 'renderBtsInfo', 'renderCells', 'renderRemoteCmds', 'refreshRemoteCommandTranslations', 'refreshProfileSelectTranslations', 'networkKindLabel', 'networkLocalizeState', 'networkLocalizeConn', 'renderNetworkError', 'networkRenderLinks', 'networkRenderEthernetSaved', 'wifiRenderStatus', 'wifiRenderSaved', 'wifiRenderScan', 'wifiSignalBars', 'setDashLinkState', 'setBrewStatus', 'setCellSecurity', 'updateSysBtsPanel', 'syncTopbarChips', 'syncPowerMenuUi', 'syncThemeMenuUi', 'syncPrefsMenuUi', 'renderSystemInfo', 'renderSecurityLabels', 'renderSetupStatus', 'paintRfPill', 'renderDeviceList', 'renderAsteriskStatus', 'setIntegrationHero', 'renderDetectedTelegramChats', 'tgEsc', 'refreshCachedPanelTranslations', 'refreshOtaTranslations', 'applyLang', 'setLang']) vm.runInContext(dashboardFunction(name), refreshContext);
+for (const name of ['t', 'dashboardLanguage', 'renderBtsInfo', 'fleetIssue', 'renderFleetBadge', 'renderMaintBanner', 'cellNetLabel', 'cellSdrLabel', 'renderCells', 'renderRemoteCmds', 'refreshRemoteCommandTranslations', 'refreshProfileSelectTranslations', 'networkKindLabel', 'networkLocalizeState', 'networkLocalizeConn', 'renderNetworkError', 'networkRenderLinks', 'networkRenderEthernetSaved', 'wifiRenderStatus', 'wifiRenderSaved', 'wifiRenderScan', 'wifiSignalBars', 'setDashLinkState', 'setBrewStatus', 'setCellSecurity', 'updateSysBtsPanel', 'syncTopbarChips', 'syncPowerMenuUi', 'syncThemeMenuUi', 'syncPrefsMenuUi', 'renderSystemInfo', 'renderSecurityLabels', 'renderSetupStatus', 'paintRfPill', 'renderDeviceList', 'renderAsteriskStatus', 'setIntegrationHero', 'renderDetectedTelegramChats', 'tgEsc', 'refreshCachedPanelTranslations', 'refreshOtaTranslations', 'applyLang', 'setLang']) vm.runInContext(dashboardFunction(name), refreshContext);
 refreshContext.setIntegrationHero('dap', true, true, langs.en.online, '', 'online');
 refreshContext.setIntegrationHero('geo', false, false, langs.en.ui_disabled, '', 'ui_disabled');
 
@@ -323,9 +340,12 @@ for (const language of ['en', 'pt', 'fr']) {
     }
     for (const attribute of ['placeholder', 'title', 'aria-label']) {
       const key = el.getAttribute('data-i18n-' + attribute);
-      // The power trigger's current-state hint deliberately supersedes its
-      // static accessible name in syncPowerMenuUi.
-      if (key) assert.equal(el.getAttribute(attribute), tr[el.id === 'power-menu-btn' ? 'top_power_menu_hint' : key], `${language}: translated ${attribute}`);
+      // Current-state hints supersede the static labels on these controls.
+      if (!key) continue;
+      const expected = el.id === 'fleet-badge' && attribute === 'title'
+        ? tr.fleet_key + ' · ' + tr.offline + '\n' + tr.fleet_not_connected
+        : tr[el.id === 'power-menu-btn' ? 'top_power_menu_hint' : key];
+      assert.equal(el.getAttribute(attribute), expected, `${language}: translated ${attribute}`);
     }
   }
   assert.equal(element('bts-access-sub').textContent, tr.bts_wl_open, `${language}: cached BTS access`);
@@ -347,6 +367,7 @@ for (const language of ['en', 'pt', 'fr']) {
   assert.equal(element('power-opt-suspend-label').textContent, tr.svc_suspend, `${language}: power submenu`);
   assert.equal(element('theme-btn').attributes['aria-label'], tr.prefs_theme + ': ' + tr.ui_light, `${language}: appearance submenu`);
   assert.equal(element('theme-current').textContent, tr.ui_light, `${language}: selected theme label`);
+  assert.equal(element('fleet-badge-label').textContent, tr.offline, language + ': Fleet Control status');
   assert.equal(element('cells-link').textContent, tr.cells_single, `${language}: cached cell summary`);
   assert.ok(element('cells-list').innerHTML.includes(tr.cells_radios.replace('{n}', '3')), `${language}: cached cell radio count`);
   assert.equal(draft.value, 'unsaved station settings');
@@ -387,13 +408,13 @@ const networkErrors = [
   [refreshContext.wifiState, 'scanError', 'wifi-scan-list']
 ];
 for (const [cache, field] of networkErrors) cache[field] = 'Device <unavailable>';
-for (const language of ['pt', 'fr']) {
+for (const language of ['pt', 'fr', 'de']) {
   refreshContext.setLang(language);
   for (const [, , id] of networkErrors) assert.ok(element(id).innerHTML.includes('Device &lt;unavailable&gt;'), `${language}: preserve and escape ${id} failure`);
 }
 for (const [cache, field] of networkErrors) cache[field] = null;
 refreshContext.wifiState.scanLoading = true;
-for (const language of ['pt', 'fr']) {
+for (const language of ['pt', 'fr', 'de']) {
   refreshContext.setLang(language);
   assert.ok(element('wifi-scan-list').innerHTML.includes(langs[language].wifi_scanning), `${language}: in-progress scan stays in progress`);
 }
@@ -402,7 +423,7 @@ refreshContext.dashLinkState = 'reconnecting';
 refreshContext.btsInfoCache.whitelist_restricted = true;
 refreshContext.btsInfoCache.whitelist_count = 3;
 refreshContext.btsInfoCache.neighbor_count = 0;
-for (const language of ['pt', 'fr']) {
+for (const language of ['pt', 'fr', 'de']) {
   refreshContext.setLang(language);
   assert.equal(element('connText').textContent, langs[language].reconnecting, `${language}: reconnecting stays reconnecting`);
   assert.equal(element('bts-access').textContent, langs[language].ui_restricted, `${language}: restricted registration stays restricted`);

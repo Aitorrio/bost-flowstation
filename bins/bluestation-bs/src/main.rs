@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-use tetra_entities::live_link::LiveLink;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_entities::net_control::channel::build_all_control_links;
 use tetra_entities::net_control::{
     CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT, CONTROL_PROTOCOL_VERSION, CommandDispatcher, ControlWorker,
 };
 
-use tetra_config::bluestation::{SharedConfig, StackConfig, parsing};
+use tetra_config::bluestation::{AutoLink, SharedConfig, StackConfig, parsing};
+use tetra_entities::auto_link::{self, LinkTarget};
 use tetra_core::{CellId, TdmaTime, debug};
 use tetra_entities::{MessageRouter, TetraEntityTrait};
 #[cfg(feature = "asterisk")]
@@ -27,14 +27,14 @@ use tetra_entities::net_site::{CellLink, LocalNetwork, SharedDirectory, SitePort
 use tetra_entities::net_site::SiteRelay;
 use tetra_entities::net_snom::{snom_notify_channel, spawn_snom_notify_worker};
 use tetra_entities::net_telegram::{TelegramAlertSink, TelegramAlerter, telegram_alert_channel};
-use tetra_entities::net_telemetry::worker::TelemetryWorker;
+use tetra_entities::net_telemetry::worker::{TelemetryOptions, TelemetryWorker};
 use tetra_entities::net_telemetry::{
     TELEMETRY_HEARTBEAT_INTERVAL, TELEMETRY_HEARTBEAT_TIMEOUT, TELEMETRY_PROTOCOL_VERSION, TelemetrySink, TelemetrySource,
     telemetry_channel,
 };
 use tetra_entities::network::transports::websocket::{WebSocketTransport, WebSocketTransportConfig};
 use tetra_entities::{
-    cmce::cmce_bs::CmceBs,
+    cmce::cmce_bs::{CmceBs, EmergencySessions},
     llc::llc_bs_ms::Llc,
     lmac::lmac_bs::LmacBs,
     mle::mle_bs::MleBs,
@@ -134,47 +134,42 @@ fn ca_certs_or_none(link: &str, path: &str) -> Vec<rustls::pki_types::Certificat
     }
 }
 
-/// Transport settings for a `[telemetry]` / `[control]` link, `None` when the section is absent.
-fn link_transport(link: &str, section: Option<(&str, u16, bool, Option<(String, String)>, Option<&str>)>, protocol: &str, heartbeat: (Duration, Duration)) -> Option<WebSocketTransport> {
-    let (host, port, use_tls, credentials, ca_cert) = section?;
-    Some(WebSocketTransport::new(WebSocketTransportConfig {
-        host: host.to_string(),
-        port,
-        use_tls,
+/// Transport for a `[telemetry]` / `[control]` link to `target` (see [`auto_link::target`]):
+/// the receiver from the configuration, or in automatic mode the address the Brew server gave.
+fn link_transport(link: &str, target: LinkTarget, protocol: &str, heartbeat: (Duration, Duration)) -> WebSocketTransport {
+    WebSocketTransport::new(WebSocketTransportConfig {
+        host: target.host,
+        port: target.port,
+        use_tls: target.use_tls,
         digest_auth_credentials: None,
-        basic_auth_credentials: credentials,
+        basic_auth_credentials: target.credentials,
         endpoint_path: "/".to_string(),
         subprotocol: Some(protocol.to_string()),
         user_agent: format!("BlueStation/{}", tetra_core::STACK_VERSION),
         heartbeat_interval: heartbeat.0,
         heartbeat_timeout: heartbeat.1,
-        custom_root_certs: ca_cert.map(|path| ca_certs_or_none(link, path)),
-    }))
+        custom_root_certs: target.ca_cert.as_deref().map(|path| ca_certs_or_none(link, path)),
+    })
 }
 
-fn telemetry_transport(c: &StackConfig) -> Option<WebSocketTransport> {
-    let t = c.telemetry.as_ref();
-    let interval = if t.is_some_and(|telemetry| telemetry.report_link_latency) {
+fn telemetry_transport(c: &StackConfig, target: LinkTarget) -> Option<(WebSocketTransport, TelemetryOptions)> {
+    let t = c.telemetry.as_ref()?;
+    let interval = if t.report_link_latency {
         Duration::from_secs(2)
     } else {
         TELEMETRY_HEARTBEAT_INTERVAL
     };
-    link_transport(
-        "telemetry",
-        t.map(|t| (t.host.as_str(), t.port, t.use_tls, t.credentials.clone(), t.ca_cert.as_deref())),
-        TELEMETRY_PROTOCOL_VERSION,
-        (interval, TELEMETRY_HEARTBEAT_TIMEOUT),
-    )
+    let transport = link_transport("telemetry", target, TELEMETRY_PROTOCOL_VERSION, (interval, TELEMETRY_HEARTBEAT_TIMEOUT));
+    let options = TelemetryOptions {
+        report_link_latency: t.report_link_latency,
+        radio_state_snapshot: t.radio_state_snapshot,
+        report_system_resources: t.report_system_resources,
+    };
+    Some((transport, options))
 }
 
-fn control_transport(c: &StackConfig) -> Option<WebSocketTransport> {
-    let t = c.control.as_ref();
-    link_transport(
-        "control",
-        t.map(|t| (t.host.as_str(), t.port, t.use_tls, t.credentials.clone(), t.ca_cert.as_deref())),
-        CONTROL_PROTOCOL_VERSION,
-        (CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT),
-    )
+fn control_transport(_: &StackConfig, target: LinkTarget) -> Option<WebSocketTransport> {
+    Some(link_transport("control", target, CONTROL_PROTOCOL_VERSION, (CONTROL_HEARTBEAT_INTERVAL, CONTROL_HEARTBEAT_TIMEOUT)))
 }
 
 /// A transport that is never connected, for a link that is not configured yet (the worker idles
@@ -196,12 +191,13 @@ fn idle_transport() -> WebSocketTransport {
 }
 
 fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) -> thread::JoinHandle<()> {
-    let first = telemetry_transport(&cfg.config());
+    // Off, or automatic without an address from the Brew server (yet): no transport, the worker idles.
+    let (live, first) = auto_link::live_link(&cfg, AutoLink::Telemetry, telemetry_transport);
     let enabled = first.is_some();
-    let live = LiveLink::new(cfg.clone(), |c| tetra_config::bluestation::debug_with_secrets(&c.telemetry), Box::new(telemetry_transport));
     thread::spawn(move || {
-        let transport = first.unwrap_or_else(idle_transport);
+        let (transport, options) = first.unwrap_or_else(|| (idle_transport(), TelemetryOptions::default()));
         let mut worker = TelemetryWorker::new(telemetry_source, transport)
+            .with_options(options)
             .with_shared(cfg)
             .with_live(live, enabled);
         worker.run();
@@ -209,9 +205,8 @@ fn start_telemetry_worker(cfg: SharedConfig, telemetry_source: TelemetrySource) 
 }
 
 fn start_control_worker(cfg: SharedConfig, command_dispatchers: HashMap<TetraEntity, CommandDispatcher>) -> thread::JoinHandle<()> {
-    let first = control_transport(&cfg.config());
+    let (live, first) = auto_link::live_link(&cfg, AutoLink::Control, control_transport);
     let enabled = first.is_some();
-    let live = LiveLink::new(cfg.clone(), |c| tetra_config::bluestation::debug_with_secrets(&c.control), Box::new(control_transport));
     thread::spawn(move || {
         let transport = first.unwrap_or_else(idle_transport);
         let mut worker = ControlWorker::new(command_dispatchers, transport).with_shared(cfg).with_live(live, enabled);
@@ -363,14 +358,15 @@ fn spawn_cell(
     shared: Option<SharedSdrView>,
     link: Option<CellLink>,
     home: Option<NetworkHome>,
-    tsink: Option<&TelemetrySink>,
+    manager: &CellManager,
     running: Arc<AtomicBool>,
 ) -> Option<thread::JoinHandle<()>> {
-    let cell_sink = tsink.map(|s| s.for_cell(id.0));
+    let cell_sink = manager.tsink.as_ref().map(|s| s.for_cell(id.0));
+    let emergencies = manager.emergencies.clone();
     let spawned = thread::Builder::new().name(format!("{id}")).spawn(move || {
         tetra_entities::cell_context::set_current(id);
         let phy_sink = cell_sink.clone();
-        let mut router = build_cell_router(&cell_cfg, link, home, cell_sink);
+        let mut router = build_cell_router(&cell_cfg, link, home, cell_sink, emergencies);
         eprintln!(" -> {id}: opening SDR…");
         let attached = {
             let _sdr = SDR_OPEN_CLOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -420,16 +416,18 @@ struct CellManager {
     /// The primary network's site switch, to join or detach cells (linked cells only).
     site: Option<tetra_entities::net_site::SiteHandle>,
     tsink: Option<TelemetrySink>,
+    emergencies: Arc<EmergencySessions>,
     stopping: AtomicBool,
 }
 
 impl CellManager {
-    fn new(site: Option<tetra_entities::net_site::SiteHandle>, tsink: Option<TelemetrySink>) -> Self {
+    fn new(site: Option<tetra_entities::net_site::SiteHandle>, tsink: Option<TelemetrySink>, emergencies: Arc<EmergencySessions>) -> Self {
         Self {
             cells: Default::default(),
             retiring: Default::default(),
             site,
             tsink,
+            emergencies,
             stopping: AtomicBool::new(false),
         }
     }
@@ -445,7 +443,7 @@ impl CellManager {
         let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         for (id, cell_cfg) in cell_cfgs {
             let running = Arc::new(AtomicBool::new(true));
-            let handle = spawn_cell(id, cell_cfg, shared_sdrs.remove(&id), links.remove(&id), hosts.remove(&id), self.tsink.as_ref(), running.clone());
+            let handle = spawn_cell(id, cell_cfg, shared_sdrs.remove(&id), links.remove(&id), hosts.remove(&id), self, running.clone());
             if handle.is_some() {
                 cells.insert(id, RunningCell { running, handle });
             }
@@ -517,7 +515,7 @@ impl CellManager {
             let link = if cfg.config().is_site_linked() { self.site.as_ref().map(|h| h.add_cell(id, cfg.clone())) } else { None };
             tetra_entities::net_site::add_extra_cell(id, cfg.clone());
             let running = Arc::new(AtomicBool::new(true));
-            let handle = spawn_cell(id, cfg, views.remove(&id), link, None, self.tsink.as_ref(), running.clone());
+            let handle = spawn_cell(id, cfg, views.remove(&id), link, None, self, running.clone());
             cells.insert(id, RunningCell { running, handle });
         }
     }
@@ -574,7 +572,7 @@ fn network_entity(cfg: &SharedConfig, directory: Option<&SharedDirectory>, tsink
 /// restart recovery. `link` connects a linked cell to its network's site switch; `home` makes
 /// this cell host its network's switch and core link instead (a network the primary does not
 /// serve); `tsink` is the station's telemetry stream tagged for this cell.
-fn build_cell_router(cfg: &SharedConfig, link: Option<CellLink>, home: Option<NetworkHome>, tsink: Option<TelemetrySink>) -> MessageRouter {
+fn build_cell_router(cfg: &SharedConfig, link: Option<CellLink>, home: Option<NetworkHome>, tsink: Option<TelemetrySink>, emergencies: Arc<EmergencySessions>) -> MessageRouter {
     let mut router = MessageRouter::new(cfg.clone());
     router.register_entity(Box::new(LmacBs::new(cfg.clone())));
     router.register_entity(Box::new(UmacBs::new(cfg.clone(), tsink.clone())));
@@ -585,6 +583,7 @@ fn build_cell_router(cfg: &SharedConfig, link: Option<CellLink>, home: Option<Ne
     // CMCE gets its own command link so the WX/METAR responder can send its replies.
     let (c_d, mut c_e) = build_all_control_links();
     let mut cmce = CmceBs::new(cfg.clone(), tsink, c_e.remove(&TetraEntity::Cmce));
+    cmce.share_emergency_sessions(emergencies);
     if let Some(d) = c_d.get(&TetraEntity::Cmce) {
         cmce.set_wx_cmd_sender(d.clone_sender());
     }
@@ -642,6 +641,7 @@ fn build_bs_stack(
     config_path: &str,
     lst_handle: Option<LstDispatchHandle>,
     mut site: Option<SiteSetup>,
+    emergencies: Arc<EmergencySessions>,
 ) -> (
     MessageRouter,
     Option<TelemetrySource>,
@@ -727,6 +727,7 @@ fn build_bs_stack(
     let mut mm = MmBs::new(cfg.clone(), tsink.clone(), c_e.remove(&TetraEntity::Mm));
     let sndcp = Sndcp::new(cfg.clone());
     let mut cmce = CmceBs::new(cfg.clone(), tsink.clone(), c_e.remove(&TetraEntity::Cmce));
+    cmce.share_emergency_sessions(emergencies);
     // Wire the built-in WX/METAR service's reply channel: its background fetch threads
     // re-inject SendSds commands through the CMCE command dispatcher, same as the dashboard.
     if let Some(d) = c_d.get(&TetraEntity::Cmce) {
@@ -911,6 +912,10 @@ fn main() {
             primary_error,
         } => (config, Some((fallback_path, primary_error))),
     };
+    // A recovery file may predate the operator disabling automatic remote access.
+    if fallback_info.is_some() && stack_cfg.control.as_ref().is_some_and(|c| c.automatic) {
+        stack_cfg.control = None;
+    }
     // Multi-cell: every cell advertises its siblings as neighbours for reselection.
     stack_cfg.add_sibling_neighbours();
 
@@ -1036,8 +1041,9 @@ fn main() {
     }
 
     let site_handle = site.as_ref().map(|(ports, _, _)| ports.handle());
+    let emergencies = Arc::new(EmergencySessions::default());
     let (mut router, tsource, cdispatchers, dapnet_telemetry_sink) =
-        build_bs_stack(&mut cfg, &args.config, lst_handle.clone(), site);
+        build_bs_stack(&mut cfg, &args.config, lst_handle.clone(), site, emergencies.clone());
     // A station of one cell can gain or lose its core link at run time: the reload sends the Brew
     // entity to the router between two ticks.
     if cfg.config().extra_cells.is_empty() && cfg.config().disabled_cells.is_empty() && lst_handle.is_none() {
@@ -1345,10 +1351,15 @@ fn main() {
     // so a missing radio never blocks the setup wizard.
     // Cells that name the same SDR share one device; open each of those once, here.
     let mut shared_sdrs = open_shared_sdrs(&cfg, &extra_cell_cfgs, phy_tsink.clone(), cell_tsink.as_ref());
-    try_attach_phy(&mut router, &cfg, phy_tsink, shared_sdrs.remove(&CellId::PRIMARY));
+    if !try_attach_phy(&mut router, &cfg, phy_tsink, shared_sdrs.remove(&CellId::PRIMARY)) {
+        // Setup mode, or the SDR did not open: the dashboard and the network links stay up, and
+        // the loop keeps the timeslot rate by itself instead of spinning a CPU core.
+        router.pace_without_phy();
+        tracing::warn!("no radio on the primary cell: the stack runs without RF until the next start");
+    }
 
     // Multi-cell: one thread per additional cell; a live reload may add or remove cells.
-    let cell_manager = Arc::new(CellManager::new(site_handle, cell_tsink));
+    let cell_manager = Arc::new(CellManager::new(site_handle, cell_tsink, emergencies));
     let started = cell_manager.start_boot_cells(extra_cell_cfgs, shared_sdrs, cell_links, network_homes);
     if started > 0 {
         tracing::warn!("{started} additional cell(s) started — calls and SDS are routed across cells through the site switch");

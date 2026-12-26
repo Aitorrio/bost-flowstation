@@ -1,5 +1,5 @@
 use soapysdr;
-use tetra_config::bluestation::{SharedConfig, StackMode, sec_phy_soapy::CfgSoapySdr};
+use tetra_config::bluestation::{SharedConfig, StackConfig, StackMode, sec_phy_soapy::CfgSoapySdr};
 
 use tetra_pdus::phy::traits::rxtx_dev::RxTxDevError;
 
@@ -9,7 +9,6 @@ use super::soapy_settings::{SdrSettings, SupportedDevice};
 use super::soapy_time::{ticks_to_time_ns, time_ns_to_ticks};
 
 type StreamType = ComplexSample;
-const SOAPY_FREQ_OFFSET: f64 = 20000.0;
 
 pub struct RxResult {
     /// Number of samples read
@@ -34,6 +33,7 @@ pub struct SoapyIo {
     /// current hardware time. This is used in case get_hardware_time
     /// is unacceptably slow or not supported.
     use_get_hardware_time: bool,
+    prime_tx_before_rx: bool,
 
     /// Number of recoverable RX stream errors (overflow / timeout) since start,
     /// and the next time we are allowed to warn about them. These are an everyday
@@ -62,13 +62,6 @@ const RX_OVERFLOW_RETRIES: u32 = 4;
 /// Minimum interval between warnings about recoverable RX errors.
 const RX_RECOVERABLE_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Lowest sample rate we accept from the device readback. The DSP derives its
-/// FCFB size from it (fft_size = fs/500) and soapy_time divides by it, so a
-/// degenerate readback (0, or a driver that does not implement the getter)
-/// turns into a zero-size rustfft panic or a failed assert far from the cause.
-/// A single 25 kHz TETRA carrier cannot live below this anyway.
-const MIN_SAMPLE_RATE: f64 = 100e3;
-
 /// Overflow and timeout mean "samples were lost" or "nothing arrived in time",
 /// not "the device is gone": the caller can resync and carry on with the next tick.
 /// Anything else (corruption, stream error, an unplugged radio) is a real failure.
@@ -80,12 +73,8 @@ fn is_recoverable_rx_error(code: soapysdr::ErrorCode) -> bool {
 /// still know which direction it came from, instead of letting it blow up
 /// downstream in the FFT planner or a timing assert.
 fn check_sample_rate(direction: &str, fs: f64) -> Result<(), soapysdr::Error> {
-    if !fs.is_finite() || fs < MIN_SAMPLE_RATE {
-        let message = format!(
-            "SDR reported an unusable {direction} sample rate of {fs} Hz (minimum {MIN_SAMPLE_RATE} Hz). \
-             The driver may not support the configured rate or may not implement the rate readback; \
-             set an explicit sample rate the hardware supports in [phy_io.soapysdr]."
-        );
+    if let Err(reason) = StackConfig::soapy_fft_size(fs) {
+        let message = format!("SDR reported an unusable {direction} sample rate of {fs} Hz: {reason}");
         tracing::error!("{}", message);
         return Err(soapysdr::Error {
             code: soapysdr::ErrorCode::Other,
@@ -93,6 +82,18 @@ fn check_sample_rate(direction: &str, fs: f64) -> Result<(), soapysdr::Error> {
         });
     }
     Ok(())
+}
+
+#[test]
+fn driver_readback_must_support_quarter_overlap() {
+    for direction in ["RX", "TX"] {
+        for rate in [512_000.0, 600_000.0, 1_000_000.0] {
+            assert!(check_sample_rate(direction, rate).is_ok());
+        }
+        for rate in [0.0, f64::NAN, f64::INFINITY, 601_000.0] {
+            assert!(check_sample_rate(direction, rate).is_err());
+        }
+    }
 }
 
 /// It is annoying to repeat error handling so do that in a macro.
@@ -115,8 +116,8 @@ fn tuning(soapy_cfg: &CfgSoapySdr, mode: StackMode) -> (Option<f64>, Option<f64>
     let (rx_center_corrected, _) = soapy_cfg.effective_rx_center_freq_corrected();
     let (tx_center_corrected, _) = soapy_cfg.effective_tx_center_freq_corrected();
     match mode {
-        StackMode::Bs => (Some(rx_center_corrected - SOAPY_FREQ_OFFSET), Some(tx_center_corrected)),
-        StackMode::Ms => (Some(rx_center_corrected - SOAPY_FREQ_OFFSET), Some(ul_corrected)),
+        StackMode::Bs => (Some(rx_center_corrected - StackConfig::SOAPY_RX_OFFSET_HZ), Some(tx_center_corrected)),
+        StackMode::Ms => (Some(rx_center_corrected - StackConfig::SOAPY_RX_OFFSET_HZ), Some(ul_corrected)),
         StackMode::Mon => {
             unimplemented!("Monitor mode not implemented yet");
         }
@@ -274,6 +275,7 @@ impl SoapyIo {
             rx_next_count: 0,
             prev_time_ns: -1,
             use_get_hardware_time: sdr_settings.use_get_hardware_time,
+            prime_tx_before_rx: sdr_settings.prime_tx_before_rx,
             rx_recoverable_errors: 0,
             rx_recoverable_next_log: std::time::Instant::now(),
             dev,
@@ -396,6 +398,14 @@ impl SoapyIo {
                     1000000,
                 )
                 .map_err(|_| RxTxDevError::RxReadError)
+            } else if self.prime_tx_before_rx {
+                // The time base is derived from RX timestamps, but a timestamped-stream
+                // gadget (Pluto in direct mode) only emits RX while TX is active, so RX
+                // never yields the first timestamp until we transmit. Prime the TX stream
+                // with untimestamped writes to break that deadlock; once an RX timestamp
+                // sets initial_time, the branch above resumes timestamped TX.
+                tx.write_all(&[buffer], None, false, 1000000)
+                    .map_err(|_| RxTxDevError::RxReadError)
             } else {
                 // initial_time is not available, so TX is not possible yet
                 Err(RxTxDevError::RxReadError)
@@ -438,9 +448,9 @@ impl SoapyIo {
     }
 
     pub fn tx_possible(&self) -> bool {
-        // initial_time is obtained from the first RX read (that includes a timestamp),
-        // so prevent TX before it is available.
-        self.tx_enabled() && self.initial_time.is_some()
+        // Direct Pluto streams RX only while TX is active. SoapyRemote also
+        // derives time from RX but that alone does not permit untimed writes.
+        self.tx_enabled() && (self.initial_time.is_some() || self.prime_tx_before_rx)
     }
 
     pub fn rx_sample_rate(&self) -> f64 {

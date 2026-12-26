@@ -104,6 +104,7 @@ pub fn default_cell_info(freq_info: FreqInfo) -> CfgCellInfo {
         home_mode_display: None,
         cell_reselect: Default::default(),
         sds_broadcast: None,
+        wap_page: Default::default(),
         wap_ip: None,
         neighbor_cells_ca: Vec::new(),
         hangtime_secs: 5,

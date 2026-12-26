@@ -173,14 +173,16 @@ pub fn valid_live_source(repo: &str, branch: &str) -> bool {
     ok_repo && ok_branch
 }
 
-/// Number of calls in progress on this station (dashboard view).
+/// Active call legs across all cells. Also honour an earlier dashboard
+/// notification until CMCE publishes its next tick.
 pub fn active_calls() -> usize {
+    let calls = crate::cmce::subentities::cc_bs::station_call_count();
     REGISTERED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|r| r.dashboard.read().map(|s| s.calls.len()).unwrap_or(0))
-        .unwrap_or(0)
+        .and_then(|r| r.dashboard.read().ok().map(|s| s.calls.len()))
+        .map_or(calls, |shown| calls.max(shown))
 }
 
 /// Start the OTA like the dashboard's Update button. `during_call`: start even while a call is
@@ -427,7 +429,11 @@ mod tests {
         std::fs::write(
             &script,
             "echo \"==> Updating $BOST_SRC → origin/$BOST_BRANCH\"\necho \"repo=$BOST_REPO\"\n\
-             echo \"nice=$(awk '{print $19}' /proc/$$/stat) $(chrt -p $$ 2>/dev/null | head -1)\"\n\
+             if test -r /proc/$$/stat; then\n\
+               echo \"nice=$(awk '{print $19}' /proc/$$/stat) $(chrt -p $$ 2>/dev/null | head -1)\"\n\
+             else\n\
+               echo \"nice=$(ps -o nice= -p $$ | tr -d ' ')\"\n\
+             fi\n\
              read -t 1 x && echo \"stdin=$x\"\n\
              echo '==> Building bluestation-bs (release)'\nsleep 0.3\necho '   Compiling a v1' >&2\necho '   Compiling b v1' >&2\necho '==> Installed /usr/local/bin/bluestation-bs'\n",
         )

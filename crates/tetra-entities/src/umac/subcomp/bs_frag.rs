@@ -1,6 +1,6 @@
 use std::cmp::min;
 
-use tetra_core::{BitBuffer, SsiType, TxReporter};
+use tetra_core::{BitBuffer, SsiType, TetraAddress, TxReporter};
 
 use tetra_pdus::umac::fields::channel_allocation::ChanAllocElement;
 use tetra_pdus::umac::pdus::{mac_end_dl::MacEndDl, mac_frag_dl::MacFragDl, mac_resource::MacResource};
@@ -30,6 +30,8 @@ pub struct BsFragger {
     is_fully_transmitted: bool,
     sdu: BitBuffer,
     tx_reporter: Option<TxReporter>,
+    /// The MS that the PDU allocates a channel to.
+    allocates_channel_to: Option<u32>,
     /// The PDU is to be sent encrypted (its MAC-RESOURCE carried a non-zero encryption mode).
     encrypted: bool,
     discarded: bool,
@@ -57,6 +59,10 @@ impl BsFragger {
         // We set the length field now. If we do fragmentation, we'll set it to -1 later.
         // resource.update_len_and_fill_ind(sdu.get_len());
         let encrypted = resource.encryption_mode != 0;
+        let allocates_channel_to = resource
+            .addr
+            .filter(|a| resource.chan_alloc_element.is_some() && a.ssi_type != SsiType::Gssi)
+            .map(|a| a.ssi);
         BsFragger {
             resource,
             end_chan_alloc: None,
@@ -64,6 +70,7 @@ impl BsFragger {
             is_fully_transmitted: false,
             sdu,
             tx_reporter,
+            allocates_channel_to,
             encrypted,
             discarded: false,
             dck: None,
@@ -72,6 +79,16 @@ impl BsFragger {
 
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
+    }
+
+    pub fn addr(&self) -> Option<TetraAddress> {
+        self.resource.addr
+    }
+
+    /// The MS that the PDU allocates a channel to, if it is addressed individually and carries a
+    /// channel allocation.
+    pub fn allocates_channel_to(&self) -> Option<u32> {
+        self.allocates_channel_to
     }
 
     /// Writes MAC-RESOURCE to dest_buf, starting fragmentation if needed.
@@ -101,7 +118,8 @@ impl BsFragger {
         let num_fill_bits = fillbits::addition::compute_required(hdr_len_bits + sdu_len_bits, slot_cap_bits);
 
         let total_len_bits = hdr_len_bits + sdu_len_bits + num_fill_bits;
-        let total_len_bytes = total_len_bits / 8;
+        // Rounded up: at the end of the block the last octet is cut off (clause 23.4.2.3, note 5)
+        let total_len_bytes = total_len_bits.div_ceil(8);
 
         // Check if we can fit all in a single MAC-RESOURCE
         if total_len_bits <= slot_cap_bits {
@@ -531,6 +549,20 @@ mod tests {
 
         assert!(done, "Should be done in single chunk");
         tracing::info!("MAC block: {}", mac_block.dump_bin());
+    }
+
+    /// Clause 23.4.2.3 note 5: a PDU that ends in the last half octet of a block counts that octet in
+    /// full. With one octet less, the radio takes the end of the TM-SDU for something else.
+    #[test]
+    fn length_of_a_pdu_that_fills_the_block_is_rounded_up() {
+        let longest = SCH_F_CAP - get_default_resource().compute_header_len();
+        for (sdu_len, octets) in [(longest, 34), (longest - 1, 34), (longest - 3, 34), (longest - 4, 33)] {
+            let sdu = BitBuffer::from_bitstr(&"01".repeat(sdu_len)[..sdu_len]);
+            let mut mac_block = BitBuffer::new(SCH_F_CAP);
+            assert!(BsFragger::new(get_default_resource(), sdu, None).get_next_chunk(&mut mac_block));
+            mac_block.seek(0);
+            assert_eq!(MacResource::from_bitbuf(&mut mac_block).unwrap().length_ind, octets, "{sdu_len} bits");
+        }
     }
 
     #[test]

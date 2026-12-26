@@ -248,9 +248,9 @@ pub struct BrewEntity {
     /// Registered subscriber groups (ISSI -> set of GSSIs)
     subscriber_groups: HashMap<u32, HashSet<u32>>,
 
-    /// Whether the worker is connected
     /// Text messages of radios that wait for the server to come back.
     sds_backlog: super::sds_backlog::SdsBacklog,
+    /// Whether the worker is connected.
     connected: bool,
     /// After a real transport disconnect, the next Connected opens the soft-recovery window
     /// (resync Brew subscribers; selective LU only on demand). Must NOT be set by lazy version
@@ -326,18 +326,19 @@ impl BrewEntity {
 
         // Spawn worker thread with the provided transport
         let brew_config = config.config().as_ref().brew.clone().unwrap(); // Never fails
-        let worker_config = config.clone();
+        // Establish the live profile before spawning: a reload while the thread waits
+        // to start must be noticed before its first connection attempt.
+        let live = rebuild.map(|build| {
+            crate::live_link::LiveLink::new(
+                config.clone(),
+                |c| tetra_config::bluestation::debug_with_secrets(&c.brew),
+                Box::new(move |c| c.brew.as_ref().map(&build)),
+            )
+        });
+        let mut worker = BrewWorker::new(config.clone(), event_sender, command_receiver, transport);
         let handle = thread::Builder::new()
             .name("brew-worker".to_string())
             .spawn(move || {
-                let live = rebuild.map(|build| {
-                    crate::live_link::LiveLink::new(
-                        worker_config.clone(),
-                        |c| tetra_config::bluestation::debug_with_secrets(&c.brew),
-                        Box::new(move |c| c.brew.as_ref().map(&build)),
-                    )
-                });
-                let mut worker = BrewWorker::new(worker_config, event_sender, command_receiver, transport);
                 if let Some(live) = live {
                     worker = worker.with_live(live);
                 }
@@ -1961,6 +1962,7 @@ impl TetraEntityTrait for BrewEntity {
 
     fn set_config(&mut self, config: SharedConfig) {
         if let Some(brew) = config.config().brew.clone() {
+            self.sds_backlog.profile_changed(&self.brew_config, &brew);
             self.brew_config = brew;
         }
         self.config = config;
@@ -1972,6 +1974,7 @@ impl TetraEntityTrait for BrewEntity {
         if generation != self.config_generation {
             self.config_generation = generation;
             if let Some(brew) = self.config.config().brew.clone() {
+                self.sds_backlog.profile_changed(&self.brew_config, &brew);
                 self.brew_config = brew;
             }
         }

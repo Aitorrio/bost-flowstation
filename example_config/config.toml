@@ -424,6 +424,10 @@ voice_service = true
 # port                      = 9200        # UDP port the WAP request is sent to (default: 9200)
 # response_ttl              = 32          # IPv4 TTL on the downlink reply (default: 32)
 # max_request_payload_bytes = 1024        # cap on an inbound request, bytes (1–1024; default: 1024)
+# brew_page                 = false       # show the WAP pages of the Brew server, fetched with the login of [brew] (default: false)
+# custom_page               = false       # show the web page below instead of the station's status page (default: false)
+# custom_url                = "https://example.org/"  # the station loads it and passes on text and links (http or https)
+# open_web                  = false       # radios may open any web address of the internet that is typed in on the radio, and links of web pages lead on to other web sites (default: false)
 ###############################################################################
 
 ###############################################################################
@@ -821,6 +825,15 @@ voice_service = true
 # If you include it, both `host` and `port` are REQUIRED (no default) — an empty
 # [telemetry] header will fail to parse. Uncomment and fill in your collector.
 #
+# Or let the Brew server say where the collector is (the installer sets this on a new
+# station, the setup wizard's "Brew server" step and the Infrastructure page set it too):
+# the address comes with the Brew login and is used with the Brew login. Nothing is built
+# in, and nothing connects without a [brew] login over TLS and a server that names an
+# address for it.
+#
+# [telemetry]
+# automatic = true
+#
 # [telemetry]
 # host = "telemetry.example.com"     # collector hostname or IP (required)
 # port = 443                          # collector port (required)
@@ -851,6 +864,12 @@ voice_service = true
 # section to disable it (off by default).
 #
 # host and port are REQUIRED if the section is present.
+#
+# Or let the Brew server say where the control server is, as for [telemetry] above (set by
+# the installer on a new station; Fleet Control stays off until it is switched on):
+#
+# [command]
+# automatic = true
 #
 # [command]
 # host = "control.example.com"        # control server address (required when present)

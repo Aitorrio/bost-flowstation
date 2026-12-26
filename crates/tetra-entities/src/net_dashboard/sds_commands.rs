@@ -196,7 +196,7 @@ pub fn write_to_toml(config_path: &str, ov: &SdsCommandRuntimeOverride) -> std::
 
     let backup = format!("{config_path}.sds-cmd.bak");
     let _ = std::fs::copy(config_path, &backup);
-    std::fs::write(config_path, new_content)?;
+    super::server::atomic_write(config_path, &new_content)?;
     let _ = removed;
     Ok(())
 }

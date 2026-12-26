@@ -1,5 +1,29 @@
 # Optional native telemetry reports
 
+## Choosing a mode
+
+Open **Infrastructure → Telemetry**. Changes take effect when you save.
+
+- **Off** stops the telemetry connection and keeps saved manual settings.
+  An absent `[telemetry]` section also leaves the link off.
+- **Manual** uses the receiver and the credentials entered on the page.
+  Existing configurations with a host and port keep their previous behaviour.
+- **Automatic · Brew server** uses the receiver the primary Brew server names
+  at the station's Brew login (`link-announce`), with the Brew login. It needs
+  a Brew login over TLS with a user and a password; the address is always
+  `wss://`. The site name and the position are still entered here.
+
+No receiver is built into the station. In automatic mode (`automatic = true`
+in `[telemetry]`) the station connects only where its current Brew login was
+told to, and nowhere without that: a server that names no address leaves the
+link down ("choose Manual"), and a login that is not released, or refused by
+the named address with HTTP 401, is not tried again until the next Brew login.
+The manual values stay on file and are used again when Manual is selected.
+Selecting Off sets `enabled = false`. The control channel works the same way,
+see [`fleet-control.md`](fleet-control.md).
+
+## Manual receiver
+
 The existing `[telemetry]` link sends JSON events in WebSocket binary messages
 using `bluestation-telemetry-v2`. Enable each extension only if the receiver
 supports it. These options work independently and default to `false`.

@@ -180,7 +180,7 @@ pub fn write_whitelist_to_toml(config_path: &str, list: &[u32]) -> std::io::Resu
     // Back up then write.
     let backup = format!("{config_path}.whitelist.bak");
     let _ = std::fs::copy(config_path, &backup);
-    std::fs::write(config_path, new_content)
+    super::server::atomic_write(config_path, &new_content)
 }
 
 #[cfg(test)]

@@ -69,12 +69,14 @@ fn value_token(v: &str) -> &str {
 }
 
 /// Max `|secondary − main|` (carrier numbers) when LO is placed midway between the two carriers.
-/// Both must fit in the SDR passband: `|f1−f2| ≤ Fs` ⇒ Δcarriers ≤ Fs / 25 kHz.
+/// Leave room for the RX offset and both outer channel edges.
 pub fn max_carrier_delta(sample_rate_hz: f64) -> u16 {
+    use tetra_config::bluestation::StackConfig;
     if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
         return 1;
     }
-    let d = (sample_rate_hz / CARRIER_CHANNEL_HZ).floor() as i64;
+    let margin = StackConfig::SOAPY_RX_OFFSET_HZ + StackConfig::CARRIER_HALF_WIDTH_HZ;
+    let d = ((sample_rate_hz - 2.0 * margin) / CARRIER_CHANNEL_HZ).floor() as i64;
     d.clamp(1, 3998) as u16
 }
 
@@ -88,11 +90,11 @@ pub fn clamp_secondary_carrier(main: u16, want: u16, sample_rate_hz: f64) -> u16
     if lo >= hi {
         return if m < 3999 { (m + 1) as u16 } else { (m - 1) as u16 };
     }
-    let mut s = want as i32;
+    let mut s = (want as i32).clamp(lo, hi);
     if s == m {
-        s = if m + 1 <= hi { m + 1 } else { m - 1 };
+        s = if m < hi { m + 1 } else { m - 1 };
     }
-    s.clamp(lo, hi) as u16
+    s as u16
 }
 
 /// Produce a new TOML body with `dual_carrier_enabled` (and, when `secondary_carrier` is `Some`,
@@ -505,17 +507,21 @@ issi_whitelist = []
     }
 
     #[test]
-    fn max_delta_for_600k_is_24() {
-        assert_eq!(max_carrier_delta(600_000.0), 24);
+    fn max_delta_reserves_rx_offset_and_channel_edges() {
+        assert_eq!(max_carrier_delta(600_000.0), 21);
+        assert_eq!(max_carrier_delta(512_000.0), 17);
+        assert_eq!(max_carrier_delta(1_000_000.0), 37);
     }
 
     #[test]
     fn clamp_keeps_secondary_in_passband() {
         let main = 1536u16;
         assert_eq!(clamp_secondary_carrier(main, 1537, 600_000.0), 1537);
-        assert_eq!(clamp_secondary_carrier(main, 2000, 600_000.0), 1536 + 24);
-        assert_eq!(clamp_secondary_carrier(main, 1000, 600_000.0), 1536 - 24);
+        assert_eq!(clamp_secondary_carrier(main, 2000, 600_000.0), 1536 + 21);
+        assert_eq!(clamp_secondary_carrier(main, 1000, 600_000.0), 1536 - 21);
         assert_ne!(clamp_secondary_carrier(main, main, 600_000.0), main);
+        assert_eq!(clamp_secondary_carrier(3999, 4000, 600_000.0), 3998);
+        assert_eq!(clamp_secondary_carrier(0, 0, 600_000.0), 1);
     }
 
     #[test]

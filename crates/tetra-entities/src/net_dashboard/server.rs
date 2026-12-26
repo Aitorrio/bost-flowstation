@@ -2097,8 +2097,11 @@ fn run_installer(update: &SharedUpdateState, src_dir: &std::path::Path, script: 
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {
             cmd.pre_exec(|| {
-                let param = libc::sched_param { sched_priority: 0 };
-                libc::sched_setscheduler(0, libc::SCHED_OTHER, &param);
+                #[cfg(target_os = "linux")]
+                {
+                    let param = libc::sched_param { sched_priority: 0 };
+                    libc::sched_setscheduler(0, libc::SCHED_OTHER, &param);
+                }
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                 Ok(())
             });
@@ -4249,6 +4252,13 @@ fn handle_connection(
             }
             Err(e) => http_response(inner, 400, &e),
         }
+    } else if req_line.contains("GET /api/setup/brew") {
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        http_json_response(s, 200, &crate::net_dashboard::setup::brew_step_json(&config_path).to_string());
+    } else if req_line.contains("POST /api/setup/brew") {
+        let (inner, body_str) = read_post_body(stream);
+        serve_setup_brew(inner, &config_path, &shared_config, &body_str);
     } else if req_line.contains("POST /api/setup/language") {
         let (inner, body_str) = read_post_body(stream);
         let lang = serde_json::from_str::<serde_json::Value>(&body_str)
@@ -4367,20 +4377,14 @@ fn handle_connection(
                                 cell,
                                 brew
                             );
-                            // Sync live whitelist to the Cell being applied (missing = open).
-                            if let Ok(cell_json) =
-                                crate::net_dashboard::profiles::get_cell_profile(&config_path, cell)
-                            {
-                                let list = crate::net_dashboard::profiles::extract_issi_whitelist(
-                                    &cell_json,
-                                )
-                                .unwrap_or_default();
-                                let _ = apply_issi_whitelist_live(
-                                    &shared_config,
-                                    &config_path,
-                                    &list,
-                                    &cmd_tx,
-                                );
+                            // Report a partial profile change instead of claiming the running
+                            // station has adopted a whitelist that failed to persist.
+                            let Ok(cell_json) = crate::net_dashboard::profiles::get_cell_profile(&config_path, cell) else {
+                                return http_response(inner, 500, "Profile applied. Could not read its whitelist.");
+                            };
+                            let list = crate::net_dashboard::profiles::extract_issi_whitelist(&cell_json).unwrap_or_default();
+                            if let Err((status, _)) = apply_issi_whitelist_live(&shared_config, &config_path, &list, &cmd_tx) {
+                                return http_response(inner, status, "Profile applied. The running whitelist is unchanged.");
                             }
                             http_json_response(inner, 200, r#"{"ok":true}"#);
                         }
@@ -4586,6 +4590,31 @@ fn handle_connection(
             None => "{\"cells\":[]}".to_string(),
         };
         http_json_response(s, 200, &body);
+    } else if req_line.contains("POST /api/wap-page") {
+        let (inner, body_str) = read_post_body(stream);
+        match &shared_config {
+            Some(cfg) => match crate::net_dashboard::wap_page::save(cfg, &config_path, &body_str) {
+                Ok(()) => http_response(inner, 200, "OK"),
+                Err((status, error)) => http_response(inner, status, &error),
+            },
+            None => http_response(inner, 503, "the station is not running"),
+        }
+    } else if req_line.contains("POST /api/wap-enabled") {
+        let (inner, body_str) = read_post_body(stream);
+        match &shared_config {
+            Some(cfg) => match crate::net_dashboard::wap_page::switch(cfg, &config_path, &body_str) {
+                Ok(applied) => http_json_response(inner, 200, &serde_json::json!({"applied": applied}).to_string()),
+                Err((status, error)) => http_response(inner, status, &error),
+            },
+            None => http_response(inner, 503, "the station is not running"),
+        }
+    } else if req_line.contains("GET /api/packet-data") {
+        let mut s = stream;
+        drain_http_headers(&mut s);
+        match &shared_config {
+            Some(cfg) => http_json_response(s, 200, &crate::packet_data::status_json(cfg).to_string()),
+            None => http_response(s, 503, "the station is not running"),
+        }
     } else if req_line.contains("GET /api/roaming") {
         let mut s = stream;
         drain_http_headers(&mut s);
@@ -6360,13 +6389,20 @@ fn serve_bts_info(mut stream: PrefixedConn, shared_config: &Option<tetra_config:
     let _ = stream.write_all(body.as_bytes());
 }
 
-/// Write a config produced by the cells editor and restart to apply it.
-fn apply_cells_config(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, text: &str, what: String) {
+fn write_cells_config(config_path: &str, text: &str) -> std::io::Result<()> {
     let backup = format!("{config_path}.cells.bak");
     let _ = std::fs::copy(config_path, &backup);
-    if let Err(e) = atomic_write(config_path, text) {
+    atomic_write(config_path, text)
+}
+
+fn apply_cells_config(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, text: &str, what: String) {
+    if let Err(e) = write_cells_config(config_path, text) {
         return http_response(stream, 500, &format!("failed to write config: {e}"));
     }
+    activate_cells_config(stream, config_path, shared, what);
+}
+
+fn activate_cells_config(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, what: String) {
     // Live configuration: only what cannot change at run time restarts the station.
     if shared.is_some() {
         let result = reload_saved_config(config_path, shared);
@@ -6399,8 +6435,7 @@ fn serve_fleet_control(stream: PrefixedConn, config_path: &str, shared: Option<&
         Ok(s) => s,
         Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
     };
-    let brew_password = shared.and_then(|s| s.config().brew.as_ref().and_then(|b| b.password.as_ref().map(|p| p.val.clone())));
-    match apply(&original, &req, brew_password.as_deref()) {
+    match apply(&original, &req) {
         Ok(FleetChange::NeedCommand) => http_json_response(stream, 200, r#"{"ok":false,"need_command":true}"#),
         Ok(FleetChange::Write { text, enabled, restart }) => {
             if let Err(e) = atomic_write(config_path, &text) {
@@ -6422,6 +6457,24 @@ fn serve_fleet_control(stream: PrefixedConn, config_path: &str, shared: Option<&
     }
 }
 
+/// POST /api/setup/brew — the wizard's "Brew server" step (see `setup::station_brew_config`):
+/// writes the Brew login and the automatic telemetry and control links, applied live where
+/// possible, else the station restarts.
+fn serve_setup_brew(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
+    let req: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return http_response(stream, 400, &format!("invalid JSON: {e}")),
+    };
+    let original = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
+    };
+    match crate::net_dashboard::setup::station_brew_config(&original, &req) {
+        Ok(text) => apply_cells_config(stream, config_path, shared, &text, "Setup: Brew server saved".to_string()),
+        Err(e) => http_response(stream, 400, &e),
+    }
+}
+
 /// POST /api/roaming — see `roaming::apply_roaming`; writes the config and restarts.
 fn serve_roaming_save(stream: PrefixedConn, config_path: &str, shared: &Option<tetra_config::bluestation::SharedConfig>, body: &str) {
     let req: serde_json::Value = match serde_json::from_str(body) {
@@ -6432,10 +6485,29 @@ fn serve_roaming_save(stream: PrefixedConn, config_path: &str, shared: &Option<t
         Ok(s) => s,
         Err(e) => return http_response(stream, 500, &format!("cannot read config: {e}")),
     };
-    match crate::net_dashboard::roaming::apply_roaming(&original, &req) {
-        Ok(text) => apply_cells_config(stream, config_path, shared, &text, "Infrastructure settings saved".to_string()),
-        Err(e) => http_response(stream, 400, &e),
+    let text = match crate::net_dashboard::roaming::apply_roaming(&original, &req) {
+        Ok(text) => text,
+        Err(e) => return http_response(stream, 400, &e),
+    };
+    if let Err(e) = write_cells_config(config_path, &text) {
+        return http_response(stream, 500, &format!("failed to write config: {e}"));
     }
+    // A single, validated save covers both the command channel and consent.
+    // Let the old connection announce the revocation before the live reload
+    // disconnects it. Never revoke on a rejected or unwritable configuration.
+    if req["command"]["enabled"] == false && let Some(cfg) = shared {
+        let announce = {
+            let mut state = cfg.state_write();
+            let fleet = &mut state.fleet_control;
+            let announce = fleet.enabled && fleet.connected && fleet.offered;
+            fleet.enabled = false;
+            announce
+        };
+        if announce {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    }
+    activate_cells_config(stream, config_path, shared, "Infrastructure settings saved".to_string());
 }
 
 /// POST /api/presence-check/off — the notice after login: switches the presence check off on
@@ -6806,20 +6878,23 @@ fn serve_whitelist_get(mut stream: PrefixedConn, shared_config: &Option<tetra_co
     let _ = stream.write_all(body.as_bytes());
 }
 
-/// Apply ISSI whitelist at runtime (override + kick) and persist to live TOML.
-/// Returns Ok(()) even if TOML write fails after runtime apply (warns).
+/// Persist the whitelist before changing admission or disconnecting any terminals.
 fn apply_issi_whitelist_live(
     shared_config: &Option<tetra_config::bluestation::SharedConfig>,
     config_path: &str,
     list: &[u32],
     cmd_tx: &Arc<Mutex<Option<CmdSender>>>,
-) -> Result<(), String> {
+) -> Result<(), (u16, &'static str)> {
     use crate::net_dashboard::whitelist;
 
     let Some(cfg) = shared_config else {
-        return Err("Config not available".into());
+        return Err((503, "Config not available"));
     };
 
+    whitelist::write_whitelist_to_toml(config_path, list).map_err(|e| {
+        tracing::warn!("Dashboard: could not save whitelist: {e}");
+        (500, "Could not write the configuration. No changes applied.")
+    })?;
     {
         let mut state = cfg.state_write();
         state.issi_whitelist_override = Some(list.to_vec());
@@ -6841,13 +6916,6 @@ fn apply_issi_whitelist_live(
         }
     }
 
-    if let Err(e) = whitelist::write_whitelist_to_toml(config_path, list) {
-        tracing::warn!(
-            "Dashboard: whitelist applied at runtime but failed to persist to TOML: {}",
-            e
-        );
-        return Err(format!("runtime ok; TOML write failed: {e}"));
-    }
     Ok(())
 }
 
@@ -6878,14 +6946,7 @@ fn serve_whitelist_post(
             tracing::info!("Dashboard: ISSI whitelist updated ({} entries)", list.len());
             http_response(stream, 200, "OK");
         }
-        Err(e) if e.contains("TOML write failed") => {
-            http_response(
-                stream,
-                200,
-                "Applied at runtime; failed to write config file (check permissions)",
-            );
-        }
-        Err(e) => http_response(stream, 503, &e),
+        Err((status, error)) => http_response(stream, status, error),
     }
 }
 
@@ -6921,19 +6982,11 @@ fn serve_cell_whitelist_post(
         }
     };
 
-    let mut applied_live = false;
-    if is_active {
-        match apply_issi_whitelist_live(shared_config, config_path, &list, cmd_tx) {
-            Ok(()) => applied_live = true,
-            Err(e) if e.contains("TOML write failed") => applied_live = true,
-            Err(e) => {
-                tracing::warn!(
-                    "Dashboard: cell whitelist saved but live apply failed: {}",
-                    e
-                );
-            }
-        }
+    if is_active && let Err((status, error)) = apply_issi_whitelist_live(shared_config, config_path, &list, cmd_tx) {
+        tracing::warn!("Dashboard: cell whitelist saved but live apply failed: {error}");
+        return http_response(stream, status, "Cell profile saved. The running whitelist is unchanged.");
     }
+    let applied_live = is_active;
 
     tracing::info!(
         "Dashboard: Cell '{}' whitelist updated ({} entries, applied_live={})",
@@ -7350,20 +7403,18 @@ fn serve_wx_post(stream: PrefixedConn, shared_config: &Option<tetra_config::blue
         periodic_interval_secs: as_u64(&json, "periodic_interval_secs", cur.periodic_interval_secs),
     };
 
-    // 1) Apply at runtime — on every cell (each runs its own WX responder).
+    if let Err(e) = crate::net_dashboard::wx_service::write_wx_to_toml(config_path, &ov) {
+        tracing::warn!("Dashboard: could not save WX: {e}");
+        return http_response(stream, 500, "Could not write the configuration. No changes applied.");
+    }
+
+    // Apply at runtime — on every cell (each runs its own WX responder).
     {
         let mut state = cfg.state_write();
         state.wx_override = Some(ov.clone());
     }
     for (_, cell_cfg) in crate::net_site::extra_cells() {
         cell_cfg.state_write().wx_override = Some(ov.clone());
-    }
-
-    // 2) Persist to TOML.
-    if let Err(e) = crate::net_dashboard::wx_service::write_wx_to_toml(config_path, &ov) {
-        tracing::warn!("Dashboard: WX applied at runtime but failed to persist to TOML: {}", e);
-        http_response(stream, 200, "Applied at runtime; failed to write config file (check permissions)");
-        return;
     }
 
     tracing::info!(
@@ -7483,17 +7534,15 @@ fn serve_aprs_wx_post(
         }
     }
 
-    // 1) Apply at runtime — on every cell (each runs its own WX responder).
+    if let Err(e) = crate::net_dashboard::wx_service::write_aprs_wx_to_toml(config_path, &ov) {
+        tracing::warn!("Dashboard: could not save APRS WX: {e}");
+        return http_response(stream, 500, "Could not write the configuration. No changes applied.");
+    }
+
+    // Apply at runtime — on every cell (each runs its own WX responder).
     cfg.state_write().aprs_wx_override = Some(ov.clone());
     for (_, cell_cfg) in crate::net_site::extra_cells() {
         cell_cfg.state_write().aprs_wx_override = Some(ov.clone());
-    }
-
-    // 2) Persist to TOML.
-    if let Err(e) = crate::net_dashboard::wx_service::write_aprs_wx_to_toml(config_path, &ov) {
-        tracing::warn!("Dashboard: APRS WX applied at runtime but failed to persist to TOML: {}", e);
-        http_response(stream, 200, "Applied at runtime; failed to write config file (check permissions)");
-        return;
     }
 
     tracing::info!(
@@ -7540,7 +7589,6 @@ fn serve_sds_commands_post(
     body: &str,
 ) {
     use crate::net_dashboard::sds_commands;
-    use tetra_config::bluestation::SdsCommandRuntimeOverride;
 
     let ov = match sds_commands::parse_body(body) {
         Ok(o) => o,
@@ -7555,27 +7603,12 @@ fn serve_sds_commands_post(
         return;
     };
 
-    {
-        let mut state = cfg.state_write();
-        state.sds_command_override = Some(SdsCommandRuntimeOverride {
-            enabled: ov.enabled,
-            authorized_issis: ov.authorized_issis.clone(),
-            commands: ov.commands.clone(),
-        });
+    if let Err(e) = sds_commands::write_to_toml(config_path, &ov) {
+        tracing::warn!("Dashboard: could not save SDS commands: {e}");
+        return http_response(stream, 500, "Could not write the configuration. No changes applied.");
     }
 
-    if let Err(e) = sds_commands::write_to_toml(config_path, &ov) {
-        tracing::warn!(
-            "Dashboard: SDS commands applied at runtime but failed to persist to TOML: {}",
-            e
-        );
-        http_response(
-            stream,
-            200,
-            "Applied at runtime; failed to write config file (check permissions)",
-        );
-        return;
-    }
+    cfg.state_write().sds_command_override = Some(ov.clone());
 
     tracing::info!(
         "Dashboard: SDS command control updated (enabled={}, {} ISSI(s), {} command(s))",
@@ -7686,15 +7719,14 @@ fn serve_telegram_post(stream: PrefixedConn, shared_config: &Option<tetra_config
         alert_system_ip: as_bool("alert_system_ip", cur.alert_system_ip),
     };
 
+    if let Err(e) = crate::net_dashboard::telegram::write_telegram_to_toml(config_path, &ov) {
+        tracing::warn!("Dashboard: could not save Telegram: {e}");
+        return http_response(stream, 500, "Could not write the configuration. No changes applied.");
+    }
+
     {
         let mut state = cfg.state_write();
         state.telegram_override = Some(ov.clone());
-    }
-
-    if let Err(e) = crate::net_dashboard::telegram::write_telegram_to_toml(config_path, &ov) {
-        tracing::warn!("Dashboard: Telegram applied at runtime but failed to persist to TOML: {}", e);
-        http_response(stream, 200, "Applied at runtime; failed to write config file (check permissions)");
-        return;
     }
 
     tracing::info!(
@@ -8081,7 +8113,7 @@ fn save_config_profile(config_path: &str, profile_name: &str, content: &str) -> 
     // placeholder over a real credential — the same corruption write_config_validated guards against
     // for the active config, which the profile path previously skipped.
     let content = match std::fs::read_to_string(&profile_path) {
-        Ok(current) => unmask_config_secrets(content, &current),
+        Ok(current) => resolve_editor_secrets(content, &current)?,
         Err(_) => content.to_string(),
     };
 
@@ -8348,6 +8380,34 @@ fn unmask_e2ee_config_keys(body: &str, current: &str) -> String {
     replace_config_spans(body, edits)
 }
 
+/// A stored Brew password may also authenticate the automatic control channel. Bind each
+/// mask to its original network and login before accepting an edit from either TOML editor.
+fn resolve_editor_secrets(body: &str, current: &str) -> Result<String, String> {
+    use super::roaming::{brew_links, check_brew_destination};
+
+    let Ok(posted) = toml::from_str::<toml::Table>(body) else {
+        // Let normal validation report the syntax error on the still-masked input.
+        return Ok(body.to_string());
+    };
+    let resolved = unmask_config_secrets(body, current);
+    let masked = |link: &toml::Table| link.get("password").and_then(|v| v.as_str()).is_some_and(value_is_masked_secret);
+    if brew_links(&posted).any(|(_, link)| masked(link)) {
+        let retype = "brew.password: re-enter the password for this Brew login";
+        let saved = toml::from_str::<toml::Table>(current).map_err(|_| retype)?;
+        let restored = toml::from_str::<toml::Table>(&resolved).map_err(|_| retype)?;
+        for (name, next) in brew_links(&posted).filter(|(_, link)| masked(link)) {
+            let (_, old) = brew_links(&saved).find(|(id, _)| *id == name).ok_or(retype)?;
+            check_brew_destination(old, next)?;
+            // The line-based restorer must never substitute a different section's password.
+            let (_, actual) = brew_links(&restored).find(|(id, _)| *id == name).ok_or(retype)?;
+            if old.get("password") != actual.get("password") {
+                return Err(retype.into());
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// Restore secret values that the editor posted back still masked, from the currently-stored config.
 ///
 /// `serve_config_get` masks secrets (`password`, `bot_token`, `rwth_core_authkey`, `ami_password`)
@@ -8403,18 +8463,41 @@ fn unmask_config_secrets(body: &str, current: &str) -> String {
 /// no longer parses, which aborts startup under systemd `Restart=` and crash-loops the cell. rename
 /// within one filesystem is atomic, so the config is either the old one or the new one, never half.
 pub(crate) fn atomic_write(path: &str, content: &str) -> std::io::Result<()> {
-    let target = std::path::Path::new(path);
-    let dir = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => std::path::PathBuf::from("."),
-    };
+    let path = std::path::Path::new(path);
+    let target = if path.is_symlink() { path.canonicalize()? } else { path.to_path_buf() };
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
-    let tmp = dir.join(format!(".{}.tmp{}", name, std::process::id()));
-
+    // Requests run on separate threads. Never share a staging file or follow a stale one.
+    let tmp = target.with_file_name(format!(".{name}.tmp{}", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(&tmp)?;
     let write_tmp = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
         f.write_all(content.as_bytes())?;
-        f.sync_all()
+        // A service running as root may be replacing an operator-owned file.
+        // Keep its ownership and permissions, or leave the previous file intact.
+        match target.metadata() {
+            Ok(old) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, chown};
+                    let staged = f.metadata()?;
+                    if old.uid() != staged.uid() || old.gid() != staged.gid() {
+                        chown(&tmp, Some(old.uid()), Some(old.gid()))?;
+                    }
+                }
+                f.set_permissions(old.permissions())?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        f.sync_all()?;
+        drop(f);
+        Ok(())
     };
     if let Err(e) = write_tmp() {
         let _ = std::fs::remove_file(&tmp);
@@ -8473,7 +8556,7 @@ fn write_config_validated(config_path: &str, body: &str) -> Result<(), (u16, Str
     // Secrets are served to the editor masked; restore any still-masked value from the stored config
     // so a save that didn't retype a password keeps the real one instead of persisting the mask.
     let body = match std::fs::read_to_string(config_path) {
-        Ok(current) => unmask_config_secrets(body, &current),
+        Ok(current) => resolve_editor_secrets(body, &current).map_err(|e| (400, e))?,
         Err(_) => body.to_string(),
     };
     let body = body.as_str();
@@ -8544,7 +8627,7 @@ fn sc3_reload_refusal(class3_required: bool, new: &tetra_config::bluestation::St
 /// writing anything. Used by `POST /api/config/validate` so the editor can flag errors before save.
 fn validate_config_body(config_path: &str, body: &str) -> Result<(), (u16, String)> {
     let body = match std::fs::read_to_string(config_path) {
-        Ok(current) => unmask_config_secrets(body, &current),
+        Ok(current) => resolve_editor_secrets(body, &current).map_err(|e| (400, e))?,
         Err(_) => body.to_string(),
     };
     match tetra_config::bluestation::parsing::from_toml_str(&body) {
@@ -9493,15 +9576,14 @@ fn serve_snom_notify_post(
         return;
     }
 
+    if let Err(e) = crate::net_dashboard::snom_notify::write_snom_notify_to_toml(config_path, &ov) {
+        tracing::warn!("Dashboard: could not save Snom NOTIFY: {e}");
+        return http_response(stream, 500, "Could not write the configuration. No changes applied.");
+    }
+
     {
         let mut state = cfg.state_write();
         state.snom_notify_override = Some(ov.clone());
-    }
-
-    if let Err(e) = crate::net_dashboard::snom_notify::write_snom_notify_to_toml(config_path, &ov) {
-        tracing::warn!("Dashboard: Snom NOTIFY applied at runtime but failed to persist to TOML: {}", e);
-        http_response(stream, 200, "Applied at runtime; failed to write config file (check permissions)");
-        return;
     }
 
     tracing::info!(
@@ -9874,15 +9956,14 @@ fn serve_dapnet_post(stream: PrefixedConn, shared_config: &Option<tetra_config::
         return;
     }
 
+    if let Err(e) = crate::net_dashboard::dapnet::write_dapnet_to_toml(config_path, &ov) {
+        tracing::warn!("Dashboard: could not save DAPNET: {e}");
+        return http_response(stream, 500, "Could not write the configuration. No changes applied.");
+    }
+
     {
         let mut state = cfg.state_write();
         state.dapnet_override = Some(ov.clone());
-    }
-
-    if let Err(e) = crate::net_dashboard::dapnet::write_dapnet_to_toml(config_path, &ov) {
-        tracing::warn!("Dashboard: DAPNET applied at runtime but failed to persist to TOML: {}", e);
-        http_response(stream, 200, "Applied at runtime; failed to write config file (check permissions)");
-        return;
     }
 
     tracing::info!(
@@ -10097,15 +10178,14 @@ fn serve_geoalarm_post(stream: PrefixedConn, shared_config: &Option<tetra_config
         telegram_prefix: normalized.telegram_prefix,
     };
 
+    if let Err(e) = crate::net_dashboard::geoalarm::write_geoalarm_to_toml(config_path, &ov) {
+        tracing::warn!("Dashboard: could not save GeoAlarm: {e}");
+        return http_response(stream, 500, "Could not write the configuration. No changes applied.");
+    }
+
     {
         let mut state = cfg.state_write();
         state.geoalarm_override = Some(ov.clone());
-    }
-
-    if let Err(e) = crate::net_dashboard::geoalarm::write_geoalarm_to_toml(config_path, &ov) {
-        tracing::warn!("Dashboard: GeoAlarm applied at runtime but failed to persist to TOML: {}", e);
-        http_response(stream, 200, "Applied at runtime; failed to write config file (check permissions)");
-        return;
     }
 
     tracing::info!(
@@ -10594,6 +10674,66 @@ mod tests {
                 assert_eq!(snapshot["type"], "snapshot");
                 (websocket, thread)
             }
+        }
+
+        #[test]
+        fn rejected_infrastructure_change_keeps_fleet_consent() {
+            let mut fixture = Fixture::dashboard(false);
+            let path = std::env::temp_dir().join(format!("station-{}.toml", uuid::Uuid::new_v4()));
+            let text = format!("{}\n[command]\nhost='core.example.test'\nport=443\nuse_tls=true\nfleet_control=true\n", super::MINIMAL_CONFIG);
+            std::fs::write(&path, &text).unwrap();
+            fixture.server.config_path = path.to_str().unwrap().into();
+            let shared = fixture.server.shared_config.as_ref().unwrap();
+            shared.state_write().fleet_control.enabled = true;
+            let response = fixture.request(
+                "POST",
+                "/api/roaming",
+                &format!("Cookie: {}\r\nContent-Type: application/json\r\n", fixture.login()),
+                r#"{"command":{"enabled":false},"reselect":{"fast_threshold_db":3}}"#,
+            );
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(shared.state_read().fleet_control.enabled);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            std::fs::remove_file(path).unwrap();
+        }
+
+        #[test]
+        fn sds_command_changes_require_a_successful_write() {
+            let mut fixture = Fixture::dashboard(false);
+            let dir = std::env::temp_dir().join(format!("dashboard-{}", uuid::Uuid::new_v4()));
+            let path = dir.join("config.toml");
+            fixture.server.config_path = path.to_str().unwrap().into();
+            let headers = format!("Cookie: {}\r\nContent-Type: application/json\r\n", fixture.login());
+            let body = r#"{"enabled":true,"authorized_issis":[42],"commands":[{"status_code":61000,"action":"ip"}]}"#;
+            let shared = fixture.server.shared_config.as_ref().unwrap();
+            let response = fixture.request("POST", "/api/sds-commands", &headers, body);
+            assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+            assert!(shared.state_read().sds_command_override.is_none());
+            let response = fixture.request("POST", "/api/whitelist", &headers, "[42]");
+            assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+            assert!(shared.state_read().issi_whitelist_override.is_none());
+            assert!(fixture.commands.try_recv().is_err());
+
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(&path, format!("# keep this comment\n{}", super::MINIMAL_CONFIG)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            }
+            let response = fixture.request("POST", "/api/sds-commands", &headers, body);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(shared.effective_sds_command_control().is_some());
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.starts_with("# keep this comment"));
+            let parsed = tetra_config::bluestation::from_toml_str(&saved).unwrap();
+            assert!(parsed.cell.sds_command_control.is_some());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
         }
 
         #[test]
@@ -11245,12 +11385,9 @@ dest_issi = 2632585
         assert_eq!((kept["phase"].clone(), kept["to"].clone()), (serde_json::json!(1), serde_json::json!("2.0.5")));
         assert!(crate::net_dashboard::html::DASHBOARD_HTML.contains("case 'brew_notice':") && crate::net_dashboard::html::DASHBOARD_HTML.contains("id=\"srv-notice\""));
         for lang in ["en", "es"] {
-            let block = crate::net_dashboard::html::DASHBOARD_HTML.split(&format!("\n  {lang}:{{")).nth(1).unwrap();
-            let mut end = block.len().min(120_000);
-            while !block.is_char_boundary(end) {
-                end -= 1;
-            }
-            assert!(block[..end].contains("srvn_run:"), "{lang}");
+            let table = crate::net_dashboard::html::DASHBOARD_HTML.split(&format!("\n  {lang}:{{")).nth(1).unwrap();
+            let (table, _) = table.split_once("\n  }").expect("the end of the language table");
+            assert!(table.contains("srvn_run:"), "{lang}");
         }
     }
 
@@ -11266,6 +11403,40 @@ dest_issi = 2632585
         // No usable hash baked in -> cannot tell.
         assert_eq!(binary_built_from("unknown", head), None);
         assert_eq!(binary_built_from("", head), None);
+    }
+
+    #[test]
+    fn automatic_control_toml_edit_cannot_move_a_masked_brew_login() {
+        let dir = std::env::temp_dir().join(format!("fs_brew_edit_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let path = file.to_str().unwrap();
+        let profile = dir.join("other.toml");
+        let stored = format!(
+            "{MINIMAL_CONFIG}\n[brew]\nhost = \"one.example\"\nport = 443\ntls = true\nusername = 12345\n\
+             password = \"original-secret\"\n\n[command]\nautomatic = true\n"
+        );
+        std::fs::write(path, &stored).unwrap();
+        std::fs::write(&profile, &stored).unwrap();
+        let served = mask_config_secrets(&stored);
+        super::validate_config_body(path, &served).unwrap();
+        let invalid = format!("{served}\n[broken");
+        assert_eq!(super::resolve_editor_secrets(&invalid, &stored).unwrap(), invalid);
+        let moved = served.replace("one.example", "two.example");
+        let (code, message) = super::validate_config_body(path, &moved).unwrap_err();
+        assert_eq!(code, 400);
+        assert!(!message.contains("original-secret"));
+        assert!(matches!(write_config_validated(path, &moved), Err((400, _))));
+        assert!(save_config_profile(path, "other.toml", &moved).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), stored);
+        assert_eq!(std::fs::read_to_string(profile).unwrap(), stored);
+        let network = stored.replace("[brew]", "[networks.home.brew]");
+        let changed = mask_config_secrets(&network).replace("port = 443", "port = 8443");
+        assert!(super::resolve_editor_secrets(&changed, &network).is_err());
+        let explicit = stored.replace("one.example", "two.example").replace("original-secret", "fresh-secret");
+        write_config_validated(path, &explicit).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), explicit);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The reported "passwords corrupted with random symbols" bug: secrets are served masked, and a

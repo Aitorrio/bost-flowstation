@@ -3976,7 +3976,15 @@ impl MmBs {
     fn commit_air_change(&mut self, target: Option<tetra_config::bluestation::CfgAie>, from: Option<u8>, to: Option<u8>) {
         let mut cfg = (*self.config.config()).clone();
         cfg.security.aie = target;
-        self.config.state_write().air_change = None;
+        {
+            let mut state = self.config.state_write();
+            state.air_change = None;
+            // The dashboard can revoke Fleet Control without reloading the config.
+            // Committing the radio change must not reinstate the old permission.
+            if let Some(channel) = &mut cfg.control {
+                channel.fleet_control = state.fleet_control.enabled;
+            }
+        }
         if let Err(e) = self.config.replace_config(cfg) {
             tracing::error!("MM: security change could not be committed: {e}");
             return;
@@ -4326,6 +4334,11 @@ impl TetraEntityTrait for MmBs {
                         self.emit_subscriber_update(queue, issi, Vec::new(), BrewSubscriberAction::Deregister);
                         self.client_mgr.remove_client_quiet(issi);
                         self.deregister_subscriber(issi);
+                        if let Some(receipt) = self.registration_probe_receipts.get(&issi) {
+                            // A presence check still on air goes unanswered now: the radio
+                            // has left, which is not worth a warning.
+                            receipt.expect_loss();
+                        }
                         self.clear_registration_transients(issi);
                         // A visitor that registered elsewhere migrated away: its (V)ASSI is
                         // invalid now (TS 100 392-2 clause 16.4.7.1).
@@ -5908,6 +5921,26 @@ mod presence_tests {
     }
 
     #[test]
+    fn radio_change_preserves_a_live_fleet_revocation() {
+        let (mut mm, _) = station();
+        let mut cfg = (*mm.config.config()).clone();
+        cfg.control = Some(tetra_config::bluestation::CfgControl {
+            host: "test.example".into(),
+            port: 443,
+            use_tls: true,
+            ca_cert: None,
+            credentials: None,
+            automatic: false,
+            fleet_control: true,
+        });
+        mm.config.replace_config(cfg).unwrap();
+        mm.config.state_write().fleet_control.enabled = false;
+        mm.commit_air_change(Some(class2(9)), None, Some(2));
+        assert!(!mm.config.state_read().fleet_control.enabled);
+        assert!(!mm.config.config().control.as_ref().unwrap().fleet_control);
+    }
+
+    #[test]
     fn back_to_class_1_names_no_key_and_keeps_encrypted_radios_registered_in_clear() {
         let (mut mm, _) = station();
         let mut cfg = (*mm.config.config()).clone();
@@ -6395,6 +6428,33 @@ mod presence_tests {
         mm.config = SharedConfig::from_parts(cfg, None);
         radio_selects_group(&mut mm, &mut queue, 200, 300);
         assert_eq!(sent(&mut queue), Sent::default());
+    }
+
+    #[test]
+    fn a_presence_check_on_air_when_the_radio_moves_to_another_station_expects_no_answer() {
+        let (mut mm, _) = station();
+        radio(&mut mm, 100);
+        let mut queue = MessageQueue::new();
+        let receipt = mm.send_registration_check(&mut queue, 100, true).unwrap();
+        mm.client_mgr.queue_registration_command(100, Instant::now());
+        mm.registration_probe_receipts.insert(100, receipt.clone());
+        receipt.mark_transmitted();
+        assert!(!receipt.loss_is_expected());
+        mm.rx_prim(
+            &mut queue,
+            SapMsg {
+                sap: Sap::Control,
+                src: TetraEntity::Brew,
+                dest: TetraEntity::Mm,
+                msg: SapMsgInner::MmSubscriberUpdate(MmSubscriberUpdate {
+                    issi: 100,
+                    groups: Vec::new(),
+                    action: BrewSubscriberAction::Deregister,
+                }),
+            },
+        );
+        assert!(!mm.config.state_read().subscribers.is_registered(100));
+        assert!(receipt.loss_is_expected());
     }
 
     #[test]

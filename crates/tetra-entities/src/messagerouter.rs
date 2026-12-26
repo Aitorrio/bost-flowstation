@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use tetra_config::bluestation::SharedConfig;
 use tetra_core::{Sap, TdmaTime, tetra_entities::TetraEntity};
@@ -125,6 +126,41 @@ impl RouterMailbox {
     }
 }
 
+/// How often a message for an entity that is not registered is logged before the router goes
+/// quiet about that entity. Without a radio (setup mode, SDR not opened) LMAC addresses the
+/// missing PHY in every timeslot, which used to fill the journal.
+const MISSING_ENTITY_LOG_LIMIT: u32 = 10;
+
+/// One TDMA timeslot: 85/6 ms (TS 100 392-2 V3.10.1 clause 9.3.3).
+const TIMESLOT: Duration = Duration::from_nanos(14_166_667);
+
+/// Keeps the loop at one tick per timeslot when no PHY does it.
+///
+/// The PHY blocks on the SDR for every timeslot, which is what paces the stack. Without one the
+/// loop used to run as fast as a CPU core allows, and every timer in the stack ran ahead of the
+/// clock with it.
+struct TickPacer {
+    next: Instant,
+}
+
+impl TickPacer {
+    fn new() -> Self {
+        Self { next: Instant::now() + TIMESLOT }
+    }
+
+    /// Sleeps until the next timeslot is due. After a stall of more than a second the schedule
+    /// starts again from now, so the loop does not run a burst of ticks to catch up.
+    fn wait(&mut self) {
+        let now = Instant::now();
+        if self.next > now {
+            std::thread::sleep(self.next - now);
+        } else if now - self.next > Duration::from_secs(1) {
+            self.next = now;
+        }
+        self.next += TIMESLOT;
+    }
+}
+
 pub struct MessageRouter {
     /// Entity changes waiting for the next tick (live configuration reload).
     mailbox: RouterMailbox,
@@ -139,6 +175,11 @@ pub struct MessageRouter {
     /// For Bs mode, this is always available
     /// For Ms/Mon mode, it is recovered from a received SYNC frame and communicated in a different way
     ts: TdmaTime,
+
+    /// Messages dropped per destination that is not registered; see [`MISSING_ENTITY_LOG_LIMIT`].
+    missing_entities: HashMap<TetraEntity, u32>,
+    /// Set when no PHY paces the loop; see [`MessageRouter::pace_without_phy`].
+    pacer: Option<TickPacer>,
 }
 
 impl MessageRouter {
@@ -149,6 +190,8 @@ impl MessageRouter {
             msg_queue: MessageQueue { messages: VecDeque::new() },
             _config: Some(config),
             ts: TdmaTime::default(),
+            missing_entities: HashMap::new(),
+            pacer: None,
         }
     }
 
@@ -161,6 +204,8 @@ impl MessageRouter {
             msg_queue: MessageQueue { messages: VecDeque::new() },
             _config: None,
             ts: TdmaTime::default(),
+            missing_entities: HashMap::new(),
+            pacer: None,
         }
     }
 
@@ -187,9 +232,27 @@ impl MessageRouter {
         }
     }
 
+    /// Runs the loop at one tick per timeslot from now on. For a station whose primary cell has
+    /// no PHY (setup mode, or the SDR did not open): the dashboard and the network links keep
+    /// running, and nothing else would pace the loop.
+    pub fn pace_without_phy(&mut self) {
+        self.pacer = Some(TickPacer::new());
+    }
+
+    /// Counts a message for an entity that is not registered and says whether to log it:
+    /// the first [`MISSING_ENTITY_LOG_LIMIT`] per entity are, the rest are dropped quietly.
+    /// `Some(true)` marks the last one that is logged.
+    fn note_missing_entity(&mut self, dest: TetraEntity) -> Option<bool> {
+        let count = self.missing_entities.entry(dest).or_insert(0);
+        *count = count.saturating_add(1);
+        (*count <= MISSING_ENTITY_LOG_LIMIT).then_some(*count == MISSING_ENTITY_LOG_LIMIT)
+    }
+
     pub fn register_entity(&mut self, entity: Box<dyn TetraEntityTrait>) {
         let comp_type = entity.entity();
         tracing::debug!("register_entity {:?}", comp_type);
+        // Registered (again): a later absence of this entity is worth logging anew.
+        self.missing_entities.remove(&comp_type);
         self.entities.insert(comp_type, entity);
     }
 
@@ -228,13 +291,17 @@ impl MessageRouter {
                 let queue = &mut self.msg_queue;
                 guard_entity(dest_id, "rx_prim", Some(sap), move || entity.rx_prim(queue, message));
             } else {
-                tracing::warn!(
-                    "deliver_message: entity {:?} not found for {:?}: {:?} -> {:?}",
-                    dest,
-                    message.get_sap(),
-                    message.get_source(),
-                    message.get_dest()
-                );
+                let dest = *dest;
+                if let Some(last) = self.note_missing_entity(dest) {
+                    tracing::warn!(
+                        "deliver_message: entity {:?} not found for {:?}: {:?} -> {:?}{}",
+                        dest,
+                        message.get_sap(),
+                        message.get_source(),
+                        message.get_dest(),
+                        if last { " (further messages for this entity are dropped without a log line)" } else { "" }
+                    );
+                }
             }
         }
     }
@@ -344,6 +411,11 @@ impl MessageRouter {
             // Send tick_end event and process final messages
             self.tick_end();
 
+            // No PHY: wait for the next timeslot here, as the SDR read would.
+            if let Some(pacer) = self.pacer.as_mut() {
+                pacer.wait();
+            }
+
             // Check if we should stop
             ticks += 1;
             if let Some(num_ticks) = num_ticks {
@@ -399,6 +471,80 @@ mod tests {
             dest,
             SapMsgInner::TnmmTestDemand(TnmmTestDemand { issi: 1 }),
         )
+    }
+
+    /// Without a radio LMAC addresses the missing PHY in every timeslot. Only the first few of
+    /// those are logged, the count starts again once the entity was registered, and another
+    /// missing entity has its own count.
+    #[test]
+    fn a_missing_entity_is_logged_a_few_times_only() {
+        let mut router = MessageRouter::new_bare();
+        let logged: Vec<Option<bool>> = (0..25).map(|_| router.note_missing_entity(TetraEntity::Phy)).collect();
+        assert_eq!(logged.iter().filter(|l| l.is_some()).count(), MISSING_ENTITY_LOG_LIMIT as usize);
+        assert!(logged[..9].iter().all(|l| *l == Some(false)), "the first lines carry no closing remark");
+        assert_eq!(logged[9], Some(true), "the last logged line says that the rest is dropped quietly");
+        assert!(logged[10..].iter().all(|l| l.is_none()));
+        assert_eq!(router.note_missing_entity(TetraEntity::Brew), Some(false), "each entity has its own count");
+
+        // The real path: messages to nobody are dropped and counted, and do not stop the loop.
+        for _ in 0..40 {
+            router.submit_message(test_msg(TetraEntity::Lmac));
+        }
+        router.deliver_all_messages();
+        assert_eq!(router.get_msgqueue_len(), 0);
+        assert_eq!(router.missing_entities[&TetraEntity::Lmac], 40);
+
+        let seen = Arc::new(AtomicUsize::new(0));
+        router.register_entity(Box::new(FlakyEntity { id: TetraEntity::Phy, seen: seen.clone(), panic_on_rx: false, panic_on_tick: false }));
+        router.submit_message(test_msg(TetraEntity::Phy));
+        router.deliver_all_messages();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        router.apply_mailbox();
+        router.mailbox().send(RouterCommand::Remove(TetraEntity::Phy));
+        router.apply_mailbox();
+        assert_eq!(router.note_missing_entity(TetraEntity::Phy), Some(false), "gone again: logged anew");
+    }
+
+    /// With no PHY to block on, the loop runs one tick per timeslot instead of as fast as a core
+    /// allows. A router that was not told so (every test, every cell with a radio) is not slowed.
+    #[test]
+    fn the_loop_keeps_the_timeslot_rate_without_a_phy() {
+        const TICKS: usize = 30;
+        let mut free = MessageRouter::new_bare();
+        let started = Instant::now();
+        free.run_stack(Some(TICKS), None);
+        let unpaced = started.elapsed();
+        assert!(unpaced < TIMESLOT * (TICKS as u32) / 2, "an unpaced router must not sleep ({unpaced:?})");
+
+        let mut paced = MessageRouter::new_bare();
+        paced.pace_without_phy();
+        let started = Instant::now();
+        paced.run_stack(Some(TICKS), None);
+        let took = started.elapsed();
+        assert!(took >= TIMESLOT * (TICKS as u32 - 1), "{TICKS} ticks took only {took:?}");
+        assert!(took < TIMESLOT * (TICKS as u32) + Duration::from_secs(2), "{TICKS} ticks took {took:?}");
+    }
+
+    /// The pacer follows the clock, not the sleeps: time lost in one tick is made up in the next,
+    /// and after a long stall it starts again from now instead of running a burst of ticks.
+    #[test]
+    fn the_pacer_follows_the_clock() {
+        let mut pacer = TickPacer::new();
+        let started = Instant::now();
+        std::thread::sleep(TIMESLOT * 3);
+        for _ in 0..6 {
+            pacer.wait();
+        }
+        let took = started.elapsed();
+        assert!(took >= TIMESLOT * 6 && took < TIMESLOT * 6 + Duration::from_secs(2), "six ticks took {took:?}");
+
+        pacer.next = Instant::now() - Duration::from_secs(5);
+        let before = Instant::now();
+        pacer.wait();
+        let due = pacer.next;
+        assert!(due >= before + TIMESLOT, "a long stall: the schedule starts again from now, no burst of ticks");
+        pacer.wait();
+        assert!(Instant::now() >= due, "the next tick waits for its timeslot again");
     }
 
     /// A panicking entity must degrade to a dropped message, not to a dead cell: the loop keeps

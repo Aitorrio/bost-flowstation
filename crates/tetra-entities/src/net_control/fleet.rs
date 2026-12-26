@@ -50,7 +50,14 @@ pub const CAP_RF_STANDBY: &str = "rf-standby-v1";
 
 /// Capability names the station lists in its hello while the switch is on.
 pub fn capabilities(ota_available: bool) -> Vec<String> {
-    let mut caps = vec![CAP_FLEET.to_string(), CAP_MAINTENANCE.to_string(), CAP_RESTART.to_string(), CAP_RF_STANDBY.to_string(), super::metrics::CAP_METRICS.to_string()];
+    let mut caps = vec![
+        CAP_FLEET.to_string(),
+        CAP_MAINTENANCE.to_string(),
+        CAP_RESTART.to_string(),
+        CAP_RF_STANDBY.to_string(),
+        super::metrics::CAP_METRICS.to_string(),
+        super::metrics::CAP_METRICS_INTERVAL.to_string(),
+    ];
     if super::fleet_config::config_path().is_some() {
         caps.push(super::fleet_config::CAP_CONFIG.to_string());
         caps.push(super::fleet_config::CAP_UNUSED_NETWORKS.to_string());
@@ -77,6 +84,8 @@ pub mod code {
     pub const UNAVAILABLE: &str = "unavailable";
     /// Refused: the live update source is not a plain https repository and branch name.
     pub const INVALID_SOURCE: &str = "invalid_source";
+    /// Refused: a number outside its range (`SetMetricsInterval`).
+    pub const BAD_VALUE: &str = "bad_value";
 }
 
 /// Does this server offer Fleet Control (its `X-Brew-Extensions`)?
@@ -309,6 +318,20 @@ pub fn progress_due(p: &crate::net_dashboard::ota_remote::Progress, last: Option
     }
 }
 
+/// Handle `SetMetricsInterval` (`None` for every other command): the answer, and the interval to
+/// report with from now on when the command was taken.
+pub fn metrics_interval_command(command: &ControlCommand, enabled: bool) -> Option<(ControlResponse, Option<std::time::Duration>)> {
+    let ControlCommand::SetMetricsInterval { handle, secs } = command else { return None };
+    if !enabled {
+        return Some((off(*handle), None));
+    }
+    let (min, max) = (super::metrics::MIN_METRICS_INTERVAL.as_secs(), super::metrics::METRICS_INTERVAL.as_secs());
+    if !(min..=max).contains(&u64::from(*secs)) {
+        return Some((result(*handle, false, code::BAD_VALUE, &format!("The report interval must be {min} to {max} seconds")), None));
+    }
+    Some((result(*handle, true, code::OK, &format!("Reporting every {secs} s")), Some(std::time::Duration::from_secs(u64::from(*secs)))))
+}
+
 fn off(handle: u32) -> ControlResponse {
     result(handle, false, code::FLEET_CONTROL_OFF, "Fleet Control is switched off on this station")
 }
@@ -433,8 +456,8 @@ mod tests {
 
     #[test]
     fn capabilities_list_update_only_with_an_ota() {
-        assert_eq!(capabilities(false), vec!["fleet-v1", "maintenance-v1", "restart-v1", "rf-standby-v1", "metrics-v1"]);
-        assert_eq!(capabilities(true), vec!["fleet-v1", "maintenance-v1", "restart-v1", "rf-standby-v1", "metrics-v1", "update-v1", "update-live-v1"]);
+        assert_eq!(capabilities(false), vec!["fleet-v1", "maintenance-v1", "restart-v1", "rf-standby-v1", "metrics-v1", "metrics-interval-v1"]);
+        assert_eq!(capabilities(true), vec!["fleet-v1", "maintenance-v1", "restart-v1", "rf-standby-v1", "metrics-v1", "metrics-interval-v1", "update-v1", "update-live-v1"]);
     }
 
     fn prog(running: bool, stage: OtaStage, percent: u8) -> Progress {

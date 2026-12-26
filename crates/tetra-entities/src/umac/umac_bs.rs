@@ -10,6 +10,7 @@ use tetra_pdus::mle::fields::bs_service_details::BsServiceDetails;
 use tetra_pdus::mle::pdus::d_mle_sync::DMleSync;
 use tetra_pdus::mle::pdus::d_mle_sysinfo::DMleSysinfo;
 use tetra_pdus::umac::enums::mac_pdu_type::MacPduType;
+use tetra_pdus::umac::enums::reservation_requirement::ReservationRequirement;
 use tetra_pdus::umac::enums::sysinfo_opt_field_flag::SysinfoOptFieldFlag;
 use tetra_pdus::umac::fields::channel_allocation::ChanAllocElement;
 use tetra_pdus::umac::fields::sysinfo_default_def_for_access_code_a::SysinfoDefaultDefForAccessCodeA;
@@ -27,7 +28,7 @@ use tetra_saps::control::call_control::{CallControl, Circuit, CircuitDlMediaSour
 use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
 use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
 use tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq;
-use tetra_saps::tma::{TmaReport, TmaReportInd, TmaUnitdataInd};
+use tetra_saps::tma::{TmaReport, TmaReportInd, TmaUnitdataInd, TmaUnitdataReq};
 use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
 use tetra_saps::tmv::{TmvConfigureReq, TmvUnitdataReqSlots};
 use tetra_saps::{SapMsg, SapMsgInner};
@@ -802,9 +803,10 @@ impl UmacBs {
 
             // Check if end of message reached by re-borrowing inner
             // If start was not updated, we also consider it end of message
-            // If 16 or more bits remain (len of null pdu), we continue parsing
+            // What is shorter than the null PDU of this channel is fill bits (clause 23.4.3.3, note 2)
+            let null_pdu_len = if lchan == LogicalChannel::SchHu { 36 } else { 37 };
             if let SapMsgInner::TmvUnitdataInd(prim) = &message.msg {
-                if prim.pdu.get_raw_start() != orig_start && prim.pdu.get_len() >= 16 {
+                if prim.pdu.get_raw_start() != orig_start && prim.pdu.get_len() >= null_pdu_len {
                     tracing::trace!("orig {} now {}", orig_start, prim.pdu.get_raw_start());
                     tracing::trace!(
                         "rx_tmv_unitdata_ind_sch: Remaining {} bits: {:?}",
@@ -817,6 +819,66 @@ impl UmacBs {
                 }
             }
         }
+    }
+
+    /// Takes note that an uplink PDU of `addr` came in on the slot `at`: on its packet data channel
+    /// it keeps the MS there, elsewhere it can show that the MS has left that channel. SNDCP learns
+    /// about that before the PDU goes up.
+    fn note_packet_channel_uplink(
+        &mut self,
+        queue: &mut MessageQueue,
+        carrier_num: u16,
+        at: TdmaTime,
+        addr: TetraAddress,
+        random_access: bool,
+    ) {
+        // Packet data channels are on the main carrier. A USSI is not an SSI of this network.
+        if carrier_num != self.main_carrier() || addr.ssi_type == SsiType::Ussi {
+            return;
+        }
+        self.channel_scheduler.pdch_note_uplink(at, addr.ssi, random_access);
+        self.report_left_packet_channel(queue);
+    }
+
+    /// Tells SNDCP which MSs have left their packet data channel without having been released.
+    fn report_left_packet_channel(&mut self, queue: &mut MessageQueue) {
+        for issi in self.channel_scheduler.take_pdch_left() {
+            queue.push_back(SapMsg {
+                sap: Sap::Control,
+                src: TetraEntity::Umac,
+                dest: TetraEntity::Sndcp,
+                msg: SapMsgInner::MsLeftPacketChannel { issi },
+            });
+        }
+    }
+
+    /// Answers the reservation requirement of an uplink PDU that came in on the slot `at`. Returns
+    /// true if a grant is queued for the next downlink slot. On a packet data channel the scheduler
+    /// answers by itself, and there it also counts that a PDU has no such requirement.
+    fn answer_reservation_requirement(
+        &mut self,
+        carrier_num: u16,
+        at: TdmaTime,
+        addr: TetraAddress,
+        requirement: Option<ReservationRequirement>,
+        starts_fragmentation: bool,
+        random_access: bool,
+    ) -> bool {
+        let scheduler = self.scheduler_for_mut(carrier_num);
+        if scheduler.pdch_note_capacity(at, addr, requirement, starts_fragmentation, random_access) {
+            return false;
+        }
+        let Some(requirement) = requirement else {
+            return false;
+        };
+        let Some((grant, usage_marker)) = scheduler.ul_process_cap_req(at.t, addr, &requirement) else {
+            tracing::warn!("answer_reservation_requirement: no grant for {} asking for {:?}", addr, requirement);
+            return false;
+        };
+        // Schedule grant — marker propagates into the MAC-RESOURCE ACK
+        // so the MS can tag its reservation when continuing the burst.
+        scheduler.dl_enqueue_grant(at.t, addr, grant, usage_marker);
+        true
     }
 
     fn rx_mac_data(&mut self, queue: &mut MessageQueue, message: &mut SapMsg) {
@@ -856,6 +918,8 @@ impl UmacBs {
             return;
         };
         self.note_encrypting(addr, pdu.encrypted);
+        let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago.
+        self.note_packet_channel_uplink(queue, carrier_num, msg_dltime, addr, false);
 
         let (mut pdu_len_bits, is_frag_start, second_half_stolen, is_null_pdu) = {
             if let Some(len_ind) = pdu.length_ind {
@@ -899,7 +963,7 @@ impl UmacBs {
 
         // Truncate len if past end (okay with standard)
         if pdu_len_bits > prim.pdu.get_len() {
-            tracing::warn!("truncating MAC-DATA len from {} to {}", pdu_len_bits, prim.pdu.get_len());
+            tracing::debug!("truncating MAC-DATA len from {} to {}", pdu_len_bits, prim.pdu.get_len());
             pdu_len_bits = prim.pdu.get_len() as usize;
         }
 
@@ -926,6 +990,7 @@ impl UmacBs {
         if is_null_pdu {
             // TODO not sure if there is scenarios in which we want to pass a null pdu to the LLC
             // tracing::warn!("rx_mac_data: Null PDU not passed to LLC");
+            self.answer_reservation_requirement(carrier_num, msg_dltime, addr, None, false, false);
             return;
         }
 
@@ -939,18 +1004,7 @@ impl UmacBs {
         }
 
         // Handle reservation if present
-        let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago. 
-        if let Some(res_req) = &pdu.reservation_req {
-            let grant_result = self.scheduler_for_mut(carrier_num).ul_process_cap_req(msg_dltime.t, addr, res_req);
-            if let Some((grant, usage_marker)) = grant_result {
-                // Schedule grant — marker propagates into the MAC-RESOURCE ACK
-                // so the MS can tag its reservation when continuing the burst.
-                self.scheduler_for_mut(carrier_num)
-                    .dl_enqueue_grant(msg_dltime.t, addr, grant, usage_marker);
-            } else {
-                tracing::warn!("rx_mac_data: No grant for reservation request {:?}", res_req);
-            }
-        };
+        self.answer_reservation_requirement(carrier_num, msg_dltime, addr, pdu.reservation_req, is_frag_start, false);
 
         tracing::debug!("rx_mac_data: {}", prim.pdu.dump_bin_full(true));
         if is_frag_start {
@@ -991,6 +1045,8 @@ impl UmacBs {
                     }),
                 };
                 queue.push_back(m);
+            } else if pdu.reservation_req.is_some() {
+                tracing::debug!("rx_mac_data: {} only asks for capacity, nothing for the LLC", addr);
             } else {
                 // Either this is a null pdu or we are at the end of the block
                 // For now, we don't deliver this. However, important data may need to be signalled upwards
@@ -1042,6 +1098,10 @@ impl UmacBs {
             return;
         };
         self.note_encrypting(addr, pdu.encrypted);
+        let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago.
+        // Random access, unless the subslot was reserved for this radio (clause 23.5.2)
+        let random_access = self.scheduler_for(carrier_num).ul_get_slot_owner(msg_dltime, prim.block_num) != Some(addr.ssi);
+        self.note_packet_channel_uplink(queue, carrier_num, msg_dltime, addr, random_access);
 
         // Compute len and extract flags
         let mut pdu_len_bits;
@@ -1064,7 +1124,7 @@ impl UmacBs {
             pdu_len_bits = prim.pdu.get_len();
         }
         if pdu_len_bits > prim.pdu.get_len() {
-            tracing::warn!("truncating MAC-ACCESS len from {} to {}", pdu_len_bits, prim.pdu.get_len());
+            tracing::debug!("truncating MAC-ACCESS len from {} to {}", pdu_len_bits, prim.pdu.get_len());
             pdu_len_bits = prim.pdu.get_len();
         }
 
@@ -1088,6 +1148,7 @@ impl UmacBs {
 
         if pdu.is_null_pdu() {
             // tracing::warn!("rx_mac_access: Null PDU not passed to LLC");
+            self.answer_reservation_requirement(carrier_num, msg_dltime, addr, None, false, random_access);
             return;
         }
 
@@ -1096,7 +1157,6 @@ impl UmacBs {
         // misses its slot is remembered and makes the next stolen downlink MAC-RESOURCE carry
         // random_access_flag=true, which some radios reject during call setup. A random access on
         // the assigned channel is acknowledged further down, in a way that cannot outlive its slot.
-        let msg_dltime = self.dltime.add_timeslots(-2); // Msg on uplink was sent two timeslots ago.
         // A secondary carrier has no MCCH, so it carries no common control. The two carriers are
         // adjacent (25 kHz apart) and a single uplink burst leaks into both demodulators, so a
         // radio's common-control random access (registration, call request) transmitted on the main
@@ -1115,7 +1175,11 @@ impl UmacBs {
             return;
         }
         if !self.scheduler_for(carrier_num).circuit_is_active(Direction::Dl, msg_dltime.t) {
-            self.scheduler_for_mut(carrier_num).dl_enqueue_random_access_ack(msg_dltime.t, addr);
+            // On a packet data channel nearly every access is reserved. That is not acknowledged
+            // (clause 23.5.2), and an acknowledgement would take the room of the downlink data.
+            if random_access || !self.scheduler_for(carrier_num).is_pdch(msg_dltime.t) {
+                self.scheduler_for_mut(carrier_num).dl_enqueue_random_access_ack(msg_dltime.t, addr);
+            }
         } else {
             tracing::trace!(
                 "rx_mac_access: no common random-access ack on active DL traffic ts {} for {}",
@@ -1160,23 +1224,15 @@ impl UmacBs {
         // later in-call signalling). Reserved access (clause 23.5.2) is not acknowledged.
         // The radio may be continuing an access it began on the MCCH and whose acknowledgement it
         // missed because a channel allocation sent it here first (clause 23.5.1.4.11).
-        let ra_on_assigned_channel = self.scheduler_for(carrier_num).circuit_is_active(Direction::Dl, msg_dltime.t)
-            && self.scheduler_for(carrier_num).ul_get_slot_owner(msg_dltime, prim.block_num) != Some(addr.ssi);
+        let ra_on_assigned_channel = self.scheduler_for(carrier_num).circuit_is_active(Direction::Dl, msg_dltime.t) && random_access;
 
         // Handle reservation if present
-        if let Some(res_req) = &pdu.reservation_req {
-            let grant_result = self.scheduler_for_mut(carrier_num).ul_process_cap_req(msg_dltime.t, addr, res_req);
-            if let Some((grant, usage_marker)) = grant_result {
-                // Schedule grant — marker propagates into the MAC-RESOURCE ACK
-                // so the MS can tag its reservation when continuing the burst.
+        let granted =
+            self.answer_reservation_requirement(carrier_num, msg_dltime, addr, pdu.reservation_req, pdu.is_frag_start(), random_access);
+        if pdu.reservation_req.is_some() {
+            if granted && ra_on_assigned_channel {
                 self.scheduler_for_mut(carrier_num)
-                    .dl_enqueue_grant(msg_dltime.t, addr, grant, usage_marker);
-                if ra_on_assigned_channel {
-                    self.scheduler_for_mut(carrier_num)
-                        .dl_enqueue_grant_random_access_ack(msg_dltime.t, addr);
-                }
-            } else {
-                tracing::warn!("rx_mac_access: No grant for reservation request {:?}", res_req);
+                    .dl_enqueue_grant_random_access_ack(msg_dltime.t, addr);
             }
         } else if ra_on_assigned_channel && self.scheduler_for(carrier_num).is_hangtime(msg_dltime.t) {
             // Without a grant the acknowledgement is a MAC-RESOURCE of its own, which only goes
@@ -1195,9 +1251,15 @@ impl UmacBs {
         } else {
             // Pass directly to LLC
             if prim.pdu.get_len_remaining() == 0 {
-                // Either this is a null pdu or we are at the end of the block
-                // For now, we don't deliver this. However, important data may need to be signalled upwards
-                tracing::warn!("rx_mac_access: empty PDU not passed to LLC");
+                if pdu.reservation_req.is_some() {
+                    // A radio that has more to send than fits a subslot, such as full-slot segments of
+                    // the advanced link, sends only its reservation requirement (clause 23.5.2.3.1)
+                    tracing::debug!("rx_mac_access: {} only asks for capacity, nothing for the LLC", addr);
+                } else {
+                    // Either this is a null pdu or we are at the end of the block
+                    // For now, we don't deliver this. However, important data may need to be signalled upwards
+                    tracing::warn!("rx_mac_access: empty PDU not passed to LLC");
+                }
                 return;
             };
 
@@ -1344,7 +1406,7 @@ impl UmacBs {
         true
     }
 
-    fn rx_mac_frag_ul(&mut self, _queue: &mut MessageQueue, message: &mut SapMsg) {
+    fn rx_mac_frag_ul(&mut self, queue: &mut MessageQueue, message: &mut SapMsg) {
         tracing::trace!("rx_mac_frag_ul");
         let SapMsgInner::TmvUnitdataInd(prim) = &mut message.msg else {
             tracing::error!("BUG: unexpected message or state -- routing error");
@@ -1388,6 +1450,7 @@ impl UmacBs {
             self.scheduler_for(carrier_num).dump_ul_schedule_full(true);
             return;
         };
+        self.note_packet_channel_uplink(queue, carrier_num, msg_dltime, TetraAddress::issi(slot_owner), false);
 
         // Continuation of an encrypted PDU: this fragment is encrypted with its own slot's key stream.
         let encrypted = self.defrag.get_aie_info(slot_owner, msg_dltime).is_some();
@@ -1428,7 +1491,7 @@ impl UmacBs {
             prim.pdu.get_len()
         };
         if pdu_len_bits > prim.pdu.get_len() {
-            tracing::warn!("truncating MAC-END-UL len from {} to {}", pdu_len_bits, prim.pdu.get_len());
+            tracing::debug!("truncating MAC-END-UL len from {} to {}", pdu_len_bits, prim.pdu.get_len());
             pdu_len_bits = prim.pdu.get_len();
         }
 
@@ -1458,6 +1521,7 @@ impl UmacBs {
             tracing::debug!("rx_mac_end_ul: Received MAC-END-UL for unassigned block {:?}", prim.block_num);
             return;
         };
+        self.note_packet_channel_uplink(queue, carrier_num, msg_dltime, TetraAddress::issi(slot_owner), false);
         // Continuation of an encrypted PDU: this fragment is encrypted with its own slot's key stream.
         let encrypted = self.defrag.get_aie_info(slot_owner, msg_dltime).is_some();
         if encrypted && !self.ul_decrypt(&mut prim.pdu, carrier_num, msg_dltime, Self::ul_kss_offset(prim.logical_channel, prim.block_num), slot_owner) {
@@ -1472,19 +1536,7 @@ impl UmacBs {
         };
 
         // Handle reservation if present
-        if let Some(res_req) = &pdu.reservation_req {
-            let grant_result = self
-                .scheduler_for_mut(carrier_num)
-                .ul_process_cap_req(msg_dltime.t, defragbuf.addr, res_req);
-            if let Some((grant, usage_marker)) = grant_result {
-                // Schedule grant — marker propagates into the MAC-RESOURCE ACK
-                // so the MS can tag its reservation when continuing the burst.
-                self.scheduler_for_mut(carrier_num)
-                    .dl_enqueue_grant(msg_dltime.t, defragbuf.addr, grant, usage_marker);
-            } else {
-                tracing::warn!("rx_mac_end_ul: No grant for reservation request {:?}", res_req);
-            }
-        };
+        self.answer_reservation_requirement(carrier_num, msg_dltime, defragbuf.addr, pdu.reservation_req, false, false);
 
         // Pass completed block to LLC
         tracing::debug!("rx_mac_end_ul: sdu: {:?}", defragbuf.buffer.dump_bin());
@@ -1552,7 +1604,7 @@ impl UmacBs {
             prim.pdu.get_len()
         };
         if pdu_len_bits > prim.pdu.get_len() {
-            tracing::warn!("truncating MAC-END-HU len from {} to {}", pdu_len_bits, prim.pdu.get_len());
+            tracing::debug!("truncating MAC-END-HU len from {} to {}", pdu_len_bits, prim.pdu.get_len());
             pdu_len_bits = prim.pdu.get_len();
         }
 
@@ -1587,6 +1639,7 @@ impl UmacBs {
             self.scheduler_for(carrier_num).dump_ul_schedule_full(true);
             return;
         };
+        self.note_packet_channel_uplink(queue, carrier_num, msg_dltime, TetraAddress::issi(slot_owner), false);
         // Continuation of an encrypted PDU: this fragment is encrypted with its own subslot's key stream.
         let encrypted = self.defrag.get_aie_info(slot_owner, msg_dltime).is_some();
         if encrypted && !self.ul_decrypt(&mut prim.pdu, carrier_num, msg_dltime, Self::ul_kss_offset(prim.logical_channel, prim.block_num), slot_owner) {
@@ -1601,19 +1654,7 @@ impl UmacBs {
         };
 
         // Handle reservation if present
-        if let Some(res_req) = &pdu.reservation_req {
-            let grant_result = self
-                .scheduler_for_mut(carrier_num)
-                .ul_process_cap_req(msg_dltime.t, defragbuf.addr, res_req);
-            if let Some((grant, usage_marker)) = grant_result {
-                // Schedule grant — marker propagates into the MAC-RESOURCE ACK
-                // so the MS can tag its reservation when continuing the burst.
-                self.scheduler_for_mut(carrier_num)
-                    .dl_enqueue_grant(msg_dltime.t, defragbuf.addr, grant, usage_marker);
-            } else {
-                tracing::warn!("rx_mac_end_hu: No grant for reservation request {:?}", res_req);
-            }
-        };
+        self.answer_reservation_requirement(carrier_num, msg_dltime, defragbuf.addr, pdu.reservation_req, false, false);
 
         // Pass completed block to LLC
         tracing::debug!("rx_mac_end_hu: sdu: {:?}", defragbuf.buffer.dump_bin());
@@ -1920,13 +1961,21 @@ impl UmacBs {
             .dl_enqueue_tma_for_link(prim.link_id, pdu, sdu, prim.tx_reporter);
     }
 
-    fn rx_ul_tma_unitdata_req_carrier(&mut self, _queue: &mut MessageQueue, message: SapMsg) {
+    fn rx_ul_tma_unitdata_req_carrier(&mut self, queue: &mut MessageQueue, message: SapMsg) {
         tracing::trace!("rx_ul_tma_unitdata_req");
 
         let SapMsgInner::TmaUnitdataReq(prim) = message.msg else {
             tracing::error!("BUG: unexpected message or state -- routing error");
             return;
         };
+        // The advanced link is between one MS and the station, and never steals from speech
+        if !prim.stealing_permission
+            && prim.main_address.ssi_type != SsiType::Gssi
+            && let Some(pdu_type) = Self::advanced_link_pdu_type(&prim.pdu)
+        {
+            self.send_advanced_link_pdu(prim, pdu_type);
+            return;
+        }
         let preferred_carrier = prim.carrier_num.unwrap_or_else(|| self.main_carrier());
         let mut sdu = prim.pdu;
 
@@ -1946,6 +1995,8 @@ impl UmacBs {
                 .unwrap_or(preferred_carrier);
             let traffic_ts = match requested_ts {
                 Some(ts) if self.scheduler_for(requested_carrier).can_deliver_stealing(ts) => Some(ts),
+                // A packet data channel is always in signalling mode, there is nothing to steal from
+                Some(ts) if self.scheduler_for(requested_carrier).is_pdch(ts) => None,
                 Some(ts) => {
                     tracing::warn!(
                         "rx_ul_tma_unitdata_req: stealing requested for carrier={} ts {} without active DL circuit, falling back to MCCH",
@@ -2083,11 +2134,22 @@ impl UmacBs {
         }
 
         let encryption_mode = prim.air_interface_encryption.map(|v| (v != 0) as u8).unwrap_or_else(|| self.dl_encryption_mode(prim.main_address));
+        let individual = prim.main_address.ssi_type != SsiType::Gssi;
+        let on_pdch = individual && self.channel_scheduler.pdch_of(prim.main_address.ssi).is_some();
+        let chan_alloc = prim.chan_alloc.filter(|ca| {
+            // With stealing permission an allocation without a usage marker only names the slot to
+            // steal from. It is no order to go there once nothing can be stolen.
+            let names_stealing_slot = prim.stealing_permission && ca.usage.is_none();
+            // SNDCP sends an MS back to common control. On common control there is nothing to leave.
+            let releases = ca.alloc_type == ChanAllocType::QuitAndGo && ca.usage.is_none() && !ca.timeslots.contains(&true);
+            !names_stealing_slot && !(releases && !on_pdch && prim.link_id <= 1)
+        });
         // Packet data: SNDCP moves an MS to a packet data channel with an allocation that carries no
         // usage marker. Any other allocation sent to that MS (SNDCP's end-of-data QuitAndGo, or a
         // traffic channel for a call) takes it off again.
-        let pdch_ts = prim.chan_alloc.as_ref().and_then(|ca| self.pdch_timeslot(ca));
-        let leaves_pdch = pdch_ts.is_none() && prim.chan_alloc.is_some() && prim.main_address.ssi_type != SsiType::Gssi;
+        let pdch_ts = chan_alloc.as_ref().filter(|_| individual).and_then(|ca| self.pdch_timeslot(ca));
+        let released = chan_alloc.as_ref().is_some_and(|ca| ca.alloc_type == ChanAllocType::QuitAndGo && ca.usage.is_none());
+        let leaves_pdch = pdch_ts.is_none() && chan_alloc.is_some() && individual;
         if let Some(ts) = pdch_ts {
             // If a call holds the slot, withhold the move rather than send the MS into traffic: it
             // stays where it is and asks again.
@@ -2102,10 +2164,10 @@ impl UmacBs {
                 }
                 return;
             }
-        } else if let Some(chan_alloc) = &prim.chan_alloc {
+        } else if let Some(chan_alloc) = &chan_alloc {
             self.note_traffic_encryption(prim.main_address, chan_alloc, encryption_mode != 0);
         }
-        let (usage_marker, mac_chan_alloc) = if let Some(chan_alloc) = prim.chan_alloc {
+        let (usage_marker, mac_chan_alloc) = if let Some(chan_alloc) = chan_alloc {
             let carrier_num = chan_alloc.carrier.unwrap_or(preferred_carrier);
             let Some(mac_chan_alloc) = self.cmce_to_mac_chanalloc(&chan_alloc, carrier_num) else {
                 if let Some(tx_reporter) = prim.tx_reporter {
@@ -2155,9 +2217,56 @@ impl UmacBs {
         // on (or off) the packet data channel, and the scheduler routes and advertises accordingly.
         if let Some(ts) = pdch_ts {
             self.channel_scheduler.pdch_join(ts, prim.main_address.ssi);
-        } else if leaves_pdch {
+        } else if released {
             self.channel_scheduler.pdch_leave(prim.main_address.ssi);
+        } else if leaves_pdch {
+            self.channel_scheduler.pdch_lost(prim.main_address.ssi, "allocated another channel");
+            self.report_left_packet_channel(queue);
         }
+    }
+
+    /// The type of a PDU of the advanced link, None for any other.
+    fn advanced_link_pdu_type(tm_sdu: &BitBuffer) -> Option<LlcPduType> {
+        tm_sdu
+            .peek_bits_startoffset(0, 4)
+            .and_then(|t| LlcPduType::try_from(t).ok())
+            .filter(|t| {
+                matches!(
+                    t,
+                    LlcPduType::AlSetup | LlcPduType::AlDataAlFinal | LlcPduType::AlAckAlRnr | LlcPduType::AlReconnect | LlcPduType::AlDisc
+                )
+            })
+    }
+
+    /// Queues a PDU of the advanced link. That link exists on the packet data channel of the MS (TS
+    /// 100 392-2 clause 28.3.4.2), so a segment is only sent there; the LLC repeats it if the MS
+    /// comes back. The PDUs that control the link otherwise go where the MS was last heard.
+    fn send_advanced_link_pdu(&mut self, prim: TmaUnitdataReq, pdu_type: LlcPduType) {
+        let addr = prim.main_address;
+        if pdu_type == LlcPduType::AlDataAlFinal && self.channel_scheduler.pdch_of(addr.ssi).is_none() {
+            tracing::debug!("send_advanced_link_pdu: {} is on no packet data channel, discarding a segment", addr);
+            if let Some(tx_reporter) = prim.tx_reporter {
+                tx_reporter.mark_discarded();
+            }
+            return;
+        }
+        let encryption_mode = prim.air_interface_encryption.map(|v| (v != 0) as u8).unwrap_or_else(|| self.dl_encryption_mode(addr));
+        let mut pdu = MacResource {
+            fill_bits: false,
+            pos_of_grant: 0,
+            encryption_mode,
+            random_access_flag: false,
+            length_ind: 0,
+            addr: Some(addr),
+            event_label: None,
+            usage_marker: None,
+            power_control_element: None,
+            slot_granting_element: None,
+            chan_alloc_element: None,
+        };
+        pdu.update_len_and_fill_ind(prim.pdu.get_len());
+        self.channel_scheduler
+            .dl_enqueue_tma_for_link(prim.link_id, pdu, prim.pdu, prim.tx_reporter);
     }
 
     fn rx_tma_prim(&mut self, queue: &mut MessageQueue, message: SapMsg) {
@@ -2451,7 +2560,7 @@ impl UmacBs {
     //     queue.push_back(m);
     // }
 
-    fn rx_control_circuit_open(&mut self, _queue: &mut MessageQueue, prim: CallControl) {
+    fn rx_control_circuit_open(&mut self, queue: &mut MessageQueue, prim: CallControl) {
         let CallControl::Open(circuit) = prim else {
             tracing::error!("BUG: unexpected message or state -- routing error");
             return;
@@ -2512,6 +2621,7 @@ impl UmacBs {
                 dl_media_source: circuit.dl_media_source,
             };
             self.scheduler_for_mut(carrier_num).create_circuit(d, c);
+            self.report_left_packet_channel(queue);
 
             // Do NOT arm the UL inactivity (stuck-transmitter) timer merely because a
             // UL-capable circuit was opened. A UL circuit is a shared resource; opening it
@@ -3024,6 +3134,7 @@ impl TetraEntityTrait for UmacBs {
         // This is basically the _previous_ timeslot
         let mut slots = Vec::with_capacity(1 + self.secondary_channel_schedulers.len());
         slots.push(self.channel_scheduler.finalize_ts_for_tick());
+        self.report_left_packet_channel(queue);
         for scheduler in &mut self.secondary_channel_schedulers {
             if let Some(slot) = scheduler.finalize_secondary_ts_for_tick() {
                 slots.push(slot);

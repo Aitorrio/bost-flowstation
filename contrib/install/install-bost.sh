@@ -14,7 +14,7 @@
 #                       Dashboard OTA channel is set to match (stable↔main, beta↔beta).
 #   BOST_REPO           git URL (default: https://github.com/Aitorrio/bost-flowstation.git)
 #   BOST_FORCE_CLEAN=1  delete source tree and re-clone (keeps /etc/flowstation)
-#   BOST_USE_DEB=1      prefer .deb asset if available (optional)
+#   BOST_USE_DEB=1      reserved, warns and still builds from source
 #   BOST_SKIP_BUILD=1   skip cargo build (use existing binary)
 #   BOST_SKIP_TETRA_CODEC=1  skip outerplane ACELP lib (LST voice / Asterisk feature off)
 #   BOST_DASH_PORTS     standard (80→443) or high (HTTPS 8443 only); prompted on TTY if unset
@@ -307,6 +307,12 @@ dash = (
 )
 if not has_live_dashboard:
     text = text.rstrip() + "\n" + dash
+# A new station follows its Brew server for telemetry and control: the addresses come with the
+# Brew login (automatic = true). Nothing connects without a Brew login over TLS and a server
+# that names an address for it, and Fleet Control stays off.
+for link in ("telemetry", "command"):
+    if not re.search(r'(?m)^\[%s\]\s*$' % link, text):
+        text = text.rstrip() + "\n\n[%s]\nautomatic = true\n" % link
 open(path, "w", encoding="utf-8").write(text)
 PY
   else
@@ -347,6 +353,13 @@ username = "admin"
 password = "1234"
 source_dir = "/opt/bost-flowstation"
 ota_channel = "${OTA_CHANNEL}"
+
+# Telemetry and control follow the Brew server (the addresses come with the Brew login).
+[telemetry]
+automatic = true
+
+[command]
+automatic = true
 EOF
   fi
   cp "$CFG_PATH" "${CFG_PATH}.fallback"

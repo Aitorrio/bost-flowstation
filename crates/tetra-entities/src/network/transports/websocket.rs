@@ -206,7 +206,7 @@ fn md5_hex(input: &str) -> String {
 }
 
 /// Parse a "Digest realm=..., nonce=..., ..." challenge into key-value pairs
-fn parse_digest_challenge(header: &str) -> HashMap<String, String> {
+pub(crate) fn parse_digest_challenge(header: &str) -> HashMap<String, String> {
     let mut params = HashMap::new();
     let s = header.strip_prefix("Digest ").unwrap_or(header);
     for part in s.split(',') {
@@ -308,7 +308,7 @@ fn read_http_response(stream: &mut AuthStream) -> Result<String, NetworkError> {
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
-fn build_digest_response(
+pub(crate) fn build_digest_response(
     username: &str,
     password: &str,
     realm: &str,
@@ -364,6 +364,8 @@ pub struct WebSocketTransport {
     server_brew_version: u8,
     /// Brew extensions offered by the server in the last WebSocket upgrade response
     server_brew_extensions: Vec<String>,
+    /// `X-Brew-Telemetry` and `X-Brew-Control` of the last WebSocket upgrade response
+    server_brew_links: (Option<String>, Option<String>),
 }
 
 impl WebSocketTransport {
@@ -380,6 +382,7 @@ impl WebSocketTransport {
             ping_seq: 0,
             server_brew_version: 0,
             server_brew_extensions: Vec::new(),
+            server_brew_links: (None, None),
         }
     }
 
@@ -508,6 +511,16 @@ impl WebSocketTransport {
     }
 }
 
+/// Only a rejected WebSocket upgrade counts. The initial HTTP 401 challenge in
+/// Brew's separate Digest exchange is part of a normal login.
+fn handshake_error<R: tungstenite::handshake::HandshakeRole>(error: tungstenite::HandshakeError<R>) -> NetworkError {
+    match error {
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))
+            if response.status() == tungstenite::http::StatusCode::UNAUTHORIZED => NetworkError::WebSocketUnauthorized,
+        other => NetworkError::ConnectionFailed(format!("WebSocket connect failed: {other}")),
+    }
+}
+
 impl NetworkTransport for WebSocketTransport {
     fn connect(&mut self) -> Result<(), NetworkError> {
         // Drop any existing connection
@@ -582,8 +595,7 @@ impl NetworkTransport for WebSocketTransport {
             None
         };
 
-        let (ws, response) = tungstenite::client_tls_with_config(request, tcp, None, connector)
-            .map_err(|e| NetworkError::ConnectionFailed(format!("WebSocket connect failed: {}", e)))?;
+        let (ws, response) = tungstenite::client_tls_with_config(request, tcp, None, connector).map_err(handshake_error)?;
 
         // Brew version source. Preferred: an authoritative version the server advertises in the
         // 101 upgrade response (we offer "X-Brew-Version: 1", which a conformant server may echo).
@@ -624,6 +636,12 @@ impl NetworkTransport for WebSocketTransport {
                 self.server_brew_extensions
             );
         }
+
+        // The addresses of the telemetry and the control listener, when the server gives them
+        // to this login (`link-announce`). Like the extensions they belong to this upgrade only.
+        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
+        self.server_brew_links =
+            (header(tetra_config::bluestation::X_BREW_TELEMETRY), header(tetra_config::bluestation::X_BREW_CONTROL));
 
         tracing::debug!("WebSocketTransport: WebSocket connected");
 
@@ -825,11 +843,33 @@ impl NetworkTransport for WebSocketTransport {
     fn server_brew_extensions(&self) -> &[String] {
         &self.server_brew_extensions
     }
+
+    fn server_brew_links(&self) -> (Option<&str>, Option<&str>) {
+        (self.server_brew_links.0.as_deref(), self.server_brew_links.1.as_deref())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_brew_extensions, parse_ca_certs};
+    use super::{NetworkError, handshake_error, parse_brew_extensions, parse_ca_certs};
+
+    #[test]
+    fn only_a_websocket_401_is_an_authentication_failure() {
+        use tungstenite::{ClientHandshake, Error, HandshakeError, http::Response};
+
+        type UpgradeError = HandshakeError<ClientHandshake<std::io::Cursor<Vec<u8>>>>;
+        let rejected = |status: u16| {
+            let response = Response::builder().status(status).body(Some(b"private body".to_vec())).unwrap();
+            handshake_error(UpgradeError::Failure(Error::Http(response)))
+        };
+        let error = rejected(401);
+        assert!(matches!(error, NetworkError::WebSocketUnauthorized));
+        assert!(error.to_string().contains("HTTP 401"));
+        assert!(!error.to_string().contains("private body"));
+        for status in [403, 404, 429, 503] {
+            assert!(matches!(rejected(status), NetworkError::ConnectionFailed(_)));
+        }
+    }
 
     #[test]
     fn ca_cert_files_are_read_as_der_or_pem() {

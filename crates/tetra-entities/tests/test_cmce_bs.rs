@@ -700,15 +700,15 @@ fn test_individual_connect_mcch_fallback_uses_linkless_delivery() {
 }
 
 #[test]
-#[ignore = "Brew connect-signaling rider, not dual-carrier: the Brew-routed setup is rejected before \
-NetworkCircuitSetupRequest because this harness doesn't wire the backhaul state + source/destination \
-ISSI whitelist the Brew gates require (see setup.rs). Belongs in its own PR with on-radio validation; \
-re-enable it there."]
 fn test_brew_connect_request_mcch_fallback_uses_linkless_delivery() {
     debug::setup_logging_verbose();
 
     let dltime = TdmaTime { h: 0, m: 1, f: 1, t: 1 };
-    let mut test = ComponentTest::new(StackMode::Bs, Some(dltime));
+    // Brew is a message sink here. Model its live transport explicitly so CMCE
+    // can route the setup without starting a worker or opening a socket.
+    let mut config = ComponentTest::get_default_test_config(StackMode::Bs);
+    config.brew = Some(test_brew_cfg());
+    let mut test = ComponentTest::from_config(config, Some(dltime));
 
     let components = vec![TetraEntity::Cmce];
     let sinks = vec![TetraEntity::Mle, TetraEntity::Umac, TetraEntity::Brew];
@@ -716,6 +716,11 @@ fn test_brew_connect_request_mcch_fallback_uses_linkless_delivery() {
 
     let calling_issi = 1000001;
     let remote_issi = 16777184;
+    {
+        let mut state = test.config.state_write();
+        state.brew_link_up = true;
+        state.subscribers.register(calling_issi);
+    }
 
     test.submit_message(build_individual_u_setup_msg_with_mode(calling_issi, remote_issi, true));
     test.run_stack(Some(1));
@@ -728,6 +733,8 @@ fn test_brew_connect_request_mcch_fallback_uses_linkless_delivery() {
             _ => None,
         })
         .expect("expected Brew setup request for non-local individual destination");
+    assert_eq!(network_call.source_issi, calling_issi);
+    assert_eq!(network_call.destination, remote_issi);
 
     test.submit_message(SapMsg {
         sap: Sap::Control,

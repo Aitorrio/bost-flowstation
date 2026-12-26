@@ -94,6 +94,13 @@ pub trait NetworkTransport: Send {
     fn server_brew_extensions(&self) -> &[String] {
         &[]
     }
+
+    /// The telemetry and the control address the server gave in the last connect response
+    /// (`X-Brew-Telemetry`, `X-Brew-Control`; see `link-announce`), as sent. `None` without the
+    /// header. WebSocketTransport overrides this.
+    fn server_brew_links(&self) -> (Option<&str>, Option<&str>) {
+        (None, None)
+    }
 }
 
 /// Factory trait for creating transport instances
@@ -132,6 +139,8 @@ pub struct NetworkMessage {
 #[derive(Debug, Clone)]
 pub enum NetworkError {
     ConnectionFailed(String),
+    /// The WebSocket upgrade returned HTTP 401. Never retain the server's headers or body.
+    WebSocketUnauthorized,
     SendFailed(String),
     ReceiveFailed(String),
     SerializationError(String),
@@ -144,6 +153,7 @@ impl std::fmt::Display for NetworkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NetworkError::ConnectionFailed(msg) => write!(f, "Connection failed: {}", msg),
+            NetworkError::WebSocketUnauthorized => write!(f, "WebSocket connection failed: HTTP 401 Unauthorized"),
             NetworkError::SendFailed(msg) => write!(f, "Send failed: {}", msg),
             NetworkError::SerializationError(msg) => write!(f, "Serialization error: {}", msg),
             NetworkError::InvalidService(msg) => write!(f, "Invalid service: {}", msg),

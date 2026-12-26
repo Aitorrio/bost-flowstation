@@ -5,6 +5,7 @@ use tetra_core::Direction;
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{BitBuffer, Layer2Service, PhyBlockNum, PhysicalChannel, Sap, SsiType, TdmaTime, TetraAddress, TxReporter, debug};
 use tetra_entities::umac::umac_bs::UmacBs;
+use tetra_pdus::umac::enums::basic_slotgrant_cap_alloc::BasicSlotgrantCapAlloc;
 use tetra_pdus::umac::enums::basic_slotgrant_granting_delay::BasicSlotgrantGrantingDelay;
 use tetra_pdus::umac::enums::reservation_requirement::ReservationRequirement;
 use tetra_pdus::umac::pdus::mac_access::MacAccess;
@@ -2843,4 +2844,318 @@ fn test_access_without_capacity_request_with_downlink_traffic_queues_no_acknowle
         resources_for_listener(&slots, 2).iter().all(|pdu| !pdu.random_access_flag),
         "an access during downlink traffic must not be acknowledged later, out of context"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Packet data channel: an assigned control channel on TS4 (TS 100 392-2 clause 28.3.4).
+//
+// Field case 2026-12-23: a radio opening its WAP browser went to the channel, asked there for
+// capacity with MAC-ACCESS PDUs without a TM-SDU, and later came back to the MCCH by itself while
+// the station still answered it on TS4.
+// ---------------------------------------------------------------------------------------------
+
+const PACKET_TS: u8 = 4;
+/// BL-UDATA: nothing to acknowledge, so the MAC adds no grant of its own.
+const UNACKNOWLEDGED: &str = "0010010110000111000000000010001000111000";
+const BL_ACK: &str = "00110";
+
+fn data_radio() -> TetraAddress {
+    TetraAddress::issi(2320972)
+}
+
+/// The allocation with which SNDCP sends a radio to the packet data channel.
+fn to_packet_channel() -> CmceChanAllocReq {
+    CmceChanAllocReq {
+        usage: None,
+        carrier: None,
+        timeslots: [false, false, false, true],
+        alloc_type: ChanAllocType::Replace,
+        ul_dl_assigned: UlDlAssignment::Both,
+        cell_change: false,
+    }
+}
+
+/// The allocation with which SNDCP sends it back to common control.
+fn back_to_common_control() -> CmceChanAllocReq {
+    CmceChanAllocReq {
+        timeslots: [false; 4],
+        alloc_type: ChanAllocType::QuitAndGo,
+        ..to_packet_channel()
+    }
+}
+
+fn signalling_req(link_id: u32, sdu: &str, chan_alloc: Option<CmceChanAllocReq>, tx_reporter: Option<TxReporter>) -> SapMsg {
+    let mut message = stealing_req(data_radio(), sdu, None, chan_alloc, tx_reporter);
+    let SapMsgInner::TmaUnitdataReq(req) = &mut message.msg else {
+        unreachable!()
+    };
+    req.link_id = link_id;
+    req.stealing_permission = false;
+    message
+}
+
+/// An uplink subslot with a MAC-ACCESS of the radio.
+fn data_radio_access(reservation: Option<ReservationRequirement>, sdu: &str) -> SapMsg {
+    let mut uplink = BitBuffer::new_autoexpand(92);
+    let mut pdu = MacAccess {
+        fill_bits: true,
+        encrypted: false,
+        addr: Some(data_radio()),
+        event_label: None,
+        length_ind: None,
+        frag_flag: None,
+        reservation_req: None,
+    };
+    if reservation.is_some() {
+        pdu.frag_flag = Some(false);
+        pdu.reservation_req = reservation;
+    } else {
+        // Type, fill bit, encryption, address type, address, optional field flag, length: 36 bits
+        pdu.length_ind = Some((36 + sdu.len()).div_ceil(8) as u8);
+    }
+    pdu.to_bitbuf(&mut uplink);
+    for bit in sdu.chars() {
+        uplink.write_bits((bit == '1') as u64, 1);
+    }
+    if uplink.get_pos() < 92 {
+        uplink.write_bits(1, 1);
+        uplink.write_zeroes(92 - uplink.get_pos());
+    }
+    uplink.seek(0);
+    let mut message = listener_access(ReservationRequirement::Req1Slot);
+    let SapMsgInner::TmvUnitdataInd(ind) = &mut message.msg else {
+        unreachable!()
+    };
+    ind.pdu = uplink;
+    message
+}
+
+/// A station whose data radio has been sent to the packet data channel, at a tick at which the
+/// uplink slot that comes in is one of that channel.
+fn radio_on_packet_channel() -> ComponentTest {
+    debug::setup_logging_verbose();
+    let mut test = ComponentTest::new(StackMode::Bs, Some(TdmaTime { h: 0, m: 1, f: 1, t: 2 }));
+    test.populate_entities(
+        vec![TetraEntity::Umac],
+        vec![TetraEntity::Lmac, TetraEntity::Llc, TetraEntity::Sndcp, TetraEntity::Cmce],
+    );
+    test.submit_message(signalling_req(1, UNACKNOWLEDGED, Some(to_packet_channel()), None));
+    test.run_stack(Some(8));
+    let slots = downlink_slots(test.dump_sinks());
+    let (ts, sent) = resources_for_data_radio(&slots).pop().expect("the allocation goes out");
+    assert_eq!(ts, 1);
+    assert!(sent.chan_alloc_element.is_some());
+    assert!(umac_of(&mut test).channel_scheduler.is_pdch(PACKET_TS));
+    test
+}
+
+/// The MAC-RESOURCE PDUs for the data radio with the timeslot they went out on. Their TM-SDU is
+/// not looked at.
+fn resources_for_data_radio(slots: &[tetra_saps::tmv::TmvUnitdataReqSlot]) -> Vec<(u8, MacResource)> {
+    slots
+        .iter()
+        .flat_map(|slot| [(slot.ts.t, &slot.blk1), (slot.ts.t, &slot.blk2)])
+        .filter_map(|(ts, block)| Some((ts, block_mac_resource_for(block, data_radio())?)))
+        .collect()
+}
+
+fn left_packet_channel(msgs: &[SapMsg]) -> Vec<u32> {
+    msgs.iter()
+        .filter_map(|msg| match &msg.msg {
+            SapMsgInner::MsLeftPacketChannel { issi } => {
+                assert_eq!(msg.dest, TetraEntity::Sndcp);
+                Some(*issi)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn test_capacity_request_on_the_packet_channel_is_granted_and_stays_in_the_mac() {
+    let mut test = radio_on_packet_channel();
+
+    test.submit_message(data_radio_access(Some(ReservationRequirement::Req2Slots), ""));
+    test.run_stack(Some(4));
+    let msgs = test.dump_sinks();
+    assert!(!msgs.iter().any(|msg| msg.dest == TetraEntity::Llc), "there is nothing in it for the LLC");
+    assert!(left_packet_channel(&msgs).is_empty());
+
+    let answers = resources_for_data_radio(&downlink_slots(msgs));
+    assert_eq!(answers.len(), 1);
+    let (ts, answer) = &answers[0];
+    assert_eq!(*ts, PACKET_TS);
+    assert!(answer.random_access_flag, "it came in by random access");
+    assert!(answer.usage_marker.is_none(), "usage markers belong to traffic channels");
+    let grant = answer.slot_granting_element.as_ref().expect("the radio gets its slots");
+    assert_eq!(grant.capacity_allocation, BasicSlotgrantCapAlloc::Grant2Slots);
+}
+
+/// Reserved access is not acknowledged (clause 23.5.2), only random access is.
+#[test]
+fn test_access_in_a_reserved_subslot_of_the_packet_channel_is_no_random_access() {
+    let mut test = radio_on_packet_channel();
+
+    test.submit_message(data_radio_access(Some(ReservationRequirement::Req1Subslot), ""));
+    test.run_stack(Some(4));
+    let answers = resources_for_data_radio(&downlink_slots(test.dump_sinks()));
+    let grant = answers[0].1.slot_granting_element.as_ref().expect("the radio gets its subslot");
+    assert_eq!(grant.capacity_allocation, BasicSlotgrantCapAlloc::FirstSubslotGranted);
+    assert_eq!(grant.granting_delay, BasicSlotgrantGrantingDelay::CapAllocAtNextOpportunity);
+
+    test.submit_message(data_radio_access(Some(ReservationRequirement::Req1Slot), BL_ACK));
+    test.run_stack(Some(4));
+    let msgs = test.dump_sinks();
+    assert!(msgs.iter().any(|msg| msg.dest == TetraEntity::Llc));
+    let answers = resources_for_data_radio(&downlink_slots(msgs));
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].1.slot_granting_element.is_some());
+    assert!(!answers[0].1.random_access_flag);
+
+    // Without a request there is nothing to answer at all. The granted slot goes unused.
+    test.submit_message(data_radio_access(None, BL_ACK));
+    test.run_stack(Some(4));
+    let msgs = test.dump_sinks();
+    assert!(msgs.iter().any(|msg| msg.dest == TetraEntity::Llc));
+    assert!(resources_for_data_radio(&downlink_slots(msgs)).is_empty());
+}
+
+/// The radio's own messages show where it is: heard on the MCCH, it is no longer on the packet
+/// data channel, whatever the last allocation said.
+#[test]
+fn test_radio_heard_on_the_mcch_is_answered_there_again() {
+    let mut test = radio_on_packet_channel();
+    test.submit_message(signalling_req(1, UNACKNOWLEDGED, None, None));
+    test.run_stack(Some(4));
+    let answers = resources_for_data_radio(&downlink_slots(test.dump_sinks()));
+    assert_eq!(answers.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(), [PACKET_TS]);
+
+    test.run_stack(Some(1)); // the next uplink slot is one of the MCCH
+    test.submit_message(data_radio_access(None, BL_ACK));
+    test.run_stack(Some(4));
+    assert_eq!(left_packet_channel(&test.dump_sinks()), [data_radio().ssi]);
+    test.submit_message(signalling_req(1, UNACKNOWLEDGED, None, None));
+    test.run_stack(Some(8));
+    let answers = resources_for_data_radio(&downlink_slots(test.dump_sinks()));
+    assert_eq!(answers.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(), [1]);
+}
+
+/// The LLC acknowledges what came in on TS2 to TS4 with stealing permission and names the slot. On
+/// a packet data channel nothing can be stolen: the acknowledgement goes out as signalling there,
+/// and without an allocation of the channel the radio is on.
+#[test]
+fn test_acknowledgement_on_the_packet_channel_is_plain_signalling() {
+    let mut test = radio_on_packet_channel();
+    let mut ack = stealing_req(data_radio(), BL_ACK, Some((MAIN_CARRIER, PACKET_TS)), None, None);
+    let SapMsgInner::TmaUnitdataReq(req) = &mut ack.msg else {
+        unreachable!()
+    };
+    req.link_id = PACKET_TS as u32;
+    test.submit_message(ack);
+    test.run_stack(Some(4));
+    let msgs = test.dump_sinks();
+    assert!(left_packet_channel(&msgs).is_empty());
+    let sent = resources_for_data_radio(&downlink_slots(msgs));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, PACKET_TS);
+    assert!(sent[0].1.chan_alloc_element.is_none());
+}
+
+/// A timeslot named only to steal from is no order to go there. Without a call on it the message
+/// goes to the MCCH, and the radio is not taken for one on the packet data channel.
+#[test]
+fn test_slot_to_steal_from_is_not_taken_for_a_packet_channel() {
+    debug::setup_logging_verbose();
+    let mut test = ComponentTest::new(StackMode::Bs, Some(TdmaTime { h: 0, m: 1, f: 1, t: 2 }));
+    test.populate_entities(vec![TetraEntity::Umac], vec![TetraEntity::Lmac]);
+    test.submit_message(stealing_req(data_radio(), UNACKNOWLEDGED, None, Some(to_packet_channel()), None));
+    test.run_stack(Some(8));
+    let sent = resources_for_data_radio(&downlink_slots(test.dump_sinks()));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 1);
+    assert!(sent[0].1.chan_alloc_element.is_none());
+    assert!(!umac_of(&mut test).channel_scheduler.is_pdch(PACKET_TS));
+}
+
+/// The end of the data sends a radio on the packet data channel back to common control. One that is
+/// there already gets the message without an allocation.
+#[test]
+fn test_release_is_only_an_allocation_on_the_packet_channel() {
+    let mut test = radio_on_packet_channel();
+    test.submit_message(signalling_req(PACKET_TS as u32, UNACKNOWLEDGED, Some(back_to_common_control()), None));
+    test.run_stack(Some(4));
+    let msgs = test.dump_sinks();
+    assert!(left_packet_channel(&msgs).is_empty(), "SNDCP knows, it was its order");
+    let sent = resources_for_data_radio(&downlink_slots(msgs));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, PACKET_TS);
+    let allocation = sent[0].1.chan_alloc_element.as_ref().expect("back to common control");
+    assert_eq!(allocation.alloc_type, ChanAllocType::QuitAndGo);
+
+    test.submit_message(signalling_req(1, UNACKNOWLEDGED, Some(back_to_common_control()), None));
+    test.run_stack(Some(8));
+    let sent = resources_for_data_radio(&downlink_slots(test.dump_sinks()));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 1);
+    assert!(sent[0].1.chan_alloc_element.is_none());
+}
+
+/// Segments of the advanced link only go out on the packet data channel (clause 28.3.4.2). The LLC
+/// learns that one was not sent and repeats it later.
+#[test]
+fn test_advanced_link_segment_is_only_sent_on_the_packet_channel() {
+    // AL-DATA (1001), then N(S), S(S) and the segment
+    let segment = format!("1001000{}", sdu_bits(190));
+    let mut test = radio_on_packet_channel();
+    let on_channel = TxReporter::new();
+    test.submit_message(signalling_req(PACKET_TS as u32, &segment, None, Some(on_channel.clone())));
+    test.run_stack(Some(4));
+    let sent = resources_for_data_radio(&downlink_slots(test.dump_sinks()));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, PACKET_TS);
+    assert_ne!(sent[0].1.length_ind, 0b111111, "a segment is not fragmented");
+    assert!(on_channel.is_transmitted());
+
+    // The radio comes back to the MCCH by itself
+    test.run_stack(Some(1));
+    test.submit_message(data_radio_access(None, BL_ACK));
+    test.run_stack(Some(4));
+    test.dump_sinks();
+    let gone = TxReporter::new();
+    test.submit_message(signalling_req(PACKET_TS as u32, &segment, None, Some(gone.clone())));
+    test.run_stack(Some(8));
+    assert!(resources_for_data_radio(&downlink_slots(test.dump_sinks())).is_empty());
+    assert!(gone.is_discarded());
+}
+
+/// Voice comes first: a call takes the packet data channel, and so does one for the radio itself.
+/// SNDCP learns that the radio is gone, and what waited for the channel is not lost silently.
+#[test]
+fn test_call_takes_the_packet_channel_and_sndcp_learns_about_it() {
+    let mut test = radio_on_packet_channel();
+    let segment = format!("1001000{}", sdu_bits(190));
+    let waiting = TxReporter::new();
+    test.submit_message(signalling_req(PACKET_TS as u32, &segment, None, Some(waiting.clone())));
+    test.submit_message(open_shared_voice_circuit(PACKET_TS));
+    test.run_stack(Some(1));
+    let msgs = test.dump_sinks();
+    assert_eq!(left_packet_channel(&msgs), [data_radio().ssi]);
+    assert!(waiting.is_discarded());
+    assert!(!umac_of(&mut test).channel_scheduler.is_pdch(PACKET_TS));
+
+    let mut test = radio_on_packet_channel();
+    let to_a_call = CmceChanAllocReq {
+        usage: Some(8),
+        carrier: Some(MAIN_CARRIER),
+        timeslots: [false, true, false, false],
+        ..to_packet_channel()
+    };
+    test.submit_message(signalling_req(1, UNACKNOWLEDGED, Some(to_a_call), None));
+    test.run_stack(Some(4));
+    let msgs = test.dump_sinks();
+    assert_eq!(left_packet_channel(&msgs), [data_radio().ssi]);
+    let sent = resources_for_data_radio(&downlink_slots(msgs));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, PACKET_TS, "the order to leave has to go where the radio still is");
+    assert!(sent[0].1.chan_alloc_element.is_some());
 }

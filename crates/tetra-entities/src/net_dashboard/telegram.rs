@@ -117,7 +117,7 @@ pub fn write_telegram_to_toml(config_path: &str, ov: &TelegramRuntimeOverride) -
 
     let backup = format!("{config_path}.telegram.bak");
     let _ = std::fs::copy(config_path, &backup);
-    std::fs::write(config_path, new_content)
+    super::server::atomic_write(config_path, &new_content)
 }
 
 #[cfg(test)]
