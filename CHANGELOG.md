@@ -4,6 +4,10 @@ Notas para operadores. El dashboard OTA muestra las secciones posteriores a tu v
 
 English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
+## Sin publicar — página RF también a 300 kHz
+
+- **Corregido: la página RF se quedaba vacía con un sample rate de 300 kHz.** El espectro, la cascada, la constelación y los valores de calidad de TX no aparecían nunca, por ejemplo con una µCell a 0,3 MHz. Ahora también se muestran a esa frecuencia de muestreo. La señal emitida no cambia. Probado en simulación, todavía no en una µCell.
+
 ## v0.8.5 — WAP por datos por paquetes, telemetría y control automáticos
 
 - **Fleet Control** conserva el canal automático o manual al guardar otros ajustes de Infraestructura. Si falla la validación o la escritura, se conserva la autorización anterior. El panel distingue el permiso local, los fallos de autenticación y la disponibilidad real del canal. La estación deja de mostrar la oferta del canal de control al desconectarse y comprueba las llamadas de todas las células aunque no haya panel local.

@@ -1221,6 +1221,11 @@ struct TxSignalMonitor {
     fft: std::sync::Arc<dyn rustfft::Fft<RealSample>>,
     fft_buffer: Vec<ComplexSample>,
     window: Vec<RealSample>,
+    /// Consecutive TX blocks collected for one snapshot where a single block is shorter than
+    /// the FFT (450 samples at 300 kHz). Empty at rates whose blocks are long enough.
+    collected: Vec<ComplexSample>,
+    /// The block that continues `collected`.
+    collected_next: fcfb::BlockCount,
     constellation_history: Vec<ComplexSample>,
     last_constellation_carrier: Option<u16>,
     /// Wall-clock time of the next allowed *visual* emission (spectrum + IQ).
@@ -1357,6 +1362,8 @@ impl TxSignalMonitor {
             fft,
             fft_buffer: vec![ComplexSample::ZERO; Self::FFT_LEN],
             window,
+            collected: Vec::new(),
+            collected_next: 0,
             constellation_history: Vec::with_capacity(Self::CONSTELLATION_POINTS),
             last_constellation_carrier: None,
             next_visual_emit: std::time::Instant::now(),
@@ -1384,17 +1391,39 @@ impl TxSignalMonitor {
         now >= self.next_visual_emit || now >= self.next_quality_emit || self.burst.as_ref().is_some_and(|b| b.due(now))
     }
 
-    fn observe(&mut self, samples: &[ComplexSample], _tx_slots: &[TxSlotBits], _block_count: fcfb::BlockCount) {
+    fn observe(&mut self, samples: &[ComplexSample], _tx_slots: &[TxSlotBits], block_count: fcfb::BlockCount) {
         let now = std::time::Instant::now();
         if let Some(burst) = self.burst.as_mut() {
             burst.push(samples, now, self.center_frequency);
         }
         let need_visual = now >= self.next_visual_emit;
         let need_quality = now >= self.next_quality_emit;
-        if (!need_visual && !need_quality) || samples.len() < Self::FFT_LEN {
+        if !need_visual && !need_quality {
+            return;
+        }
+        if samples.len() >= Self::FFT_LEN {
+            self.snapshot(samples, now, need_visual, need_quality);
             return;
         }
 
+        // At low sample rates one block is too short for the FFT: collect consecutive blocks.
+        // The snapshot stays due until it is sent, so the TX path keeps handing blocks over.
+        if block_count != self.collected_next {
+            self.collected.clear();
+        }
+        self.collected_next = block_count + 1;
+        self.collected.extend_from_slice(samples);
+        if self.collected.len() >= Self::FFT_LEN {
+            let collected = std::mem::take(&mut self.collected);
+            self.snapshot(&collected, now, need_visual, need_quality);
+            // Keep the allocation for the next snapshot.
+            self.collected = collected;
+            self.collected.clear();
+        }
+    }
+
+    /// Analyse at least `FFT_LEN` consecutive samples and send the events that are due.
+    fn snapshot(&mut self, samples: &[ComplexSample], now: std::time::Instant, need_visual: bool, need_quality: bool) {
         // ── Power statistics (cheap; needed for both visual & quality) ────
         // Visual needs RMS/peak for the topbar; Quality also needs them
         // (PAPR = peak - rms) and a few derived sums.
@@ -2057,6 +2086,53 @@ mod live_tests {
         assert_eq!(v, orig);
         add_dc_offset(&mut v, ComplexSample { re: 0.01, im: -0.02 });
         assert!((v[0].re - 0.11).abs() < 1e-6 && (v[1].im - 0.38).abs() < 1e-6);
+    }
+
+    /// The RF page gets its spectrum, constellation and TX quality at every sample rate, also
+    /// where one TX block is shorter than the FFT (µCell at 300 kHz: 450 samples).
+    #[test]
+    fn the_rf_page_gets_its_data_at_every_sample_rate() {
+        let carrier = 438_025_000.0;
+        for fs in [300_000.0, 512_000.0, 600_000.0, 1_000_000.0] {
+            let mut planner = FftPlanner::new();
+            let params = fcfb::SynthesisOutputParameters {
+                ifft_size: (fs / 500.0) as usize,
+                center_frequency: carrier,
+                sample_rate: fs,
+                overlap: fcfb::Overlap::O1_4,
+            };
+            let block = fcfb::SynthesisOutputProcessor::new(&mut planner, params).output_block_size();
+            let (sink, source) = crate::net_telemetry::channel::telemetry_channel();
+            let mut m = TxSignalMonitor::new(&mut planner, sink, fs as RealSample, carrier, vec![(1521, carrier)], false);
+            // A tone 10 kHz above the carrier.
+            let tone = |n: usize| {
+                let phase = std::f64::consts::TAU * 10_000.0 * n as f64 / fs;
+                ComplexSample { re: 0.5 * phase.cos() as RealSample, im: 0.5 * phase.sin() as RealSample }
+            };
+            let samples = |b: usize| (b * block..(b + 1) * block).map(tone).collect::<Vec<_>>();
+            // A gap in the blocks must not end up inside one snapshot.
+            m.observe(&samples(0), &[], 0);
+            for b in 7..10 {
+                m.observe(&samples(b), &[], b as fcfb::BlockCount);
+            }
+            let (mut visual, mut quality) = (0, 0);
+            while let Some(event) = source.try_recv() {
+                match event {
+                    TelemetryEvent::TxVisual { spectrum_db_tenths, constellation_iq, .. } => {
+                        visual += 1;
+                        let peak = (0..spectrum_db_tenths.len()).max_by_key(|&i| spectrum_db_tenths[i]).unwrap();
+                        let hz = (peak as f64 - 256.0) * fs / 512.0;
+                        assert!((hz - 10_000.0).abs() <= fs / 512.0, "{fs} Hz: tone seen at {hz} Hz");
+                        // A clean tone falls off by far more than 60 dB; a seam would fill the floor.
+                        assert!(spectrum_db_tenths[peak] - spectrum_db_tenths[0] > 600, "{fs} Hz: a gap inside the snapshot");
+                        assert!(!constellation_iq.is_empty());
+                    }
+                    TelemetryEvent::TxQuality { .. } => quality += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!((visual, quality), (1, 1), "{fs} Hz, blocks of {block} samples");
+        }
     }
 
     /// With the switch off the monitor runs no burst measurement at all (no thread, the TX
