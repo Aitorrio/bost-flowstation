@@ -2,6 +2,10 @@
 
 Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), which the dashboard OTA reads and shows the sections after your current version from. Both files carry the same entries.
 
+## Unreleased — RF page also at 300 kHz
+
+- **Fixed: the RF page stayed empty at a sample rate of 300 kHz.** Spectrum, waterfall, constellation and the TX quality values never appeared, for example with a µCell set to 0.3 MHz. They now show at this rate too. The transmitted signal is not changed. Tested in simulation, not yet on a µCell.
+
 ## v0.8.5 — WAP over packet data, automatic telemetry and control
 
 - **Fleet Control** keeps the automatic or manual channel when saving other Infrastructure settings. If validation or writing fails, the previous consent stays in place. The dashboard distinguishes local consent, rejected logins and actual control channel availability. Disconnecting clears the control channel’s offer. The station checks for calls across all cells even without a local dashboard.
