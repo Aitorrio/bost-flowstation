@@ -1774,6 +1774,8 @@ tr.row-emergency td:first-child{box-shadow:inset 3px 0 0 var(--danger);}
   z-index:500;align-items:center;justify-content:center;padding:16px;
 }
 .modal-overlay.open{display:flex;}
+/* A question or notice is asked from other dialogs too (Update in stand-by): always in front. */
+#svc-confirm-modal{z-index:510;}
 .modal{
   background:var(--bg2);border:1px solid var(--border2);
   border-radius:var(--r);padding:22px;

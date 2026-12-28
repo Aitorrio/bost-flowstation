@@ -2,9 +2,11 @@
 
 Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), which the dashboard OTA reads and shows the sections after your current version from. Both files carry the same entries.
 
-## Unreleased — RF page also at 300 kHz
+## Unreleased — RF page also at 300 kHz, update of a suspended station
 
 - **Fixed: the RF page stayed empty at a sample rate of 300 kHz.** Spectrum, waterfall, constellation and the TX quality values never appeared, for example with a µCell set to 0.3 MHz. They now show at this rate too. The transmitted signal is not changed. Tested in simulation, not yet on a µCell.
+- **Fixed: Update did nothing while the station was suspended (RF off).** The window stayed at "Waiting for first status…" for ever. The dashboard had asked a question that was hidden behind that window. Now the question is in front. After the update the station is on air again.
+- **Fixed: Fleet Control held back an update, a restart or a config change of a suspended station.** A call that was up at the moment RF was switched off counted as active until the next restart.
 
 ## v0.8.5 — WAP over packet data, automatic telemetry and control
 
