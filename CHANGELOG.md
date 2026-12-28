@@ -4,9 +4,11 @@ Notas para operadores. El dashboard OTA muestra las secciones posteriores a tu v
 
 English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
-## Sin publicar — página RF también a 300 kHz
+## Sin publicar — página RF también a 300 kHz, actualización de una estación suspendida
 
 - **Corregido: la página RF se quedaba vacía con un sample rate de 300 kHz.** El espectro, la cascada, la constelación y los valores de calidad de TX no aparecían nunca, por ejemplo con una µCell a 0,3 MHz. Ahora también se muestran a esa frecuencia de muestreo. La señal emitida no cambia. Probado en simulación, todavía no en una µCell.
+- **Corregido: la actualización no hacía nada con la estación suspendida (RF apagada).** La ventana se quedaba en «Esperando el primer estado…» para siempre. El dashboard había hecho una pregunta que quedaba oculta detrás de esa ventana. Ahora la pregunta aparece delante. Tras la actualización la estación vuelve a emitir.
+- **Corregido: Fleet Control retenía la actualización, el reinicio o un cambio de configuración de una estación suspendida.** Una llamada activa en el momento de apagar la RF contaba como activa hasta el siguiente reinicio.
 
 ## v0.8.5 — WAP por datos por paquetes, telemetría y control automáticos
 
