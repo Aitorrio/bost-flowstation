@@ -1,4 +1,4 @@
-//! The WAP gateway as set on the page "WAP/Packet data": on or off, and what it shows. Saved in the
+//! The WAP gateway as set on the page "WAP/Packet data": on or off, its timeslots, and what it shows. Saved in the
 //! config and used at once, without a restart.
 
 use tetra_config::bluestation::{CfgWapPage, SharedConfig};
@@ -176,6 +176,18 @@ fn with_enabled(config: &str, enabled: bool) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
+/// The config text with the most timeslots of a packet data channel, everything else as it was
+fn with_timeslots(config: &str, timeslots: i64) -> Result<String, String> {
+    let known = toml::from_str::<toml::Table>(config).ok().is_some_and(|c| section_of(&c).is_some_and(|wap| wap.contains_key("timeslots")));
+    // Versions before `timeslots` do not start with it, and one is the default
+    if timeslots == 1 && !known {
+        return Ok(config.to_string());
+    }
+    let mut doc: DocumentMut = with_section(config, &["timeslots"])?.parse().map_err(|e| format!("config does not parse: {e}"))?;
+    set(section(&mut doc)?, "timeslots", value(timeslots));
+    Ok(doc.to_string())
+}
+
 /// An error of the config in one line: `line 12: duplicate key ...` for the several lines of a
 /// TOML error, anything else as it is
 fn brief(error: &str) -> String {
@@ -194,24 +206,39 @@ pub fn switch(config: &SharedConfig, config_path: &str, body: &str) -> Result<bo
     let json: serde_json::Value = serde_json::from_str(body.trim()).map_err(|e| (400, format!("Invalid JSON: {e}")))?;
     let enabled = json.get("enabled").and_then(|v| v.as_bool()).ok_or((400, "\"enabled\" is missing".to_string()))?;
     let original = std::fs::read_to_string(config_path).map_err(|e| (500, format!("Could not read the configuration: {e}")))?;
+    let changed = with_enabled(&original, enabled).map_err(|e| (409, brief(&e)))?;
+    write_and_apply(config, config_path, &changed, &format!("switched {}", if enabled { "on" } else { "off" }))
+}
+
+/// Sets the most timeslots of a packet data channel (`{"timeslots": 1 to 3}`), saved and applied like
+/// [`switch`]
+pub fn set_timeslots(config: &SharedConfig, config_path: &str, body: &str) -> Result<bool, (u16, String)> {
+    let json: serde_json::Value = serde_json::from_str(body.trim()).map_err(|e| (400, format!("Invalid JSON: {e}")))?;
+    let timeslots = json.get("timeslots").and_then(|v| v.as_i64()).filter(|n| (1..=3).contains(n)).ok_or((400, "\"timeslots\" has to be 1 to 3".to_string()))?;
+    let original = std::fs::read_to_string(config_path).map_err(|e| (500, format!("Could not read the configuration: {e}")))?;
+    let changed = with_timeslots(&original, timeslots).map_err(|e| (409, brief(&e)))?;
+    write_and_apply(config, config_path, &changed, &format!("set to {timeslots} timeslot(s)"))
+}
+
+/// Writes the changed config and applies it to the running station. `what` is for the log.
+fn write_and_apply(config: &SharedConfig, config_path: &str, changed: &str, what: &str) -> Result<bool, (u16, String)> {
     // A config with an error in it is not made worse: the station would start from its fallback.
     // The page shows where the error is (status 409).
-    let changed = with_enabled(&original, enabled).map_err(|e| (409, brief(&e)))?;
-    tetra_config::bluestation::parsing::from_toml_str(&changed)
+    tetra_config::bluestation::parsing::from_toml_str(changed)
         .map_err(|e| e.to_string())
         .and_then(|new| new.validate().map_err(|e| e.to_string()))
         .map_err(|e| (409, brief(&e)))?;
     let _ = std::fs::copy(config_path, format!("{config_path}.wap.bak"));
-    super::server::atomic_write(config_path, &changed).map_err(|e| {
-        tracing::warn!("Dashboard: could not save the WAP switch: {e}");
+    super::server::atomic_write(config_path, changed).map_err(|e| {
+        tracing::warn!("Dashboard: could not save the WAP gateway: {e}");
         (500, "Could not write the configuration. No changes applied.".to_string())
     })?;
     let report = super::server::reload_saved_config(config_path, &Some(config.clone()));
     let applied = report.get("applied").and_then(|v| v.as_bool()) == Some(true);
     if applied {
-        tracing::info!("Dashboard: WAP gateway switched {}", if enabled { "on" } else { "off" });
+        tracing::info!("Dashboard: WAP gateway {what}");
     } else {
-        tracing::info!("Dashboard: WAP gateway saved as {}, the station has to restart for it: {report}", if enabled { "on" } else { "off" });
+        tracing::info!("Dashboard: WAP gateway {what}, the station has to restart for it: {report}");
     }
     Ok(applied)
 }
@@ -417,5 +444,45 @@ mod tests {
         assert!(shared.config().cell.wap_enabled(), "nothing switched");
         assert_eq!(switch(&shared, path, "{}").unwrap_err().0, 400);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_timeslots_are_saved_and_work_at_once() {
+        let dir = std::env::temp_dir().join(format!("wap-timeslots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let path = path.to_str().unwrap();
+        let config = format!("{RUNNING}\n[cell_info.wap_ip]\nenabled = true # on\nport = 9201\n");
+        std::fs::write(path, &config).unwrap();
+        let shared = SharedConfig::from_parts(tetra_config::bluestation::parsing::from_toml_str(&config).unwrap(), None);
+        let shown = |shared: &SharedConfig| crate::packet_data::status_json(shared)["max_timeslots"].clone();
+        assert_eq!(shown(&shared), json!(1));
+
+        assert_eq!(set_timeslots(&shared, path, r#"{"timeslots": 1}"#), Ok(true));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), config, "the default is not written, older versions start with it");
+
+        assert_eq!(set_timeslots(&shared, path, r#"{"timeslots": 3}"#), Ok(true), "without a restart");
+        assert_eq!(shown(&shared), json!(3));
+        let running = shared.config().cell.wap_ip.unwrap();
+        assert!(running.enabled && running.port == 9201 && running.timeslots == 3);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), format!("{config}timeslots = 3\n"));
+        assert_eq!(set_timeslots(&shared, path, r#"{"timeslots": 1}"#), Ok(true));
+        assert_eq!(shown(&shared), json!(1));
+
+        let before = std::fs::read_to_string(path).unwrap();
+        for bad in [r#"{"timeslots": 0}"#, r#"{"timeslots": 4}"#, r#"{"timeslots": "2"}"#, "{}", "x"] {
+            assert_eq!(set_timeslots(&shared, path, bad).unwrap_err().0, 400, "{bad}");
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_timeslots_go_into_the_line_the_config_documents() {
+        let new = with_timeslots(EXAMPLE, 2).unwrap();
+        let changed: Vec<&str> = new.lines().zip(EXAMPLE.lines()).filter(|(new, old)| new != old).map(|(new, _)| new).collect();
+        assert_eq!(new.lines().count(), EXAMPLE.lines().count());
+        assert!(changed.len() == 2 && changed[0] == SECTION && changed[1].starts_with("timeslots                 = 2 "), "{changed:?}");
+        assert!(!tetra_config::bluestation::parsing::from_toml_str(&new).unwrap().cell.wap_enabled(), "does not switch it on");
     }
 }

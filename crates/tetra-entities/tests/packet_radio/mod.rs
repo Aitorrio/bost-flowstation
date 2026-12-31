@@ -58,6 +58,8 @@ pub struct Habits {
     pub roams_with_link: bool,
     /// N.271 in its AL-SETUP: 6 stands for TL-SDUs of 2 048 octets, 5 for 1 024
     pub max_tl_sdu_len: u8,
+    /// Timeslots per frame it is able to work with. It does not receive while it sends.
+    pub timeslots: u8,
 }
 
 impl Habits {
@@ -71,6 +73,15 @@ impl Habits {
             ends_data: false,
             roams_with_link: false,
             max_tl_sdu_len: 6,
+            timeslots: 1,
+        }
+    }
+
+    /// As in the log of a radio with multi-slot packet data
+    pub fn multi_slot() -> Self {
+        Habits {
+            timeslots: 4,
+            ..Habits::field()
         }
     }
 
@@ -83,6 +94,7 @@ impl Habits {
             ends_data: rng.percent(50),
             roams_with_link: rng.percent(50),
             max_tl_sdu_len: 6,
+            timeslots: 1,
         }
     }
 }
@@ -130,6 +142,8 @@ pub struct Radio {
     pub times_on_channel: u32,
     /// How often it left the channel because it did not hear the station on it any more
     pub times_lost: u32,
+    /// Most timeslots its channel had
+    pub widest: usize,
     /// How often the station had no channel for it
     pub rejections: u32,
     /// The address it asks for; without one the station chooses
@@ -138,6 +152,8 @@ pub struct Radio {
     pub refused: Option<u8>,
     /// Frames for which the radio neither listens nor sends
     away: u32,
+    /// Timeslot of the group call it takes part in
+    pub in_call: Option<u8>,
 }
 
 /// About 10 seconds, as the station sends it with the PDP context
@@ -150,12 +166,16 @@ const NSAPI: &str = "0001";
 
 impl Radio {
     pub fn new(issi: u32, habits: Habits, pages: usize, seed: u64) -> Self {
+        let mut advanced = AdvancedLink::new(habits.segment_len, habits.max_tl_sdu_len);
+        if habits.timeslots > 1 {
+            advanced = advanced.with_timeslots(habits.timeslots);
+        }
         Radio {
             issi,
             browser: Browser::new(pages),
             mac: Mac::new(issi, habits.clone()),
             basic: BasicLink::default(),
-            advanced: AdvancedLink::new(habits.segment_len, habits.max_tl_sdu_len),
+            advanced,
             habits,
             rng: Rng::new(seed),
             sndcp: Sndcp::Idle,
@@ -163,10 +183,12 @@ impl Radio {
             n_pdus: VecDeque::new(),
             times_on_channel: 0,
             times_lost: 0,
+            widest: 1,
             rejections: 0,
             static_address: None,
             refused: None,
             away: 0,
+            in_call: None,
         }
     }
 
@@ -174,6 +196,23 @@ impl Radio {
     pub fn with_address(mut self, address: [u8; 4]) -> Self {
         self.static_address = Some(address);
         self
+    }
+
+    /// It has a group attached, and goes to every call of that group
+    pub fn with_group(mut self, gssi: u32) -> Self {
+        self.mac.group = Some(gssi);
+        self
+    }
+
+    pub fn group(&self) -> Option<u32> {
+        self.mac.group
+    }
+
+    /// The group call is over. The radio returns to its packet data (clause 28.3.4.2 e).
+    pub fn leave_call(&mut self, now: TdmaTime) {
+        self.in_call.take().expect("a call");
+        self.mac.go_to(MCCH);
+        self.lost_channel(now);
     }
 
     /// Its user opens the browser after so many frames
@@ -185,6 +224,11 @@ impl Radio {
     /// Timeslot of the channel the radio is on
     pub fn timeslot(&self) -> u8 {
         self.mac.ts
+    }
+
+    /// How many timeslots that channel has
+    pub fn width(&self) -> usize {
+        self.mac.width()
     }
 
     /// The radio leaves its station without a word and is on the MCCH of another one after so many
@@ -199,7 +243,8 @@ impl Radio {
 
     /// The downlink slot `at`; `None` if the radio could not decode it
     pub fn downlink(&mut self, at: TdmaTime, slot: Option<&TmvUnitdataReqSlot>) {
-        if at.t != self.mac.ts {
+        let is_last = at.t == self.mac.ts;
+        if self.in_call.is_some() || !self.mac.is_on(at.t) {
             return;
         }
         if self.away > 0 {
@@ -210,16 +255,23 @@ impl Radio {
         for tm_sdu in &received.tm_sdus {
             self.tm_sdu(at, tm_sdu);
         }
+        if received.group_call.is_some() {
+            self.in_call = received.group_call;
+            return;
+        }
         if received.lost_channel {
             self.times_lost += 1;
             self.lost_channel(at);
         }
-        self.upper_layers(at);
+        self.widest = self.widest.max(self.mac.width());
+        if is_last {
+            self.upper_layers(at);
+        }
     }
 
     /// What the radio sends in the uplink slot `at`
     pub fn uplink(&mut self, at: TdmaTime) -> Option<Burst> {
-        if self.away > 0 {
+        if self.away > 0 || self.in_call.is_some() {
             return None;
         }
         self.mac.uplink(at, &mut self.rng)
@@ -343,9 +395,16 @@ impl Radio {
         }
 
         if self.sndcp == Sndcp::Standby && !self.n_pdus.is_empty() {
-            // SN-DATA TRANSMIT REQUEST: NSAPI, link status, no enhanced service, no optional elements
-            self.basic
-                .send(&format!("{MLE_SNDCP}0110{NSAPI}{}00", self.advanced.is_open() as u8));
+            // SN-DATA TRANSMIT REQUEST: NSAPI, link status, no enhanced service, then the resource
+            // request of a radio that works with several timeslots, or no optional elements
+            let link = self.advanced.is_open() as u8;
+            self.basic.send(&match self.habits.timeslots {
+                1 => format!("{MLE_SNDCP}0110{NSAPI}{link}00"),
+                able => {
+                    let resources = resource_request(self.advanced.timeslots(), able);
+                    format!("{MLE_SNDCP}0110{NSAPI}{link}1{resources}0")
+                }
+            });
             self.sndcp = Sndcp::Requesting;
             self.since = now;
         }
@@ -381,6 +440,12 @@ fn activate_demand(static_address: Option<[u8; 4]>) -> String {
     let start = format!("{MLE_SNDCP}00000001{NSAPI}{address}");
     let rest: String = (0..427).map(|i| if i % 3 == 0 { '1' } else { '0' }).collect();
     start + &rest
+}
+
+/// Resource request (clause 28.4.5.34) as in the field log: symmetric, the most throughput, timeslots
+/// it wants and timeslots it is able to work with
+fn resource_request(timeslots: u8, able: u8) -> String {
+    format!("0111{:02b}{:02b}11", timeslots - 1, able - 1)
 }
 
 /// The bits that `write` puts into a buffer

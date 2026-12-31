@@ -76,12 +76,21 @@ struct TmSdu {
 pub struct Received {
     pub tm_sdus: Vec<String>,
     pub lost_channel: bool,
+    /// Timeslot of a call of its group
+    pub group_call: Option<u8>,
 }
 
 pub struct Mac {
     issi: u32,
+    /// The group it has attached
+    pub group: Option<u32>,
     habits: Habits,
+    /// The highest timeslot of its channel
     pub ts: u8,
+    /// All timeslots of its channel
+    slots: [bool; 4],
+    /// The uplink slots it has sent in lately, and whether they were granted
+    sent: VecDeque<(TdmaTime, bool)>,
     queue: VecDeque<TmSdu>,
     /// What is left of a TM-SDU whose start has been sent
     rest: Option<String>,
@@ -94,9 +103,11 @@ pub struct Mac {
     access_assign: Option<(TdmaTime, AccessAssign)>,
     /// Start of a downlink TM-SDU, and frames since its last fragment
     fragments: Option<(String, u32)>,
+    fragments_for_group: bool,
     /// Channel to go to after the slot granted on the current one
-    next_channel: Option<(u8, TdmaTime)>,
-    invalid_access_assigns: u32,
+    next_channel: Option<([bool; 4], TdmaTime)>,
+    /// For each timeslot, in a row
+    invalid_access_assigns: [u32; 4],
     /// Radio Downlink Counter (clause 23.7.3.1.1.3)
     downlink_counter: i32,
 }
@@ -105,8 +116,11 @@ impl Mac {
     pub fn new(issi: u32, habits: Habits) -> Self {
         Mac {
             issi,
+            group: None,
             habits,
             ts: MCCH,
+            slots: one_slot(MCCH),
+            sent: VecDeque::new(),
             queue: VecDeque::new(),
             rest: None,
             unconfirmed: None,
@@ -115,8 +129,9 @@ impl Mac {
             wait_for_grant: 0,
             access_assign: None,
             fragments: None,
+            fragments_for_group: false,
             next_channel: None,
-            invalid_access_assigns: 0,
+            invalid_access_assigns: [0; 4],
             downlink_counter: RADIO_DOWNLINK_TIMEOUT,
         }
     }
@@ -139,6 +154,7 @@ impl Mac {
     /// Takes back what has not been sent. Another channel has other links.
     pub fn go_to(&mut self, ts: u8) {
         self.ts = ts;
+        self.slots = one_slot(ts);
         self.queue.retain(|sdu| !sdu.advanced);
         self.queue.extend(self.unconfirmed.take().filter(|sdu| !sdu.advanced));
         self.rest = None;
@@ -148,7 +164,46 @@ impl Mac {
         self.access_assign = None;
         self.fragments = None;
         self.next_channel = None;
-        self.invalid_access_assigns = 0;
+        self.invalid_access_assigns = [0; 4];
+    }
+
+    /// Obeys a channel allocation
+    fn change_channel(&mut self, slots: [bool; 4]) {
+        let ts = 1 + slots.iter().rposition(|assigned| *assigned).expect("a timeslot") as u8;
+        if ts != self.ts {
+            self.go_to(ts);
+        } else {
+            // The same channel with more or fewer timeslots: it keeps its links and what it has to
+            // send, and asks for capacity again
+            self.reserved.clear();
+            self.attempt = None;
+            self.wait_for_grant = 0;
+            self.next_channel = None;
+            self.invalid_access_assigns = [0; 4];
+        }
+        self.slots = slots;
+    }
+
+    pub fn is_on(&self, ts: u8) -> bool {
+        self.slots[ts as usize - 1]
+    }
+
+    /// Timeslots of the channel
+    pub fn width(&self) -> usize {
+        self.slots.iter().filter(|assigned| **assigned).count()
+    }
+
+    /// The next slot of the channel (clause 23.3.5: all of them are counted continuously)
+    fn next_slot(&self, slot: TdmaTime) -> TdmaTime {
+        (1..=4).map(|n| slot.add_timeslots(n)).find(|slot| self.is_on(slot.t)).unwrap()
+    }
+
+    /// A half duplex radio without fast switching cannot receive the slot `at` while it sends or
+    /// changes over. An uplink slot is on air two slots after the downlink slot with its number.
+    /// Returns whether it sends in a granted slot, so that the station knows of it.
+    fn is_deaf(&self, at: TdmaTime) -> Option<bool> {
+        let near = |(slot, _): &&(TdmaTime, bool)| (1..=3).contains(&at.diff(*slot));
+        self.sent.iter().filter(near).map(|(_, granted)| *granted).max()
     }
 
     fn address(&self) -> Option<TetraAddress> {
@@ -158,7 +213,7 @@ impl Mac {
     // ---- Uplink -----------------------------------------------------------------------------------
 
     pub fn uplink(&mut self, at: TdmaTime, rng: &mut Rng) -> Option<Burst> {
-        if at.t != self.ts {
+        if !self.is_on(at.t) {
             return None;
         }
         let burst = if let Some(reserved) = self.reserved.remove(&at.to_int()) {
@@ -175,10 +230,16 @@ impl Mac {
         } else {
             self.random_access(at, rng)
         };
-        if let Some((ts, after)) = self.next_channel
+        if let Some(burst) = &burst {
+            self.sent.push_back((at, burst.reserved));
+            if self.sent.len() > 4 {
+                self.sent.pop_front();
+            }
+        }
+        if let Some((slots, after)) = self.next_channel
             && at.diff(after) >= 0
         {
-            self.go_to(ts);
+            self.change_channel(slots);
         }
         burst
     }
@@ -448,7 +509,24 @@ impl Mac {
 
     // ---- Downlink ---------------------------------------------------------------------------------
 
+    /// One of the slots of the channel
     pub fn downlink(&mut self, at: TdmaTime, slot: Option<&TmvUnitdataReqSlot>) -> Received {
+        let deaf = self.is_deaf(at);
+        // What it misses because of a random access is bad luck
+        if deaf == Some(true)
+            && let Some(block) = slot.and_then(|slot| slot.blk1.as_ref())
+            && self.is_addressed(&block.mac_block.to_bitstr(), block.logical_channel)
+        {
+            panic!("a PDU for {} at {at}, while it sends in a slot the station gave it", self.issi);
+        }
+        if at.t != self.ts {
+            let mut received = Received::default();
+            if let Some(slot) = slot.filter(|_| deaf.is_none()) {
+                self.listen(at, slot, &mut received);
+            }
+            return received;
+        }
+        // Once per frame
         self.wait_for_grant = self.wait_for_grant.saturating_sub(1);
         if let Some(attempt) = &mut self.attempt {
             attempt.wait = attempt.wait.saturating_sub(1);
@@ -460,6 +538,9 @@ impl Mac {
             }
         }
         let mut received = Received::default();
+        if deaf.is_some() {
+            return received;
+        }
         // On its channel a radio does not receive a slot with BSCH, except for the one that every
         // channel has in frame 18 (clause 9.5.1b, note)
         let slot = slot.filter(|slot| {
@@ -482,22 +563,36 @@ impl Mac {
             self.fragments = None;
             return received;
         };
+        self.listen(at, slot, &mut received);
+        received
+    }
+
+    /// The start of a PDU in the block is for this radio
+    fn is_addressed(&self, block: &str, channel: LogicalChannel) -> bool {
+        channel == LogicalChannel::SchF
+            && block.starts_with("00")
+            && MacResource::from_bitbuf(&mut BitBuffer::from_bitstr(block))
+                .is_ok_and(|pdu| !pdu.is_null_pdu() && pdu.addr.is_some_and(|addr| addr.ssi == self.issi || Some(addr.ssi) == self.group))
+    }
+
+    fn listen(&mut self, at: TdmaTime, slot: &TmvUnitdataReqSlot, received: &mut Received) {
         if at.f != 18 {
             let mut aach = slot.bbk.as_ref().expect("an AACH in every slot").mac_block.clone();
             let access_assign = AccessAssign::from_bitbuf(&mut aach).expect("a valid AACH");
             let gone = self.ts != MCCH && access_assign.dl_usage != AccessAssignDlUsage::AssignedControl;
-            self.invalid_access_assigns = if gone { self.invalid_access_assigns + 1 } else { 0 };
+            let invalid = &mut self.invalid_access_assigns[at.t as usize - 1];
+            *invalid = if gone { *invalid + 1 } else { 0 };
+            let invalid = *invalid;
             self.access_assign = Some((at, access_assign));
-            if self.invalid_access_assigns == N_208 {
+            if invalid == N_208 {
                 self.go_to(MCCH);
                 received.lost_channel = true;
-                return received;
+                return;
             }
         }
         if let Some(block) = slot.blk1.as_ref().filter(|block| block.logical_channel == LogicalChannel::SchF) {
-            self.block(at, &block.mac_block.to_bitstr(), &mut received);
+            self.block(at, &block.mac_block.to_bitstr(), received);
         }
-        received
     }
 
     /// The PDUs in a MAC block, one after the other (clause 23.4.3.3)
@@ -516,6 +611,16 @@ impl Mac {
                     let end = if fragmented { block.len() } else { end_of(pdu.length_ind) };
                     let sdu = without_fill(&block[at_bit + buf.get_pos()..end], pdu.fill_bits);
                     at_bit = end;
+                    if self.group.is_some() && pdu.addr.map(|addr| addr.ssi) == self.group {
+                        assert!(!sdu.is_empty() && pdu.usage_marker.is_some(), "only calls are sent to the group");
+                        if fragmented {
+                            self.fragments = Some((sdu, 0));
+                            self.fragments_for_group = true;
+                            continue;
+                        }
+                        received.group_call = called_to(pdu.chan_alloc_element);
+                        return;
+                    }
                     if pdu.addr.map(|addr| addr.ssi) != Some(self.issi) {
                         // Fragments that follow belong to the other radio
                         if fragmented {
@@ -533,6 +638,7 @@ impl Mac {
                     if fragmented {
                         assert!(pdu.chan_alloc_element.is_none(), "goes into the MAC-END");
                         self.fragments = Some((sdu, 0));
+                        self.fragments_for_group = false;
                         self.granted(at, pdu.slot_granting_element);
                         continue;
                     }
@@ -551,6 +657,11 @@ impl Mac {
                     let end = end_of(pdu.length_ind);
                     let sdu = without_fill(&block[at_bit + buf.get_pos()..end], pdu.fill_bits);
                     at_bit = end;
+                    if self.fragments.is_some() && self.fragments_for_group {
+                        self.fragments = None;
+                        received.group_call = called_to(pdu.chan_alloc_element);
+                        return;
+                    }
                     if let Some((start, _)) = self.fragments.take() {
                         self.complete(at, start + &sdu, pdu.slot_granting_element, pdu.chan_alloc_element, received);
                     }
@@ -575,18 +686,18 @@ impl Mac {
         let Some(allocation) = allocation else {
             return;
         };
-        let ts = match allocation.alloc_type {
-            ChanAllocType::QuitAndGo if allocation.ts_assigned == [false; 4] => MCCH,
-            _ => 1 + allocation.ts_assigned.iter().position(|assigned| *assigned).expect("a timeslot") as u8,
+        let slots = match allocation.alloc_type {
+            ChanAllocType::QuitAndGo if allocation.ts_assigned == [false; 4] => one_slot(MCCH),
+            _ => allocation.ts_assigned,
         };
-        if ts == self.ts {
+        if slots == self.slots {
             return;
         }
         match self.reserved.last_key_value() {
             Some((slot, _)) if self.habits.acknowledges_before_moving => {
-                self.next_channel = Some((ts, TdmaTime::from_int(*slot)));
+                self.next_channel = Some((slots, TdmaTime::from_int(*slot)));
             }
-            _ => self.go_to(ts),
+            _ => self.change_channel(slots),
         }
     }
 
@@ -601,15 +712,15 @@ impl Mac {
         let linearization = |slot: TdmaTime| slot.f == 18 && (slot.m + slot.t) % 4 == 3;
         let mut slot = match grant.granting_delay {
             BasicSlotgrantGrantingDelay::AllocStartsAtOpportunityInFr18 => {
-                let mut slot = at.add_timeslots(4);
+                let mut slot = self.next_slot(at);
                 while slot.f != 18 {
-                    slot = slot.add_timeslots(4);
+                    slot = self.next_slot(slot);
                 }
                 slot
             }
             BasicSlotgrantGrantingDelay::WaitForAnotherSlotgrantMessage => return,
             BasicSlotgrantGrantingDelay::CapAllocAtNextOpportunity => at,
-            BasicSlotgrantGrantingDelay::DelayNOpportunities(n) => at.add_timeslots(4 * n as i32),
+            BasicSlotgrantGrantingDelay::DelayNOpportunities(n) => (0..n).fold(at, |slot, _| self.next_slot(slot)),
         };
         let mut granted = Vec::new();
         match grant.capacity_allocation {
@@ -618,10 +729,10 @@ impl Mac {
             slots => {
                 for n in 0..REQUIREMENTS[slots as usize - 1] {
                     while n > 0 && linearization(slot) {
-                        slot = slot.add_timeslots(4);
+                        slot = self.next_slot(slot);
                     }
                     granted.push((slot, Reserved::Slot));
-                    slot = slot.add_timeslots(4);
+                    slot = self.next_slot(slot);
                 }
             }
         }
@@ -634,6 +745,16 @@ impl Mac {
         self.reserved
             .extend(granted.into_iter().map(|(slot, reserved)| (slot.to_int(), reserved)));
     }
+}
+
+/// The timeslot of the call that a group is sent to
+fn called_to(alloc: Option<ChanAllocElement>) -> Option<u8> {
+    let alloc = alloc.expect("a call has a channel");
+    alloc.ts_assigned.iter().position(|&set| set).map(|i| i as u8 + 1)
+}
+
+fn one_slot(ts: u8) -> [bool; 4] {
+    std::array::from_fn(|i| i + 1 == ts as usize)
 }
 
 /// Fill bits: a one, then zeros (clause 23.4.3.2)

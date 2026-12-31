@@ -6,7 +6,7 @@ use crate::mm::components::visitors::{GroupForm, Visitors};
 use crate::net_control::{ControlCommand, ControlEndpoint};
 use crate::net_telemetry::{TelemetryEvent, channel::TelemetrySink, events::RadioStateInfo};
 use crate::{MessageQueue, TetraEntityTrait, net_brew};
-use tetra_config::bluestation::{Mni, SharedConfig};
+use tetra_config::bluestation::{Mni, RadioClass, SharedConfig};
 use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::tx_receipt::{TxReporter, TxState};
 use tetra_core::{BitBuffer, Layer2Service, Sap, TdmaTime, TetraAddress, unimplemented_log};
@@ -1513,6 +1513,14 @@ impl MmBs {
         // Store and log class_of_ms
         if let Some(ref class) = pdu.class_of_ms {
             tracing::info!("MS {} class_of_ms: {}", issi, class);
+            let class = RadioClass {
+                multislot: class.multislot_phase_mod,
+                duplex: class.freq_simplex_duplex,
+                fast_switching: class.fast_switching,
+            };
+            if self.config.state_read().radio_classes.get(&issi) != Some(&class) {
+                self.config.state_write().radio_classes.insert(issi, class);
+            }
         }
         // Per ETSI EN 300 392-2 clause 16.9.4: if the MS signals clch_needed=true or
         // common_scch=true, the BS must populate scch_information_and_distribution_on_18th_frame

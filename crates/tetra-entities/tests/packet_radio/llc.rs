@@ -134,6 +134,18 @@ impl AdvancedLink {
         }
     }
 
+    /// The radio works with so many timeslots and asks for them
+    pub fn with_timeslots(mut self, timeslots: u8) -> Self {
+        self.setup.throughput = 7;
+        self.setup.timeslots = Some(timeslots - 1);
+        self
+    }
+
+    /// Timeslots agreed on, or asked for as long as there is no link
+    pub fn timeslots(&self) -> u8 {
+        self.setup.timeslots.unwrap_or(0) + 1
+    }
+
     pub fn is_open(&self) -> bool {
         matches!(self.state, State::Open)
     }

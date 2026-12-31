@@ -223,6 +223,11 @@ impl SubscriberRegistry {
         self.subscribers.keys().copied()
     }
 
+    /// Whether the given ISSI is affiliated to the group.
+    pub fn is_attached_to(&self, issi: u32, gssi: u32) -> bool {
+        self.subscribers.get(&issi).is_some_and(|s| s.attached_groups.contains(&gssi))
+    }
+
     /// Groups the given ISSI is currently affiliated to (empty if not registered).
     /// Used by the SDS path to reach a member of an active group call on the group's
     /// traffic timeslot.
@@ -736,10 +741,25 @@ pub struct AutoLinkReport {
     pub refused: bool,
 }
 
+/// Parts of the "class of MS" (TS 100 392-2 clause 16.10.5) that packet data depends on
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RadioClass {
+    /// Channels with more than one timeslot
+    pub multislot: bool,
+    /// Receives and transmits at the same time
+    pub duplex: bool,
+    /// Changes between receiving and transmitting from one timeslot to the next
+    pub fast_switching: bool,
+}
+
 /// Mutable, stack-editable state (mutex-protected).
 #[derive(Debug, Clone)]
 pub struct StackState {
     pub timeslot_alloc: TimeslotAllocator,
+    /// What the radios said about themselves when they registered ("class of MS"), for packet data.
+    pub radio_classes: HashMap<u32, RadioClass>,
+    /// The radios that are on a packet data channel with more than one timeslot, and how many.
+    pub packet_channel_widths: HashMap<u32, u8>,
     /// Backhaul announcement for SYSINFO `system_wide_services` (may lag transport via hysteresis).
     pub network_connected: bool,
     /// Immediate Brew transport up/down — gates Brew-routed CMCE setups. Updated without hysteresis.
@@ -1027,6 +1047,8 @@ impl Default for StackState {
     fn default() -> Self {
         Self {
             timeslot_alloc: TimeslotAllocator::default(),
+            radio_classes: HashMap::new(),
+            packet_channel_widths: HashMap::new(),
             network_connected: false,
             brew_link_up: false,
             brew_server_extensions: Vec::new(),

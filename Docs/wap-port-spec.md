@@ -293,6 +293,8 @@ Attached for **SN-DATA TRANSMIT RESPONSE** (not the UNITDATA status path), built
 
 `assigned_scch_pdch_timeslots_for_resource_request` **ignores the MS's resource request** and always returns `[F,T,F,F]` (`pdch.rs:883-885`); `normalize_pdch_timeslots_to_single` collapses any multi-slot policy to one slot (prefers first set slot at idx>0). TS1 (MCCH) never assigned. `active_circuit_mode_service && !parallel_voice_data_permitted` ⇒ `CircuitModeConflict`.
 
+> Since multi-slot packet data was added this holds only for the default of one timeslot: with `timeslots` above 1 the resource request and the class of MS decide how many timeslots the channel gets (see "Several timeslots" in `wap-setup.md`).
+
 **FlowStation deviation — the PDCH is on TS4, not TS2.** The reference assigns `[F,T,F,F]`. FlowStation assigns `[F,F,F,T]`: its voice circuits are handed out first-fit from TS2 upwards and always take a slot from packet data, so on TS2 the first call would end every data session, and no session could start while a call was up. On the last slot the two only meet when the cell is full. The MS follows whichever slot the allocation names; everything else in this section is unchanged.
 
 **What the MAC must do for the PDCH (not covered by the reference vectors).** A PDCH is an assigned control channel with no circuit behind it, so the scheduler has to be told the slot is in use:

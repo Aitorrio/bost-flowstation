@@ -194,6 +194,27 @@ impl CcBsSubentity {
         }
     }
 
+    /// The owner of the group call on `gssi`, on another cell or station, released it: the radios
+    /// here are told with D-RELEASE instead of after the hang time (TS 100 392-2 clauses 14.5.2.3.1
+    /// and 14.5.2.3.3). A call somebody is talking in goes on.
+    pub(super) fn rx_network_group_call_released(&mut self, queue: &mut MessageQueue, issi: u32, gssi: u32) {
+        let Some((call_id, talking)) = self
+            .active_calls
+            .iter()
+            .find(|(_, c)| c.dest_gssi == gssi)
+            .map(|(id, c)| (*id, c.is_tx_active()))
+        else {
+            tracing::debug!("CMCE: owner ISSI {} released the call on gssi={}, none here", issi, gssi);
+            return;
+        };
+        if talking {
+            tracing::info!("CMCE: owner ISSI {} released the call on gssi={}, call_id={} goes on (talker active)", issi, gssi, call_id);
+            return;
+        }
+        tracing::info!("CMCE: owner ISSI {} released the call on gssi={}, releasing call_id={}", issi, gssi, call_id);
+        self.release_group_call(queue, call_id, DisconnectCause::UserRequestedDisconnection);
+    }
+
     /// Refresh the timeout of an active network-originated group call while Brew media is still arriving.
     pub(super) fn rx_network_call_media_activity(&mut self, brew_uuid: uuid::Uuid) {
         let Some((call_id, call)) = self

@@ -137,6 +137,10 @@ pub enum BrewEvent {
     /// that offered `server-notice`)
     ServerNotice(ServerNotice),
 
+    /// The owner of a group call, on another station, released it after the over `uuid`
+    /// (`SERVICE_GROUP_RELEASE`, only from a server that offered `group-release`)
+    GroupReleased { uuid: Uuid, issi: u32 },
+
     /// The server stuns or unstuns a radio (`ms-disable`)
     MsDisable { issi: u32, disable: bool },
 
@@ -233,6 +237,10 @@ pub enum BrewCommand {
 
     /// Tell the server that the user of `issi` ended the emergency at the radio (`emergency-end`)
     SendEmergencyEnd { issi: u32 },
+
+    /// Tell the server that `issi`, owner of the group call whose last over was `uuid`, released it
+    /// (`group-release`)
+    SendGroupRelease { uuid: Uuid, issi: u32 },
 
     // ── Circuit / individual call commands ────────────────────────
     /// CMCE → Brew: initiate a circuit call setup to TetraPack (outbound)
@@ -339,6 +347,10 @@ fn bts_info_message(config: &StackConfig, server_extensions: &[String]) -> Optio
     // Told when the server is updated or restarted (Telegram: planned, not an outage).
     if server_extensions.iter().any(|e| e == BREW_EXT_SERVER_NOTICE) {
         capabilities.push(BREW_EXT_SERVER_NOTICE);
+    }
+    // Group calls released by their owner on another station.
+    if server_extensions.iter().any(|e| e == BREW_EXT_GROUP_RELEASE) {
+        capabilities.push(BREW_EXT_GROUP_RELEASE);
     }
     // Pre-coded status marked as such in both directions.
     if server_extensions.iter().any(|e| e == BREW_EXT_STATUS_MSG) {
@@ -1322,6 +1334,12 @@ impl<T: NetworkTransport> BrewWorker<T> {
                             self.send_logged(&build_service_emergency_end(issi), "emergency end");
                         }
                     }
+                    BrewCommand::SendGroupRelease { uuid, issi } => {
+                        // Only a server that offers the extension knows the message.
+                        if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_GROUP_RELEASE) {
+                            self.send_logged(&build_service_group_release(&uuid, issi), "group release");
+                        }
+                    }
                     BrewCommand::SendSdsReport { uuid, status } => {
                         if !net_brew::feature_sds_enabled(&self.config) {
                             tracing::warn!("BrewWorker: ignoring SendSdsReport command because SDS over Brew is disabled in config");
@@ -1639,6 +1657,15 @@ impl<T: NetworkTransport> BrewWorker<T> {
                         self.send_event(BrewEvent::ServerNotice(notice));
                     }
                     Err(e) => tracing::warn!("BrewWorker: malformed server notice: {}", e),
+                }
+            }
+            BREW_SERVICE_GROUP_RELEASE if self.transport.server_brew_extensions().iter().any(|e| e == BREW_EXT_GROUP_RELEASE) => {
+                match parse_group_release(&svc.json_data) {
+                    Ok((uuid, issi)) => {
+                        tracing::info!("BrewWorker: group call of uuid={} released by its owner ISSI {}", uuid, issi);
+                        self.send_event(BrewEvent::GroupReleased { uuid, issi });
+                    }
+                    Err(e) => tracing::warn!("BrewWorker: malformed group release: {}", e),
                 }
             }
             BREW_SERVICE_MS_MOVED
@@ -3122,6 +3149,28 @@ password = "x"
         msg.extend_from_slice(json.as_bytes());
         msg.push(0);
         msg
+    }
+
+    #[test]
+    fn group_release_is_asked_for_and_taken_only_where_offered() {
+        let offered = vec!["bts-info".to_string(), BREW_EXT_GROUP_RELEASE.to_string()];
+        let info = bts_info_message(&config("").config(), &offered).unwrap();
+        assert_eq!(json_of(&info)["capabilities"], serde_json::json!(["group-release"]));
+
+        let uuid = Uuid::from_u128(7);
+        let msg = build_service_group_release(&uuid, 2_320_001);
+        let (mut w, events) = worker_with_events(MockTransport::new().with_brew_extensions(&[BREW_EXT_GROUP_RELEASE]));
+        w.transport.connect().unwrap();
+        w.handle_incoming_binary(&msg);
+        assert!(matches!(events.try_recv(), Ok(BrewEvent::GroupReleased { uuid: u, issi: 2_320_001 }) if u == uuid));
+        for bad in [r#"{"uuid":"x","issi":1}"#, r#"{"issi":1}"#, "not json"] {
+            assert!(parse_group_release(bad).is_err(), "{bad}");
+        }
+
+        let (mut w, events) = worker_with_events(MockTransport::new());
+        w.transport.connect().unwrap();
+        w.handle_incoming_binary(&msg);
+        assert!(events.try_recv().is_err(), "not offered: ignored");
     }
 
     #[test]
