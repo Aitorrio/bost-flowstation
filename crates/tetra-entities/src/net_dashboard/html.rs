@@ -1293,6 +1293,8 @@ input[type="radio"]{accent-color:var(--accent);}
 #page-packetdata .pd-choices label + label{border-top:1px solid var(--border);}
 #page-packetdata .pd-choices label:has(:disabled){cursor:default;color:var(--text3);}
 #page-packetdata .pd-choices input{flex:none;width:18px;height:18px;margin:0;}
+#pd-timeslots{flex:0 1 220px;width:220px;max-width:100%;min-width:0;}
+@media(max-width:500px){#pd-timeslots{flex:none;width:100%;}}
 #page-packetdata .pd-host{color:var(--text3);overflow-wrap:anywhere;}
 #page-packetdata .pd-url[hidden]{display:none;}
 #page-packetdata .pd-url{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;padding:12px 18px 0;}
@@ -1774,6 +1776,8 @@ tr.row-emergency td:first-child{box-shadow:inset 3px 0 0 var(--danger);}
   z-index:500;align-items:center;justify-content:center;padding:16px;
 }
 .modal-overlay.open{display:flex;}
+/* A question or notice is asked from other dialogs too (Update in stand-by): always in front. */
+#svc-confirm-modal{z-index:510;}
 .modal{
   background:var(--bg2);border:1px solid var(--border2);
   border-radius:var(--r);padding:22px;
@@ -6689,6 +6693,9 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
         <div class="card-body">
           <div class="help-text" data-i18n="pd_switch_help">Radios with a WAP browser open pages over packet data. The switch works at once, the station does not restart.</div>
           <div class="config-msg" id="pd-switch-msg" role="status"></div>
+          <div class="info-grid"><div class="info-row"><label class="info-key" for="pd-timeslots" data-i18n="pd_slots">Timeslots for WAP</label><select id="pd-timeslots" class="form-input" onchange="pdSetTimeslots(this)"><option value="1" data-i18n="pd_slots_one">1 (default)</option><option value="2">2</option><option value="3">3</option></select></div></div>
+          <div class="help-text" data-i18n="pd_slots_help">More timeslots make pages faster: with 2 up to twice as fast. The radio needs multi-slot packet data for it (at Motorola a licence and a setting in the codeplug). Calls come first: a call takes a timeslot from WAP at once, and WAP goes on with the rest. After a change, switch the radio off and on once.</div>
+          <div class="config-msg" id="pd-slots-msg" role="status"></div>
         </div>
       </div>
       <div class="card">
@@ -8854,6 +8861,11 @@ const LANGS={
     pd_switched_on:'The WAP gateway is on.',
     pd_switched_off:'The WAP gateway is off.',
     pd_switch_restart:'Saved. The config holds other changes that need a restart: restart the station.',
+    pd_slots:'Timeslots for WAP',
+    pd_slots_one:'1 (default)',
+    pd_slots_n:'{n} timeslots',
+    pd_slots_help:'More timeslots make pages faster: with 2 up to twice as fast. The radio needs multi-slot packet data for it (at Motorola a licence and a setting in the codeplug). Calls come first: a call takes a timeslot from WAP at once, and WAP goes on with the rest. After a change, switch the radio off and on once.',
+    pd_slots_saved:'Saved. Switch the radio off and on once.',
     pd_failed:'Packet data status not available',
     roaming:'Infrastructure',roam_title:'Cells, networks, neighbours and roaming',roam_reload:'Reload',roam_help:'Everything that decides when and how radios move between cells: the cells of this station and their location areas, the neighbour cells each cell broadcasts, the reselection values and the presence check. Saving checks the whole config first and restarts the station.',
     roam_cells_title:'Location areas',roam_cells_help:'Same location area on all cells: radios change cell without registering, so group calls and individual call setups run on every cell of the area. Own location area per cell: radios register on every change and station and server always know the exact cell (TS 100 392-2 clause 18.3.4.7.1a). Empty = the primary\'s location area. New cells are added in the Cells card above.',
@@ -10065,6 +10077,11 @@ const LANGS={
     pd_switched_on:'Das WAP-Gateway ist ein.',
     pd_switched_off:'Das WAP-Gateway ist aus.',
     pd_switch_restart:'Gespeichert. In der Config stehen noch andere Änderungen, die einen Neustart brauchen: Station neu starten.',
+    pd_slots:'Zeitschlitze für WAP',
+    pd_slots_one:'1 (Standard)',
+    pd_slots_n:'{n} Zeitschlitze',
+    pd_slots_help:'Mit mehr Zeitschlitzen laden Seiten schneller, mit 2 bis zu doppelt so schnell. Das Funkgerät muss dafür Multi-Slot-Paketdaten können (bei Motorola eine Lizenz und eine Einstellung im Codeplug). Rufe haben Vorrang: Ein Ruf nimmt dem WAP sofort einen Zeitschlitz weg, WAP läuft auf dem Rest weiter. Nach einer Änderung das Funkgerät einmal aus- und einschalten.',
+    pd_slots_saved:'Gespeichert. Das Funkgerät einmal aus- und einschalten.',
     pd_failed:'Paketdaten-Status nicht verfügbar',
     roaming:'Infrastruktur',
     roam_title:'Zellen, Netze, Nachbarn und Roaming',
@@ -10935,6 +10952,11 @@ const LANGS={
     pd_switched_on:'La pasarela WAP está encendida.',
     pd_switched_off:'La pasarela WAP está apagada.',
     pd_switch_restart:'Guardado. La configuración tiene otros cambios que necesitan un reinicio: reinicie la estación.',
+    pd_slots:'Ranuras para WAP',
+    pd_slots_one:'1 (por defecto)',
+    pd_slots_n:'{n} ranuras',
+    pd_slots_help:'Con más ranuras las páginas cargan más rápido, con 2 hasta el doble. La radio necesita datos por paquetes multirranura (en Motorola, una licencia y un ajuste en el codeplug). Las llamadas tienen prioridad: una llamada quita al instante una ranura a WAP, que sigue con el resto. Después de un cambio, apague y encienda la radio una vez.',
+    pd_slots_saved:'Guardado. Apague y encienda la radio una vez.',
     pd_failed:'Estado de los datos por paquetes no disponible',
     roaming:'Infraestructura',roam_title:'Celdas, redes, vecinas y roaming',roam_reload:'Recargar',roam_help:'Todo lo que decide cuándo y cómo pasan las radios de una celda a otra: las celdas de esta estación y sus áreas de localización, las celdas vecinas que anuncia cada celda, los valores de reselección y la comprobación de presencia. Al guardar se comprueba toda la configuración y la estación se reinicia.',
     roam_cells_title:'Áreas de localización',roam_cells_help:'Misma área de localización en todas las celdas: las radios cambian de celda sin registrarse, así que las llamadas de grupo y los establecimientos de llamada individual se emiten en todas las celdas del área. Área propia por celda: las radios se registran en cada cambio y la estación y el servidor siempre conocen la celda exacta (TS 100 392-2 cláusula 18.3.4.7.1a). Vacío = el área de la primaria. Las celdas nuevas se añaden en la tarjeta Celdas de arriba.',
@@ -13232,6 +13254,11 @@ const LANGS={
     "pd_switched_on": "O gateway WAP está ligado.",
     "pd_switched_off": "O gateway WAP está desligado.",
     "pd_switch_restart": "Guardado. A configuração tem outras alterações que precisam de um reinício: reinicie a estação.",
+    "pd_slots": "Timeslots para WAP",
+    "pd_slots_one": "1 (predefinido)",
+    "pd_slots_n": "{n} timeslots",
+    "pd_slots_help": "Com mais timeslots as páginas carregam mais depressa, com 2 até ao dobro. O rádio precisa de dados por pacotes multi-slot (na Motorola, uma licença e uma definição no codeplug). As chamadas têm prioridade: uma chamada tira logo um timeslot ao WAP, que continua com o resto. Depois de uma alteração, desligue e ligue o rádio uma vez.",
+    "pd_slots_saved": "Guardado. Desligue e ligue o rádio uma vez.",
     "pd_failed": "Estado dos dados por pacotes indisponível",
     "roaming": "Infraestrutura",
     "roam_title": "Células, redes, células vizinhas e roaming",
@@ -15211,6 +15238,11 @@ const LANGS={
     "pd_switched_on": "La passerelle WAP est activée.",
     "pd_switched_off": "La passerelle WAP est désactivée.",
     "pd_switch_restart": "Enregistré. La configuration contient d'autres modifications qui demandent un redémarrage : redémarrez la station.",
+    "pd_slots": "Timeslots pour le WAP",
+    "pd_slots_one": "1 (par défaut)",
+    "pd_slots_n": "{n} timeslots",
+    "pd_slots_help": "Avec plus de timeslots, les pages se chargent plus vite, jusqu’à deux fois plus avec 2. La radio doit gérer les données par paquets multi-slot (chez Motorola, une licence et un réglage dans le codeplug). Les appels sont prioritaires : un appel prend aussitôt un timeslot au WAP, qui continue avec le reste. Après une modification, éteignez et rallumez la radio une fois.",
+    "pd_slots_saved": "Enregistré. Éteignez et rallumez la radio une fois.",
     "pd_failed": "État des données par paquets indisponible",
     "roaming": "Infrastructure",
     "roam_title": "Cellules, réseaux, voisinage et itinérance",
@@ -23562,6 +23594,22 @@ async function pdToggle(el){
   pdSwitchBusy=false;el.disabled=false;
   await loadPacketData();
 }
+// Most timeslots of the packet channel, saved and applied like the switch
+let pdSlotsSet=null,pdSlotsBusy=false;
+async function pdSetTimeslots(el){
+  const timeslots=Number(el.value),msg=document.getElementById('pd-slots-msg');
+  const say=(text,ok)=>{msg.textContent=text;msg.style.color=ok?'var(--accent)':'var(--danger)';};
+  pdSlotsBusy=true;el.disabled=true;say('',true);
+  try{
+    const r=await fetch('/api/wap-timeslots',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({timeslots})});
+    if(!r.ok)throw new Error((r.status===409?t('pd_config_error')+' ':'')+await r.text());
+    const applied=(await r.json()).applied;
+    pdSlotsSet=applied?null:timeslots;
+    say(t(applied?'pd_slots_saved':'pd_switch_restart'),true);
+  }catch(e){pdSlotsSet=null;say(e.message||t('pd_failed'),false);}
+  pdSlotsBusy=false;el.disabled=false;
+  await loadPacketData();
+}
 function pdAgo(s){
   return t('pd_ago',{v:s<60?s+' s':s<3600?Math.floor(s/60)+' min':Math.floor(s/3600)+' h'});
 }
@@ -23577,6 +23625,7 @@ function renderPacketData(){
   const sw=document.getElementById('pd-enabled');
   if(!pdSwitchBusy)sw.checked=pdSwitchSet===null?!!d.cells[0].enabled:pdSwitchSet;
   set('enabled-state',sw.checked?t('pd_on'):t('pd_off'));
+  if(!pdSlotsBusy)document.getElementById('pd-timeslots').value=pdSlotsSet===null?d.max_timeslots:pdSlotsSet;
   set('service-sub',each(c=>c.address+':'+c.port));
   set('channel',d.radios.filter(r=>r.state==='ready').length);
   set('channel-sub',t('pd_channel_sub',{ts:d.timeslot}));
@@ -23588,7 +23637,7 @@ function renderPacketData(){
     '<tr><td>'+idCell(r.issi)+'</td>'+
     '<td class="pd-cell">'+escHtml(t('cells_cell',{n:r.cell}))+'</td>'+
     '<td>'+escHtml(r.addresses.join(', ')||'—')+'</td>'+
-    '<td><span class="pill '+states[r.state][0]+'">'+escHtml(states[r.state][1])+'</span></td>'+
+    '<td><span class="pill '+states[r.state][0]+'">'+escHtml(states[r.state][1]+(r.state==='ready'&&r.timeslots>1?', '+t('pd_slots_n',{n:r.timeslots}):''))+'</span></td>'+
     '<td>'+wgFmtBytes(r.octets_up)+' / '+wgFmtBytes(r.octets_down)+'</td>'+
     '<td>'+escHtml(pdAgo(r.idle_secs))+'</td></tr>'
   ).join('')||'<tr><td colspan="6" style="color:var(--text3)">'+escHtml(t('pd_none'))+'</td></tr>';
@@ -24186,7 +24235,7 @@ function roamRenderBrew(){
   if(!b.configured){el.innerHTML=escHtml(t('roam_brew_off'))+fleetRow();return;}
   const wasOpen=!!el.querySelector('details[open]');
   const on=b.extensions.filter(x=>x.offered).length;
-  const cat={'fleet-control':'roam_feat_fleet','link-announce':'roam_feat_fleet','bts-info':'roam_feat_roam','handover-v1':'roam_feat_roam','ms-cell':'roam_feat_roam','ms-moved':'roam_feat_roam','ms-reselection':'roam_feat_roam','call-restore':'roam_feat_calls','call-handoff':'roam_feat_calls','cell-directory':'roam_feat_cells','group-access':'roam_feat_groups','group-sds':'roam_feat_groups','dgna-report':'roam_feat_groups','issi-check':'roam_feat_net','mni':'roam_feat_net','sds-time':'roam_feat_other','emergency-end':'roam_feat_other','status-msg':'roam_feat_other','ms-disable':'roam_feat_other','server-notice':'roam_feat_other','rssi-dbm':'roam_feat_other'};
+  const cat={'fleet-control':'roam_feat_fleet','link-announce':'roam_feat_fleet','bts-info':'roam_feat_roam','handover-v1':'roam_feat_roam','ms-cell':'roam_feat_roam','ms-moved':'roam_feat_roam','ms-reselection':'roam_feat_roam','call-restore':'roam_feat_calls','call-handoff':'roam_feat_calls','group-release':'roam_feat_calls','cell-directory':'roam_feat_cells','group-access':'roam_feat_groups','group-sds':'roam_feat_groups','dgna-report':'roam_feat_groups','issi-check':'roam_feat_net','mni':'roam_feat_net','sds-time':'roam_feat_other','emergency-end':'roam_feat_other','status-msg':'roam_feat_other','ms-disable':'roam_feat_other','server-notice':'roam_feat_other','rssi-dbm':'roam_feat_other'};
   const order=['roam_feat_fleet','roam_feat_roam','roam_feat_calls','roam_feat_cells','roam_feat_groups','roam_feat_net','roam_feat_other'];
   const ext=order.map(k=>{
     const xs=b.extensions.filter(x=>(cat[x.name]||'roam_feat_other')===k);
@@ -28043,6 +28092,8 @@ mod tests {
         // The gateway is switched on the page itself, nobody has to edit the config by hand
         assert_eq!(page.matches(r#"id="pd-enabled" role="switch""#).count(), 1);
         assert!(page.contains(r#"onchange="pdToggle(this)""#) && H.contains("fetch('/api/wap-enabled',{method:'POST'"));
+        assert!(page.contains(r#"onchange="pdSetTimeslots(this)""#) && H.contains("fetch('/api/wap-timeslots',{method:'POST'"));
+        assert!(render.contains("pdSlotsSet===null?d.max_timeslots:pdSlotsSet"), "the list shows what runs");
         assert!(render.contains("sw.checked=pdSwitchSet===null?!!d.cells[0].enabled:pdSwitchSet"), "the switch shows what runs");
         for lang in ["en", "de", "es", "pt", "fr"] {
             let table = lang_table(lang);

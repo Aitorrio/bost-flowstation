@@ -65,6 +65,37 @@ const SEGMENT_PENDING: u32 = multiframes!(60);
 const SNDCP_PDCH_SINGLE_ASSIGNED_SCCH_TIMESLOT: [bool; 4] = [false, false, false, true];
 const SNDCP_PDCH_RELEASE_TIMESLOTS: [bool; 4] = [false, false, false, false];
 
+/// How many timeslots an MS gets that reports multi-slot channels in its "class of MS": what it asks
+/// for in the "resource request" (TS 100 392-2 clause 28.4.5.34), never more than its "full phase
+/// modulation capability" (note 6 there). An MS that asks for nothing gets two, the least that such
+/// an MS supports (clause 16.10.5 note 7, clause 28.3.5.2a). `at` is where the flag "enhanced
+/// π/4-DQPSK service" is in the PDU, which the resource request follows if it is set.
+fn requested_timeslots(pdu: &str, at: usize) -> u8 {
+    if bits_at(pdu, at, 1) != Some(1) {
+        return 2;
+    }
+    let asymmetric = bits_at(pdu, at + 1, 1) == Some(1);
+    let unspecified = bits_at(pdu, at + 2, 3) == Some(0b110);
+    let both = bits_at(pdu, at + 5, 2);
+    let downlink = if asymmetric { bits_at(pdu, at + 7, 2) } else { None };
+    let capability = bits_at(pdu, at + if asymmetric { 9 } else { 7 }, 2);
+    let (Some(both), Some(capability)) = (both, capability) else {
+        return 1;
+    };
+    let wanted = if unspecified { capability } else { both.max(downlink.unwrap_or(0)) };
+    wanted.min(capability) as u8 + 1
+}
+
+/// The timeslots of a packet data channel with up to `width` of them: from TS4 downwards, so that
+/// the first calls do not meet the others either.
+fn pdch_timeslots(width: u8, is_free: impl Fn(u8) -> bool) -> [bool; 4] {
+    let mut timeslots = SNDCP_PDCH_SINGLE_ASSIGNED_SCCH_TIMESLOT;
+    for ts in (2..=3).rev().take(width.saturating_sub(1).into()).take_while(|&ts| is_free(ts)) {
+        timeslots[ts as usize - 1] = true;
+    }
+    timeslots
+}
+
 /// The timeslot that is assigned as the packet data channel.
 pub fn packet_channel_timeslot() -> Option<usize> {
     (1..=4)
@@ -754,12 +785,18 @@ impl Sndcp {
     }
 
     /// Answer an SN-DATA TRANSMIT REQUEST, or an SN-RECONNECT with data to send: accept it and assign
-    /// the packet data channel (spec §5.3), or reject it while a call has that timeslot.
-    fn answer_transmit_request(&mut self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, nsapi: u64, request: &str) {
-        let alloc = pdch_allocation_for_data_transmit_response();
+    /// the packet data channel (spec §5.3), or reject it while a call has that timeslot. `requested`:
+    /// how many timeslots the MS asks for.
+    fn answer_transmit_request(&mut self, queue: &mut MessageQueue, ind: &LtpdMleUnitdataInd, nsapi: u64, requested: u8, request: &str) {
+        let mut alloc = pdch_allocation_for_data_transmit_response();
+        let offered = self.config.config().cell.wap_ip.map_or(1, |wap| wap.timeslots);
         let in_call = {
             let state = self.config.state_read();
-            (1..=4).zip(alloc.timeslots).any(|(ts, assigned)| assigned && !state.timeslot_alloc.is_free(ts))
+            let in_call = (1..=4).zip(alloc.timeslots).any(|(ts, assigned)| assigned && !state.timeslot_alloc.is_free(ts));
+            let class = state.radio_classes.get(&ind.received_tetra_address.ssi);
+            let width = if class.is_some_and(|class| class.multislot) { requested.min(offered) } else { 1 };
+            alloc.timeslots = pdch_timeslots(width, |ts| state.timeslot_alloc.is_free(ts));
+            in_call
         };
         if in_call {
             let addr = ind.received_tetra_address;
@@ -1093,8 +1130,7 @@ fn normalize_pdch_timeslots_to_single(ts: [bool; 4]) -> [bool; 4] {
     out
 }
 
-/// The timeslots assigned for a resource request. The MS's own resource request is ignored; the BS
-/// always assigns the single SCCH/PDCH timeslot (spec §5.3).
+/// The timeslot every packet data channel has. [`pdch_timeslots`] adds others to it.
 fn assigned_scch_pdch_timeslots_for_resource_request() -> [bool; 4] {
     SNDCP_PDCH_SINGLE_ASSIGNED_SCCH_TIMESLOT
 }
@@ -1244,7 +1280,7 @@ impl TetraEntityTrait for Sndcp {
             Some(t) if t == SN_PDU_ACTIVATE_PDP_CONTEXT as u8 => self.send_pdp_accept(queue, ind, pdu),
             Some(SN_PDU_DATA_TRANSMIT_REQUEST) => {
                 // Table 28.30: the NSAPI follows the SN PDU type.
-                self.answer_transmit_request(queue, ind, bits_at(pdu, 4, 4).unwrap_or(0), "request");
+                self.answer_transmit_request(queue, ind, bits_at(pdu, 4, 4).unwrap_or(0), requested_timeslots(pdu, 9), "request");
             }
             Some(SN_PDU_RECONNECT) => {
                 // The MS changed cell or lost its channel and asks to carry on (clause 28.3.4). That
@@ -1254,7 +1290,7 @@ impl TetraEntityTrait for Sndcp {
                 // a cell, so the answer is the same as for a fresh transmit request.
                 self.sessions.standby(self.dltime, addr.ssi);
                 match bits_at(pdu, 4, 1) {
-                    Some(1) => self.answer_transmit_request(queue, ind, bits_at(pdu, 5, 4).unwrap_or(0), "reconnect"),
+                    Some(1) => self.answer_transmit_request(queue, ind, bits_at(pdu, 5, 4).unwrap_or(0), requested_timeslots(pdu, 9), "reconnect"),
                     _ => tracing::info!("SNDCP: <- SN-RECONNECT from {addr:?} with no data to send; no response"),
                 }
             }
@@ -1326,6 +1362,35 @@ impl TetraEntityTrait for Sndcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_request_names_the_timeslots() {
+        // Two requests of a radio in the field: four timeslots, then one because its link had one. It is
+        // able to work with four.
+        assert_eq!(requested_timeslots("011000010101111111110", 9), 4);
+        assert_eq!(requested_timeslots("011000011101110011110", 9), 1);
+        // Without a resource request
+        assert_eq!(requested_timeslots("01100001000", 9), 2);
+        // Never more than it is able to: throughput 010, then 4 timeslots of 2
+        assert_eq!(requested_timeslots("0110000101001011011100", 9), 2);
+        // No throughput given (110): what it is able to
+        assert_eq!(requested_timeslots("0110000101011000101100", 9), 3);
+        // Asymmetric: uplink 1, downlink 3
+        assert_eq!(requested_timeslots("01100001011010001011110", 9), 3);
+        // Cut off
+        assert_eq!(requested_timeslots("0110000101", 9), 1);
+    }
+
+    #[test]
+    fn packet_channel_grows_downwards_as_far_as_timeslots_are_free() {
+        let of = |width, busy: &[u8]| pdch_timeslots(width, |ts| !busy.contains(&ts));
+        assert_eq!(of(1, &[]), [false, false, false, true]);
+        assert_eq!(of(2, &[]), [false, false, true, true]);
+        assert_eq!(of(4, &[]), [false, true, true, true]);
+        assert_eq!(of(3, &[2]), [false, false, true, true]);
+        // The timeslots of a channel follow each other
+        assert_eq!(of(3, &[3]), [false, false, false, true]);
+    }
 
     /// Table 28.31: type 7, the NSAPI of the request, Accept/Reject = 1 (table 28.44), no reject
     /// cause, O-bit 0. Before, the response carried no NSAPI and a 0 where Accept/Reject sits, so the

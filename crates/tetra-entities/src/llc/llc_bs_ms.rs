@@ -20,6 +20,12 @@ use tetra_pdus::llc::pdus::bl_adata::BlAdata;
 use tetra_pdus::llc::pdus::bl_data::BlData;
 use tetra_pdus::llc::pdus::bl_udata::BlUdata;
 
+/// CMCE repeats the D-SETUP of a group call about every 5 s. In timeslots, with a margin: a call whose
+/// last one is not older is still going on.
+const GROUP_CALL_REPEATED: i32 = 6 * 71;
+/// Longer than a message waits for its acknowledgement, in timeslots
+const GROUP_CALL_MEMORY: i32 = 60 * 71;
+
 /// Struct that maintains state expected acknowledgement data for a transmitted message.
 /// Aka, we still expect an ack for this.
 pub struct ExpectedInAck {
@@ -88,6 +94,9 @@ pub struct Llc {
     /// Per-link send sequence variable per SSI. Alternates between 0 and 1.
     link_send_seq: HashMap<u32, u8>,
 
+    /// When a group was last sent to a traffic channel. During a call that is repeated.
+    group_calls: HashMap<u32, TdmaTime>,
+
     /// Everything above belongs to the basic link; packet data goes over these.
     advanced_links: AdvancedLinks,
 }
@@ -101,6 +110,7 @@ impl Llc {
             outbound_messages: VecDeque::new(),
             outbound_udata_messages: VecDeque::new(),
             link_send_seq: HashMap::new(),
+            group_calls: HashMap::new(),
             advanced_links: AdvancedLinks::default(),
         }
     }
@@ -158,6 +168,21 @@ impl Llc {
             }
         }
         None
+    }
+
+    /// The message sends an MS to its packet data channel or back, and since then, or shortly before, one
+    /// of its groups had a call. The MS has gone there instead (TS 100 392-2 clause 28.3.4.2 e).
+    fn is_in_group_call_instead(&self, ack: &ExpectedInAck) -> bool {
+        let SapMsgInner::TmaUnitdataReq(req) = &ack.retransmission_buf.msg else {
+            return false;
+        };
+        if !req.chan_alloc.as_ref().is_some_and(|alloc| alloc.usage.is_none() && !alloc.cell_change) {
+            return false;
+        }
+        let state = self.config.state_read();
+        self.group_calls
+            .iter()
+            .any(|(&gssi, at)| ack.t_first.diff(*at) < GROUP_CALL_REPEATED && state.subscribers.is_attached_to(ack.addr.ssi, gssi))
     }
 
     /// Returns the next send sequence number V(S) for this link, then toggles it.
@@ -287,6 +312,15 @@ impl Llc {
                 tx_reporter: prim.tx_reporter.take(),
             }),
         };
+
+        if let SapMsgInner::TmaUnitdataReq(req) = &sapmsg.msg
+            && req.main_address.ssi_type == SsiType::Gssi
+            && req.chan_alloc.as_ref().is_some_and(|alloc| alloc.usage.is_some())
+        {
+            let now = self.dltime;
+            self.group_calls.retain(|_, at| now.diff(*at) < GROUP_CALL_MEMORY);
+            self.group_calls.insert(req.main_address.ssi, now);
+        }
 
         // Put into transmit queue
         self.outbound_udata_messages.push_back(sapmsg);
@@ -583,7 +617,11 @@ impl Llc {
             ts: self.dltime.add_timeslots(-2).t, // Msg on uplink was sent two timeslots ago.
             encrypted: prim.air_interface_encryption != 0,
         };
-        let enabled = self.config.config().cell.wap_enabled();
+        let (enabled, timeslots) = {
+            let config = self.config.config();
+            (config.cell.wap_enabled(), config.cell.wap_ip.map_or(1, |wap| wap.timeslots))
+        };
+        self.advanced_links.offer_timeslots(timeslots);
         self.advanced_links.rx_pdu(self.dltime, from, pdu, enabled);
         self.submit_advanced_link_output(queue);
     }
@@ -606,7 +644,11 @@ impl Llc {
     fn tick_advanced_links(&mut self, queue: &mut MessageQueue) -> bool {
         if !self.advanced_links.is_empty() {
             let state = self.config.state_read();
-            self.advanced_links.tick(self.dltime, |ssi| state.subscribers.is_registered(ssi));
+            self.advanced_links.tick(
+                self.dltime,
+                |ssi| state.subscribers.is_registered(ssi),
+                |ssi| state.packet_channel_widths.get(&ssi).copied().unwrap_or(1),
+            );
         }
         self.submit_advanced_link_output(queue)
     }
@@ -942,7 +984,14 @@ impl Llc {
                     );
                     continue;
                 };
-                if ack.tx_reporter.loss_is_expected() {
+                if self.is_in_group_call_instead(&ack) {
+                    tracing::info!(
+                        "schedule_retransmissions: SSI {} carrier {} N(S) {} unanswered, the radio has gone to a group call",
+                        ack.addr.ssi,
+                        ack.carrier_num,
+                        ack.ns
+                    );
+                } else if ack.tx_reporter.loss_is_expected() {
                     // A check of a radio that is already marked unavailable or has just moved to
                     // another station: no answer is the normal case, not a fault.
                     tracing::info!(

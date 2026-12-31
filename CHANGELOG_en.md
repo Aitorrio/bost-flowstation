@@ -2,6 +2,16 @@
 
 Operator notes. English version of [`CHANGELOG.md`](CHANGELOG.md) (Spanish), which the dashboard OTA reads and shows the sections after your current version from. Both files carry the same entries.
 
+## v0.9.0 — WAP on several timeslots, group call release on every station
+
+- **Fixed: the RF page stayed empty at a sample rate of 300 kHz.** Spectrum, waterfall, constellation and the TX quality values never appeared, for example with a µCell set to 0.3 MHz. They now show at this rate too. The transmitted signal is not changed. Tested in simulation, not yet on a µCell.
+- **Fixed: Update did nothing while the station was suspended (RF off).** The window stayed at "Waiting for first status…" for ever. The dashboard had asked a question that was hidden behind that window. Now the question is in front. After the update the station is on air again.
+- **Fixed: Fleet Control held back an update, a restart or a config change of a suspended station.** A call that was up at the moment RF was switched off counted as active until the next restart.
+- **New: WAP on up to three timeslots (multi-slot packet data).** Pages arrive faster, long ones up to about twice as fast with two timeslots. The radio needs multi-slot packet data for it (at Motorola a licence and a setting in the codeplug). Choose the number on the page WAP/Packet data; the default stays one. After a change, switch the radio off and on once. Tested on air with a Motorola MTP6650.
+- **Calls still come first.** A call takes a timeslot from WAP at once, and the page goes on loading on the rest. When all are taken, WAP waits.
+- **Fixed: a radio missed group calls while it was using WAP,** up to about 10 seconds after the last page. The station now offers calls of its groups on the packet data channel too. The radio goes to the call and loads the rest of the page afterwards. Tested with simulated radios.
+- **New: when the user who started a group call hangs up, the call ends on all stations at once.** Before, only the radios on the same station were told; on the other stations the call ended after their own hang time. While somebody else is talking the call goes on, as before. Needs a Brew server that offers `group-release` and this version on both stations; otherwise the hang time applies as before. Tested on air with two stations.
+
 ## v0.8.5 — WAP over packet data, automatic telemetry and control
 
 - **Fleet Control** keeps the automatic or manual channel when saving other Infrastructure settings. If validation or writing fails, the previous consent stays in place. The dashboard distinguishes local consent, rejected logins and actual control channel availability. Disconnecting clears the control channel’s offer. The station checks for calls across all cells even without a local dashboard.

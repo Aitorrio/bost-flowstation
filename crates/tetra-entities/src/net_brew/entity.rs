@@ -51,6 +51,9 @@ pub(crate) const MAX_EVENTS_PER_TICK: usize = 64;
 /// GROUP_TX with ever-fresh UUIDs would leak timeslots until the cell has none left.
 const MAX_INBOUND_ACTIVE_CALLS: usize = 8;
 
+/// Most groups whose last over is remembered (see `BrewEntity::last_over`).
+const MAX_LAST_OVERS: usize = 4096;
+
 /// Soft-recovery window after a real Brew reconnect: CMCE may request a selective
 /// D-LOCATION-UPDATE-COMMAND for one ISSI if a Brew-routed setup fails.
 const SOFT_RECOVERY_WINDOW_SECS: u64 = 120;
@@ -113,6 +116,8 @@ struct PendingTail {
     started: Instant,
     /// Last playout or late Brew frame while draining (quiet before CallEnd).
     last_media: Instant,
+    /// The owner of the call released it while the tail plays: released after it (its ISSI).
+    released_by: Option<u32>,
 }
 
 /// Inbound GROUP_TX held because CMCE had no local listeners yet (SS-LE promote path).
@@ -239,6 +244,10 @@ pub struct BrewEntity {
     /// new speaker or timeout. Only one hanging call per GSSI.
     hanging_calls: HashMap<u32, HangingCall>,
 
+    /// Session of the last over of each group, from here or from the network: names the call to
+    /// the server when its owner releases it, and to this station when that happens elsewhere.
+    last_over: HashMap<u32, Uuid>,
+
     /// UL calls being forwarded to TetraPack, keyed by timeslot
     ul_forwarded: HashMap<(u16, u8), UlForwardedCall>,
     /// Priority CMCE gave (`SiteCallPriority`) for the local call whose `FloorGranted` follows:
@@ -364,6 +373,7 @@ impl BrewEntity {
             jitter_warned: HashMap::new(),
             pending_inbound: HashMap::new(),
             hanging_calls: HashMap::new(),
+            last_over: HashMap::new(),
             ul_forwarded: HashMap::new(),
             next_call_priority: None,
             subscriber_groups: HashMap::new(),
@@ -721,6 +731,9 @@ impl BrewEntity {
                 BrewEvent::HandoverRequest(req) => self.handle_handover_request(queue, req),
                 BrewEvent::HandoverResult(res) => self.handle_handover_result(queue, res),
                 BrewEvent::MsMoved { issi } => self.handle_ms_moved(queue, issi),
+                BrewEvent::GroupReleased { uuid, issi } => {
+                    self.handle_group_released(queue, uuid, issi);
+                }
                 BrewEvent::ServerNotice(n) => {
                     if let Some(ref sink) = self.telemetry_sink {
                         let _ = sink.send(TelemetryEvent::BrewServerNotice {
@@ -1120,6 +1133,9 @@ impl BrewEntity {
                 since: Instant::now(),
             },
         );
+        if let Some(issi) = tail.released_by {
+            self.release_group_here(queue, tail.dest_gssi, issi);
+        }
     }
 
     fn abort_pending_tails_on_slot(&mut self, queue: &mut MessageQueue, carrier_num: u16, ts: u8, reason: &str) {
@@ -1147,6 +1163,7 @@ impl BrewEntity {
 
     /// Handle new group call from Brew, reusing hanging call circuits if available.
     fn handle_group_call_start(&mut self, queue: &mut MessageQueue, uuid: Uuid, source_issi: u32, dest_gssi: u32, priority: u8) {
+        self.note_over(dest_gssi, uuid);
         // Check if this call is already active (speaker change or repeated GROUP_TX)
         if let Some(call) = self.active_calls.get_mut(&uuid) {
             // A repeated GROUP_TX is also a keepalive — it must hold off the idle reaper.
@@ -1371,6 +1388,44 @@ impl BrewEntity {
         });
     }
 
+    /// Remember `uuid` as the last over of `gssi`.
+    fn note_over(&mut self, gssi: u32, uuid: Uuid) {
+        // One entry per group ever heard; a server that keeps inventing groups starts it over.
+        if self.last_over.len() >= MAX_LAST_OVERS && !self.last_over.contains_key(&gssi) {
+            self.last_over.clear();
+        }
+        self.last_over.insert(gssi, uuid);
+    }
+
+    /// The owner of a group call released it on another station (`group-release`). Only for the
+    /// call's last over: a call that went on is not touched. A tail still playing is heard first.
+    fn handle_group_released(&mut self, queue: &mut MessageQueue, uuid: Uuid, issi: u32) {
+        let Some(gssi) = self.last_over.iter().find(|(_, u)| **u == uuid).map(|(g, _)| *g) else {
+            tracing::debug!("BrewEntity: group release for uuid={}, not the last over of a group here", uuid);
+            return;
+        };
+        if self.active_calls.contains_key(&uuid) || self.ul_forwarded.values().any(|f| f.uuid == uuid) {
+            tracing::debug!("BrewEntity: group release for uuid={}, but that over is running", uuid);
+            return;
+        }
+        if let Some(tail) = self.pending_tails.get_mut(&uuid) {
+            tail.released_by = Some(issi);
+            return;
+        }
+        self.release_group_here(queue, gssi, issi);
+    }
+
+    fn release_group_here(&mut self, queue: &mut MessageQueue, gssi: u32, issi: u32) {
+        self.last_over.remove(&gssi);
+        self.hanging_calls.remove(&gssi);
+        queue.push_back(SapMsg {
+            sap: Sap::Control,
+            src: TetraEntity::Brew,
+            dest: TetraEntity::Cmce,
+            msg: SapMsgInner::CmceCallControl(CallControl::GroupCallReleased { issi, gssi }),
+        });
+    }
+
     /// Handle GROUP_IDLE: play remaining jitter first, then NetworkCallEnd / hangtime.
     fn handle_group_call_end(&mut self, queue: &mut MessageQueue, uuid: Uuid, _cause: u8) {
         // Clear held inbound if the core idle'd before any local listener arrived.
@@ -1430,6 +1485,7 @@ impl BrewEntity {
                     jitter,
                     started: Instant::now(),
                     last_media: Instant::now(),
+                    released_by: None,
                 },
             );
             return;
@@ -2013,6 +2069,15 @@ impl TetraEntityTrait for BrewEntity {
             SapMsgInner::CmceCallControl(CallControl::EmergencyEnded { issi }) => {
                 if self.connected && super::is_brew_issi_routable(&self.config, issi) {
                     let _ = self.command_sender.send(BrewCommand::SendEmergencyEnd { issi });
+                }
+            }
+            SapMsgInner::CmceCallControl(CallControl::GroupCallReleased { issi, gssi }) => {
+                self.hanging_calls.remove(&gssi);
+                if let Some(uuid) = self.last_over.remove(&gssi)
+                    && self.connected
+                    && super::is_brew_issi_routable(&self.config, issi)
+                {
+                    let _ = self.command_sender.send(BrewCommand::SendGroupRelease { uuid, issi });
                 }
             }
             SapMsgInner::CmceCallControl(CallControl::SiteCallPriority { call_id, priority }) => {
@@ -2787,10 +2852,12 @@ impl BrewEntity {
             fwd.source_issi = source_issi;
             fwd.dest_gssi = dest_gssi;
             fwd.frame_count = 0;
+            let uuid = fwd.uuid;
+            self.note_over(dest_gssi, uuid);
 
             // Send GROUP_TX update for the new talker
             let _ = self.command_sender.send(BrewCommand::SendGroupTx {
-                uuid: fwd.uuid,
+                uuid,
                 source_issi,
                 dest_gssi,
                 priority,
@@ -2810,6 +2877,8 @@ impl BrewEntity {
             ts,
             uuid
         );
+
+        self.note_over(dest_gssi, uuid);
 
         // Send GROUP_TX to TetraPack
         let _ = self.command_sender.send(BrewCommand::SendGroupTx {

@@ -1,6 +1,7 @@
 use tetra_core::{
     BitBuffer, Direction, LinkId, PhyBlockNum, PhysicalChannel, SsiType, TdmaTime, TetraAddress, Todo, TxReporter, unimplemented_log,
 };
+use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
 use tetra_saps::{
     control::call_control::{Circuit, CircuitDlMediaSource},
     tmv::{TmvUnitdataReq, TmvUnitdataReqSlot, enums::logical_chans::LogicalChannel},
@@ -66,6 +67,13 @@ const PDCH_MEMORY_FRAMES: u32 = 10_588;
 /// Most uplink slots granted at once on a packet data channel, so that one MS with a lot to send
 /// does not keep the others on the channel from asking.
 const PDCH_MAX_GRANT_SLOTS: usize = 8;
+/// In timeslots: how long an MS may go on asking for capacity on a packet data channel that a call
+/// has taken. It leaves after N.208 = 3 frames of the call (TS 100 392-2 clause 23.5.6.1.1), and
+/// later if it could not hear them because it was sending.
+const PDCH_EVICTED_TIMESLOTS: i32 = 6 * 4;
+/// The same on a channel with several timeslots, where an MS without duplex hears nothing while it
+/// sends. It has to hear soon when a call takes one of the timeslots.
+const PDCH_MAX_GRANT_MULTI_SLOT: usize = 4;
 
 /// Bits of a "basic slot granting" element in a MAC-RESOURCE PDU (TS 100 392-2 clause 21.5.6)
 const SLOT_GRANT_LEN: usize = 8;
@@ -98,7 +106,17 @@ fn awaits_l2_answer(tm_sdu: &BitBuffer) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct PdchMs {
     ssi: u32,
+    /// The timeslot everything for the MS is queued on
     ts: u8,
+    /// The timeslots of its channel, `ts` among them. All slots of a multi-slot channel are
+    /// equivalent for signalling (TS 100 392-2 clause 23.3.5).
+    slots: [bool; 4],
+    /// The timeslots of a channel allocation that is still in the queue
+    next_slots: Option<[bool; 4]>,
+    /// A call has taken a timeslot, and the allocation that tells the MS so is still in the queue.
+    /// Until then the MS counts granting delays on more slots than are left.
+    uninformed: bool,
+    turnaround: Turnaround,
     /// Until it counts as gone, or once it is released, until it is forgotten
     frames_left: u32,
     /// The downlink slot its channel allocation went out in. An uplink sent elsewhere before that has
@@ -107,6 +125,36 @@ struct PdchMs {
     stay: PdchStay,
     /// What its last uplink block said about capacity, until a downlink slot answers it.
     asks: Option<PdchAsks>,
+}
+
+impl PdchMs {
+    /// Its channel has this timeslot
+    fn is_on(&self, ts: u8) -> bool {
+        self.slots[ts as usize - 1]
+    }
+
+    /// It may send on this timeslot. That includes the ones a call has taken without its knowledge.
+    fn sends_on(&self, ts: u8) -> bool {
+        self.is_on(ts) || (self.uninformed && (2..=4).contains(&ts))
+    }
+
+    /// Its channel has this timeslot, or will have it when the allocation has gone out
+    fn occupies(&self, ts: u8) -> bool {
+        self.is_on(ts) || self.next_slots.is_some_and(|slots| slots[ts as usize - 1])
+    }
+}
+
+/// How an MS changes between receiving and transmitting (TS 100 392-2 clause 23.1.3.1), from its
+/// "class of MS" (clause 16.10.5)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Turnaround {
+    /// Not between two slots that follow each other
+    #[default]
+    Slow,
+    /// Between two slots that follow each other
+    Fast,
+    /// Receives and transmits at the same time
+    Duplex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +246,19 @@ pub struct TimeslotSchedule {
     // pub dl: Option<TmvUnitdataReq>,
 }
 
+impl TimeslotSchedule {
+    fn take_back(&mut self, ssi: u32) {
+        if self.ul2 == Some(ssi) {
+            self.ul2 = None;
+        }
+        // A first subslot stays reserved as long as the second is somebody else's
+        if self.ul1 == Some(ssi) && self.ul2.is_none() {
+            self.ul1 = None;
+            self.usage_marker = None;
+        }
+    }
+}
+
 // #[derive(Debug)]
 pub struct BsChannelScheduler {
     pub cur_dltime: TdmaTime,
@@ -255,6 +316,11 @@ pub struct BsChannelScheduler {
     /// MSs that left their packet data channel without SNDCP having sent them away, until the UMAC
     /// collects them.
     pdch_left: Vec<u32>,
+    /// MSs whose packet data channel a call has made narrower, with the timeslots that are left,
+    /// until the UMAC has told them.
+    pdch_narrowed: Vec<(u32, [bool; 4])>,
+    /// MSs that a call has driven from their packet data channel: the timeslot, and when
+    pdch_evicted: Vec<(u32, u8, TdmaTime)>,
 
     /// Per-timeslot rotating cursor for allocating usage markers to multi-slot
     /// uplink reservations. Wraps in the valid range [4, 62] (0 = unallocated,
@@ -314,6 +380,17 @@ impl DlSchedElem {
             Self::Broadcast(_) | Self::Stealing(_) => None,
         };
         addr.is_some_and(|a| a.ssi == ssi && a.ssi_type != SsiType::Gssi)
+    }
+}
+
+impl DlSchedElem {
+    fn is_for_group(&self) -> bool {
+        let addr = match self {
+            Self::Resource(pdu, ..) => pdu.addr,
+            Self::FragBuf(fragger) => fragger.addr(),
+            _ => None,
+        };
+        addr.is_some_and(|a| a.ssi_type == SsiType::Gssi)
     }
 }
 
@@ -470,6 +547,8 @@ impl BsChannelScheduler {
             tch_encrypted: [false; 4],
             pdch_ms: Vec::new(),
             pdch_left: Vec::new(),
+            pdch_narrowed: Vec::new(),
+            pdch_evicted: Vec::new(),
             tch_dl_address: [None; 4],
             tch_ul_issi: [None; 4],
             // Start each timeslot's marker cursor at 4 (first valid value).
@@ -591,24 +670,81 @@ impl BsChannelScheduler {
     /// Record that an MS is being sent to the packet data channel on `ts`. For an MS that is listed
     /// there already (its allocation is repeated) this only restarts the hold.
     pub fn pdch_join(&mut self, ts: u8, ssi: u32) {
-        if !(2..=4).contains(&ts) {
-            tracing::warn!("BsChannelScheduler::pdch_join: invalid ts {}", ts);
+        let mut slots = [false; 4];
+        if let Some(slot) = (ts as usize).checked_sub(1).and_then(|i| slots.get_mut(i)) {
+            *slot = true;
+        }
+        self.pdch_join_slots(slots, ssi, Turnaround::default());
+    }
+
+    /// The same for a channel with one or more timeslots. The highest one carries everything; the
+    /// others only take segments of the advanced link off it. An MS that is there already and gets
+    /// other timeslots uses them as soon as its allocation has gone out.
+    pub fn pdch_join_slots(&mut self, slots: [bool; 4], ssi: u32, turnaround: Turnaround) {
+        let ts = slots.iter().rposition(|&set| set).map_or(0, |i| i as u8 + 1);
+        if slots[0] || ts == 0 {
+            tracing::warn!("BsChannelScheduler::pdch_join: invalid timeslots {:?}", slots);
             return;
         }
         if let Some(m) = self.pdch_ms.iter_mut().find(|m| m.ssi == ssi && m.ts == ts && m.stay == PdchStay::OnChannel) {
             m.frames_left = PDCH_HOLD_FRAMES;
+            m.turnaround = turnaround;
+            m.next_slots = (m.slots != slots).then_some(slots);
             return;
         }
         self.pdch_ms.retain(|m| m.ssi != ssi);
         self.pdch_ms.push(PdchMs {
             ssi,
             ts,
+            slots,
+            next_slots: None,
+            uninformed: false,
+            turnaround,
             frames_left: PDCH_HOLD_FRAMES,
             sent_at: None,
             stay: PdchStay::OnChannel,
             asks: None,
         });
-        tracing::info!("BsChannelScheduler: ISSI {} on packet data channel ts {}", ssi, ts);
+        match slots.iter().filter(|&&set| set).count() {
+            1 => tracing::info!("BsChannelScheduler: ISSI {} on packet data channel ts {}", ssi, ts),
+            n => tracing::info!("BsChannelScheduler: ISSI {} on packet data channel ts {} with {} timeslots", ssi, ts, n),
+        }
+    }
+
+    /// The MSs whose packet data channel has lost timeslots to a call, with the timeslots that are
+    /// left, since the last call.
+    pub fn take_pdch_narrowed(&mut self) -> Vec<(u32, [bool; 4])> {
+        std::mem::take(&mut self.pdch_narrowed)
+    }
+
+    /// The MSs on a packet data channel with several timeslots, and how many
+    pub fn pdch_widths(&self) -> impl Iterator<Item = (u32, u8)> + '_ {
+        self.pdch_ms
+            .iter()
+            .filter(|m| m.stay == PdchStay::OnChannel)
+            .map(|m| (m.ssi, m.slots.iter().filter(|&&set| set).count() as u8))
+            .filter(|&(_, width)| width > 1)
+    }
+
+    /// Queues a PDU for an MS on a packet data channel ahead of everything else there
+    pub fn pdch_enqueue_first(&mut self, ssi: u32, pdu: MacResource) {
+        if let Some(ts) = self.pdch_of(ssi) {
+            self.dltx_queues[ts as usize - 1].insert(0, DlSchedElem::Resource(pdu, BitBuffer::new(0), None));
+        }
+    }
+
+    /// The MSs on a packet data channel, and the timeslot everything for each is queued on
+    pub fn pdch_members(&self) -> impl Iterator<Item = (u32, u8)> + '_ {
+        self.pdch_ms.iter().filter(|m| m.stay == PdchStay::OnChannel).map(|m| (m.ssi, m.ts))
+    }
+
+    /// Queues a group addressed PDU on a packet data channel, ahead of the packet data there but
+    /// behind a message that is being fragmented: no other may start in between (TS 100 392-2 clause
+    /// 23.4.2.1.1).
+    pub fn pdch_enqueue_group(&mut self, ts: u8, pdu: MacResource, sdu: BitBuffer) {
+        let queue = &mut self.dltx_queues[ts as usize - 1];
+        let at = queue.iter().rposition(|elem| matches!(elem, DlSchedElem::FragBuf(_))).map_or(0, |i| i + 1);
+        queue.insert(at, DlSchedElem::Resource(pdu, sdu, None));
     }
 
     /// SNDCP has sent an MS away from its packet data channel. Call it after queueing the PDU that
@@ -648,7 +784,7 @@ impl BsChannelScheduler {
 
     /// True while at least one MS is on a packet data channel on this timeslot.
     pub fn is_pdch(&self, ts: u8) -> bool {
-        self.pdch_ms.iter().any(|m| m.ts == ts && m.stay != PdchStay::Released)
+        (1..=4).contains(&ts) && self.pdch_ms.iter().any(|m| m.occupies(ts) && m.stay != PdchStay::Released)
     }
 
     /// An uplink PDU from `ssi` was received in the slot `at`. On its packet data channel it
@@ -662,7 +798,7 @@ impl BsChannelScheduler {
         let Some(m) = self.pdch_ms.iter_mut().find(|m| m.ssi == ssi) else {
             return;
         };
-        let on_channel = m.ts == at.t;
+        let on_channel = m.sends_on(at.t);
         match m.stay {
             PdchStay::OnChannel if on_channel => m.frames_left = PDCH_HOLD_FRAMES,
             PdchStay::OnChannel if random_access && m.sent_at.is_some_and(|sent_at| at.diff(sent_at) > 0) => {
@@ -680,21 +816,154 @@ impl BsChannelScheduler {
     /// A circuit takes `ts` from packet data: the MSs there are on their way back to common control,
     /// and what is still queued for them on the slot cannot go out any more.
     fn pdch_give_up_timeslot(&mut self, ts: u8) {
-        if self.is_pdch(ts) {
+        let was_pdch = self.is_pdch(ts);
+        self.pdch_narrow(ts);
+        if was_pdch {
             let there: Vec<u32> = self.pdch_ms.iter().filter(|m| m.ts == ts).map(|m| m.ssi).collect();
+            self.pdch_evicted
+                .retain(|&(_, _, since)| self.cur_dltime.diff(since) <= PDCH_EVICTED_TIMESLOTS);
             for ssi in there {
                 self.pdch_lost(ssi, "a call takes the timeslot");
+                self.pdch_evicted.push((ssi, ts, self.cur_dltime));
             }
             self.dl_drop_all_except_stolen(ts);
         }
         self.pdch_ms.retain(|m| m.ts != ts);
     }
 
+    /// A circuit takes `ts` from the packet data channels that have other timeslots as well. The MSs
+    /// stay on those: a "Replace" allocation on the channel decreases its number of slots (TS 100
+    /// 392-2 clause 23.5.4.2.1 a). An allocation still in a queue must not name the slot any more.
+    fn pdch_narrow(&mut self, ts: u8) {
+        let index = ts as usize - 1;
+        let mut narrowed = Vec::new();
+        for m in self.pdch_ms.iter_mut().filter(|m| m.ts != ts && m.occupies(ts)) {
+            let had = m.is_on(ts);
+            m.slots[index] = false;
+            // It keeps the grants it has until the allocation has gone out, because so does the MS
+            let slots = m.next_slots.get_or_insert(m.slots);
+            slots[index] = false;
+            let slots = *slots;
+            for elem in self.dltx_queues.iter_mut().flatten() {
+                if let DlSchedElem::Resource(pdu, ..) = elem
+                    && pdu.usage_marker.is_none()
+                    && pdu.addr.is_some_and(|a| a.ssi == m.ssi && a.ssi_type != SsiType::Gssi)
+                    && let Some(alloc) = &mut pdu.chan_alloc_element
+                    && alloc.alloc_type == ChanAllocType::Replace
+                {
+                    alloc.ts_assigned[index] = false;
+                }
+            }
+            if had && m.stay == PdchStay::OnChannel {
+                m.uninformed = true;
+                narrowed.push((m.ssi, slots));
+            }
+        }
+        for (ssi, slots) in narrowed {
+            tracing::info!("BsChannelScheduler: a call takes ts {} from the packet data channel of ISSI {}", ts, ssi);
+            self.pdch_narrowed.retain(|&(other, _)| other != ssi);
+            self.pdch_narrowed.push((ssi, slots));
+        }
+    }
+
     /// A PDU with a channel allocation for `ssi` has gone out completely in the slot `at`.
     fn pdch_allocation_sent(&mut self, ssi: u32, at: TdmaTime) {
-        if let Some(m) = self.pdch_ms.iter_mut().find(|m| m.ssi == ssi && m.stay == PdchStay::OnChannel) {
-            m.sent_at.get_or_insert(at);
+        let Some(m) = self.pdch_ms.iter_mut().find(|m| m.ssi == ssi && m.stay == PdchStay::OnChannel) else {
+            return;
+        };
+        m.sent_at.get_or_insert(at);
+        m.uninformed = false;
+        if let Some(slots) = m.next_slots.take() {
+            tracing::info!("BsChannelScheduler: ISSI {} has the timeslots {:?} on its packet data channel", ssi, slots);
+            m.slots = slots;
+            // Its grants were counted on the slots it had
+            self.ul_take_back_all_slots(ssi);
         }
+    }
+
+    /// Whether an MS can receive the downlink slot `at` of its packet data channel. While it uses a
+    /// slot granted to it, or changes over to or from that, an MS without frequency full duplex
+    /// cannot, and nothing should be sent to it then (TS 100 392-2 clause 23.3.1.3 note 2). On a
+    /// channel with one timeslot that never happens: an uplink slot is on air two slots after the
+    /// downlink slot with its number.
+    fn pdch_can_receive(&self, m: &PdchMs, at: TdmaTime) -> bool {
+        let around: &[i32] = match m.turnaround {
+            Turnaround::Duplex => &[],
+            Turnaround::Fast => &[-2],
+            Turnaround::Slow => &[-3, -2, -1],
+        };
+        !around.iter().map(|&offset| at.add_timeslots(offset)).any(|slot| {
+            let sched = &self.ulsched[slot.t as usize - 1][self.ul_ts_to_sched_index(&slot)];
+            sched.ul1 == Some(m.ssi) || sched.ul2 == Some(m.ssi)
+        })
+    }
+
+    /// Chooses what may go out in the slot `ts` when packet data channels have several timeslots.
+    /// Everything for an MS waits in the queue of its highest timeslot. From there the slots below
+    /// take whole segments of the advanced link and answers to random access, nothing else, so that a
+    /// fragmented message stays on one timeslot. What an MS cannot receive now is held back. Returns the timeslot whose queue
+    /// that is and what was held back, for [`Self::pdch_put_back`].
+    fn pdch_choose_for_slot(&mut self, ts: TdmaTime) -> Option<(usize, Vec<DlSchedElem>)> {
+        // An MS that has not been told yet of its narrower channel still has grants on the wider one
+        let several = |m: &PdchMs| m.slots.iter().filter(|&&set| set).count() > 1 || m.next_slots.is_some();
+        let home = self.pdch_ms.iter().find(|m| m.is_on(ts.t) && several(m))?.ts;
+        let queue = std::mem::take(&mut self.dltx_queues[home as usize - 1]);
+        let mut chosen = Vec::new();
+        let mut held = Vec::new();
+        let ms_of = |elem: &DlSchedElem| self.pdch_ms.iter().find(|m| elem.is_signalling_for(m.ssi));
+        let any_slot = |elem: &DlSchedElem| match elem {
+            DlSchedElem::Resource(pdu, sdu, _) => pdu.chan_alloc_element.is_none() && is_al_data(sdu),
+            DlSchedElem::RandomAccessAck(_) => true,
+            _ => false,
+        };
+        // What is for a group waits until all of the channel can hear it
+        let all_receive = self
+            .pdch_ms
+            .iter()
+            .filter(|m| m.ts == home && m.stay == PdchStay::OnChannel)
+            .all(|m| self.pdch_can_receive(m, ts));
+        // The rest of a message that has to wait: no other may be fragmented in between (clause
+        // 23.4.2.1.1), so nothing but whole segments goes out
+        let interrupted = queue
+            .iter()
+            .any(|elem| match elem {
+                DlSchedElem::FragBuf(_) if elem.is_for_group() => !all_receive,
+                DlSchedElem::FragBuf(_) => ms_of(elem).is_some_and(|m| !self.pdch_can_receive(m, ts)),
+                _ => false,
+            });
+        for elem in queue {
+            let whole = any_slot(&elem);
+            let now = match ms_of(&elem) {
+                Some(m) if ts.t != home && !(m.is_on(ts.t) && whole) => false,
+                Some(m) => self.pdch_can_receive(m, ts) && (whole || !interrupted),
+                None => ts.t == home && !interrupted && (all_receive || !elem.is_for_group()),
+            };
+            if now {
+                chosen.push(elem);
+            } else {
+                held.push(elem);
+            }
+        }
+        self.dltx_queues[ts.t as usize - 1].extend(chosen);
+        Some((home as usize - 1, held))
+    }
+
+    /// Puts what has not gone out back into the queue [`Self::pdch_choose_for_slot`] took it from,
+    /// ahead of what was held back.
+    fn pdch_put_back(&mut self, ts: TdmaTime, home: usize, held: Vec<DlSchedElem>) {
+        let index = ts.t as usize - 1;
+        let mut rest = std::mem::take(&mut self.dltx_queues[index]);
+        if index != home {
+            let (segments, own): (Vec<_>, Vec<_>) = rest
+                .into_iter()
+                .partition(|elem| self.pdch_ms.iter().any(|m| m.is_on(ts.t) && m.ts as usize - 1 == home && elem.is_signalling_for(m.ssi)));
+            self.dltx_queues[index] = own;
+            rest = segments;
+        }
+        rest.extend(held);
+        // Something may have been queued there in the meantime
+        rest.append(&mut self.dltx_queues[home]);
+        self.dltx_queues[home] = rest;
     }
 
     /// Releases the MSs that have been told to leave the packet data channel on `ts` and have nothing
@@ -1096,8 +1365,13 @@ impl BsChannelScheduler {
         fragmented: bool,
         random_access: bool,
     ) -> bool {
-        let Some(m) = self.pdch_ms.iter_mut().find(|m| m.ssi == addr.ssi && m.ts == at.t) else {
-            return false;
+        let Some(m) = self.pdch_ms.iter_mut().find(|m| m.ssi == addr.ssi && m.sends_on(at.t)) else {
+            // One that has not noticed yet that its channel is gone: a grant would take uplink slots
+            // from the call, and could not go out there anyway
+            return self
+                .pdch_evicted
+                .iter()
+                .any(|&(ssi, ts, since)| ssi == addr.ssi && ts == at.t && at.diff(since) <= PDCH_EVICTED_TIMESLOTS);
         };
         m.asks = Some(match requirement {
             Some(requirement) => PdchAsks::Capacity {
@@ -1126,12 +1400,12 @@ impl BsChannelScheduler {
         let asking: Vec<(u32, PdchAsks)> = self
             .pdch_ms
             .iter()
-            .filter(|m| m.ts == ts.t && m.stay == PdchStay::OnChannel)
+            .filter(|m| m.is_on(ts.t) && m.stay == PdchStay::OnChannel && !m.uninformed && self.pdch_can_receive(m, ts))
             .filter_map(|m| m.asks.map(|asks| (m.ssi, asks)))
             .collect();
         // What an MS had when it went back to random access is taken back once. If it has to wait for
         // an answer, it keeps what it is given in the meantime.
-        for m in self.pdch_ms.iter_mut().filter(|m| m.ts == ts.t) {
+        for m in self.pdch_ms.iter_mut().filter(|m| asking.iter().any(|&(ssi, _)| ssi == m.ssi)) {
             if let Some(PdchAsks::Capacity { random_access, .. }) = &mut m.asks {
                 *random_access = false;
             }
@@ -1156,12 +1430,14 @@ impl BsChannelScheduler {
                     if random_access {
                         self.ul_take_back_slots(ts, ssi);
                     }
-                    let has = self.ul_slots_granted_from(ts, ssi);
+                    let has = self.ul_slots_still_granted(ts, ssi);
                     let needs = match requirement {
                         ReservationRequirement::Req1Subslot => 1,
                         _ => requirement.to_req_slotcount(),
                     };
-                    let wanted = if fragmented { needs } else { needs.saturating_sub(has).min(PDCH_MAX_GRANT_SLOTS) };
+                    let several = self.pdch_ms.iter().any(|m| m.ssi == ssi && m.slots.iter().filter(|&&set| set).count() > 1);
+                    let most = if several { PDCH_MAX_GRANT_MULTI_SLOT } else { PDCH_MAX_GRANT_SLOTS };
+                    let wanted = if fragmented { needs } else { needs.saturating_sub(has).min(most) };
                     if wanted == 0 || (has > 1 && !fragmented) {
                         tracing::debug!("pdch_grant_capacity: {} asks for {:?} and still has {} slots", addr, requirement, has);
                         true
@@ -1218,10 +1494,10 @@ impl BsChannelScheduler {
         in_full: bool,
     ) -> Option<BasicSlotgrant> {
         let (delay, slots, subslot) = if requirement == ReservationRequirement::Req1Subslot {
-            let (delay, slot) = self.pdch_find_subslot(ts, MAX_GRANTING_DELAY_OPPORTUNITIES)?;
+            let (delay, slot) = self.pdch_find_subslot(ts, addr.ssi, MAX_GRANTING_DELAY_OPPORTUNITIES)?;
             (delay, vec![slot], true)
         } else {
-            let (delay, slots) = self.pdch_find_slots(ts, wanted, in_full)?;
+            let (delay, slots) = self.pdch_find_slots(ts, addr.ssi, wanted, in_full)?;
             (delay, slots, false)
         };
         Some(self.pdch_reserve(addr.ssi, delay, slots, subslot))
@@ -1250,14 +1526,13 @@ impl BsChannelScheduler {
     /// that a grant can name (clause 21.5.6); `in_full`, it has all of them. If several MSs are on
     /// the channel, one slot stays free after a reserved one, where the others can ask for capacity
     /// by random access.
-    fn pdch_find_slots(&self, ts: TdmaTime, wanted: usize, in_full: bool) -> Option<(usize, Vec<TdmaTime>)> {
+    fn pdch_find_slots(&self, ts: TdmaTime, ssi: u32, wanted: usize, in_full: bool) -> Option<(usize, Vec<TdmaTime>)> {
         let reserved = |slot: TdmaTime| self.ul_slot_is_reserved(slot);
-        let shared = self.pdch_ms.iter().filter(|m| m.ts == ts.t && m.stay == PdchStay::OnChannel).count() > 1;
+        let shared = self.pdch_ms.iter().filter(|m| m.is_on(ts.t) && m.stay == PdchStay::OnChannel).count() > 1;
 
         let mut delay = 0;
         let mut run: Vec<TdmaTime> = Vec::with_capacity(wanted);
-        for frame in 0..MACSCHED_NUM_FRAMES as i32 - 1 {
-            let slot = ts.add_timeslots(frame * 4);
+        for slot in self.pdch_slots_from(ts, ssi) {
             // Frame 18 is left out as everywhere, but counts for the delay (clause 23.5.2.2.2)
             let usable = slot.f != 18 && !reserved(slot) && !(shared && run.is_empty() && reserved(slot.add_timeslots(-4)));
             if usable {
@@ -1283,17 +1558,35 @@ impl BsChannelScheduler {
 
     /// The first free uplink subslot on a packet data channel for a grant that goes out in the
     /// downlink slot `ts`, with its granting delay, which is at most `max_delay`.
-    fn pdch_find_subslot(&self, ts: TdmaTime, max_delay: usize) -> Option<(usize, TdmaTime)> {
-        (0..=max_delay).map(|delay| (delay, ts.add_timeslots(delay as i32 * 4))).find(|(_, slot)| {
+    fn pdch_find_subslot(&self, ts: TdmaTime, ssi: u32, max_delay: usize) -> Option<(usize, TdmaTime)> {
+        self.pdch_slots_from(ts, ssi).enumerate().take(max_delay + 1).find(|(_, slot)| {
             let sched = &self.ulsched[slot.t as usize - 1][self.ul_ts_to_sched_index(slot)];
             slot.f != 18 && (sched.ul1.is_none() || sched.ul2.is_none())
         })
     }
 
+    /// The slots of the packet data channel of `ssi` from `first` on, in the order in which a granting
+    /// delay counts them: "all the slots appropriate to that channel shall be counted continuously"
+    /// (TS 100 392-2 clause 23.3.5). For an MS on none, the slots with the number of `first`.
+    fn pdch_slots_from(&self, first: TdmaTime, ssi: u32) -> impl Iterator<Item = TdmaTime> + use<> {
+        let mut slots = [false; 4];
+        slots[first.t as usize - 1] = true;
+        let slots = self.pdch_ms.iter().find(|m| m.ssi == ssi && m.stay != PdchStay::Released).map_or(slots, |m| m.slots);
+        (0..(MACSCHED_NUM_FRAMES as i32 - 1) * 4).map(move |i| first.add_timeslots(i)).filter(move |slot| slots[slot.t as usize - 1])
+    }
+
+    /// How many uplink slots `ssi` has left when the downlink slot `ts` goes out. On a channel with
+    /// several timeslots, that can include the one before: it is on air after this downlink slot.
+    fn ul_slots_still_granted(&self, ts: TdmaTime, ssi: u32) -> usize {
+        let before = ts.add_timeslots(-1);
+        let sched = &self.ulsched[before.t as usize - 1][self.ul_ts_to_sched_index(&before)];
+        let has_it = self.pdch_ms.iter().any(|m| m.ssi == ssi && m.is_on(before.t)) && (sched.ul1 == Some(ssi) || sched.ul2 == Some(ssi));
+        self.ul_slots_granted_from(ts, ssi) + usize::from(has_it)
+    }
+
     /// How many uplink slots are reserved for `ssi` from the slot `first` on.
     fn ul_slots_granted_from(&self, first: TdmaTime, ssi: u32) -> usize {
-        (0..MACSCHED_NUM_FRAMES as i32 - 1)
-            .map(|frame| first.add_timeslots(frame * 4))
+        self.pdch_slots_from(first, ssi)
             .map(|slot| &self.ulsched[slot.t as usize - 1][self.ul_ts_to_sched_index(&slot)])
             .filter(|sched| sched.ul1 == Some(ssi) || sched.ul2 == Some(ssi))
             .count()
@@ -1301,19 +1594,15 @@ impl BsChannelScheduler {
 
     /// Takes the uplink slots that are reserved for `ssi` from the slot `first` on back.
     fn ul_take_back_slots(&mut self, first: TdmaTime, ssi: u32) {
-        for frame in 0..MACSCHED_NUM_FRAMES as i32 - 1 {
-            let slot = first.add_timeslots(frame * 4);
+        for slot in self.pdch_slots_from(first, ssi) {
             let index = self.ul_ts_to_sched_index(&slot);
-            let sched = &mut self.ulsched[slot.t as usize - 1][index];
-            if sched.ul2 == Some(ssi) {
-                sched.ul2 = None;
-            }
-            // A first subslot stays reserved as long as the second is somebody else's
-            if sched.ul1 == Some(ssi) && sched.ul2.is_none() {
-                sched.ul1 = None;
-                sched.usage_marker = None;
-            }
+            self.ulsched[slot.t as usize - 1][index].take_back(ssi);
         }
+    }
+
+    /// Takes every uplink slot from TS2 to TS4 that is reserved for `ssi` back.
+    fn ul_take_back_all_slots(&mut self, ssi: u32) {
+        self.ulsched[1..].iter_mut().flatten().for_each(|sched| sched.take_back(ssi));
     }
 
     /// Returns schedule info for the given uplink timeslot and full-or-subslot
@@ -1414,6 +1703,8 @@ impl BsChannelScheduler {
     }
 
     pub fn dl_enqueue_random_access_ack(&mut self, ts: u8, addr: TetraAddress) {
+        // On a packet data channel with several timeslots everything waits in one queue
+        let ts = self.pdch_ms.iter().find(|m| m.ssi == addr.ssi && m.sends_on(ts)).map_or(ts, |m| m.ts);
         if ts == 1 && !self.allow_mcch() && !self.circuits.is_active(Direction::Dl, self.carrier_num, ts) {
             tracing::debug!(
                 "dl_enqueue_random_access_ack: carrier={} ignoring TS1 random-access ack for {} because MCCH is disabled in mode {:?}",
@@ -2107,11 +2398,12 @@ impl BsChannelScheduler {
         if pdu.slot_granting_element.is_some()
             || !awaits_l2_answer(sdu)
             || pdu.compute_header_len() + SLOT_GRANT_LEN + sdu.get_len_remaining() > room
-            || self.ul_slots_granted_from(ts, addr.ssi) > 0
+            || self.ul_slots_still_granted(ts, addr.ssi) > 0
+            || self.pdch_ms.iter().any(|m| m.ssi == addr.ssi && m.uninformed)
         {
             return;
         }
-        if let Some((delay, slot)) = self.pdch_find_subslot(ts, MAX_DELAY) {
+        if let Some((delay, slot)) = self.pdch_find_subslot(ts, addr.ssi, MAX_DELAY) {
             pdu.slot_granting_element = Some(self.pdch_reserve(addr.ssi, delay, vec![slot], true));
         }
     }
@@ -2249,7 +2541,7 @@ impl BsChannelScheduler {
         // On a packet data channel a grant is counted from the slot that is being built, and the
         // PDU that carries it has been chosen to fit. It may interrupt a fragmented message (TS 100
         // 392-2 clause 23.4.2.1.1).
-        if self.pdch_ms.iter().any(|m| m.ts == ts.t)
+        if self.pdch_ms.iter().any(|m| m.occupies(ts.t))
             && let Some(i) = q
                 .iter()
                 .position(|e| matches!(e, DlSchedElem::Resource(pdu, ..) if pdu.slot_granting_element.is_some()))
@@ -2423,12 +2715,16 @@ impl BsChannelScheduler {
                 }
             }
         } else {
+            let shared_queue = self.pdch_choose_for_slot(ts);
             if self.is_pdch(ts.t) {
                 self.pdch_grant_capacity(ts);
             }
             self.dl_integrate_sched_elems_for_timeslot(ts);
 
             let buf = self.dl_build_block_from_signalling_schedule(ts);
+            if let Some((home, held)) = shared_queue {
+                self.pdch_put_back(ts, home, held);
+            }
             if let Some(buf) = buf {
                 TmvUnitdataReqSlot {
                     carrier_num,
@@ -2727,7 +3023,7 @@ impl BsChannelScheduler {
     /// True while an MS may still listen to packet data on this timeslot, also shortly after the last
     /// one was released.
     fn pdch_has_listeners(&self, ts: u8) -> bool {
-        self.pdch_ms.iter().any(|m| m.ts == ts)
+        self.pdch_ms.iter().any(|m| m.occupies(ts))
     }
 
     fn generate_default_blks(&self, ts: TdmaTime) -> TmvUnitdataReq {
@@ -2876,7 +3172,7 @@ mod tests {
             pdus::{access_assign::AccessAssign, mac_sync::MacSync, mac_sysinfo::MacSysinfo},
         },
     };
-    use tetra_saps::lcmc::enums::{alloc_type::ChanAllocType, ul_dl_assignment::UlDlAssignment};
+    use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
 
     use super::*;
 
@@ -4075,6 +4371,167 @@ mod tests {
         }
         assert!(sched.pdch_ms.is_empty());
         assert!(sched.take_pdch_left().is_empty(), "SNDCP sent it away itself");
+    }
+
+    const TS3_AND_TS4: [bool; 4] = [false, false, true, true];
+
+    /// The same with PDCH_MS alone, on TS3 and TS4
+    fn wide_pdch(turnaround: Turnaround) -> BsChannelScheduler {
+        let mut sched = get_testing_slotter();
+        sched.set_dl_time(F5.add_timeslots(-5));
+        sched.pdch_join_slots(TS3_AND_TS4, PDCH_MS.ssi, turnaround);
+        assert_eq!(next_slot(&mut sched, 4).ts, F5);
+        sched
+    }
+
+    fn queue_segments(sched: &mut BsChannelScheduler, count: usize) {
+        for _ in 0..count {
+            sched.dl_enqueue_tma(resource(PDCH_MS.ssi), segment(false, false), None);
+        }
+    }
+
+    fn start_call(sched: &mut BsChannelScheduler, ts: u8) {
+        sched.create_circuit(
+            Direction::Both,
+            Circuit {
+                direction: Direction::Both,
+                carrier_num: sched.carrier_num,
+                ts,
+                peer_carrier_num: None,
+                peer_ts: None,
+                usage: 5,
+                circuit_mode: tetra_saps::control::enums::circuit_mode_type::CircuitModeType::TchS,
+                speech_service: Some(0),
+                etee_encrypted: false,
+                dl_media_source: CircuitDlMediaSource::SwMI,
+            },
+        );
+    }
+
+    #[test]
+    fn test_wide_pdch_sends_segments_on_all_its_timeslots() {
+        let mut sched = wide_pdch(Turnaround::Slow);
+        queue_segments(&mut sched, 5);
+        for (t, segments) in [(3, 1), (4, 1), (3, 1), (4, 1), (3, 1), (4, 0)] {
+            let slot = next_slot(&mut sched, t);
+            assert_eq!(slot.resources.len(), segments, "at {}", slot.ts);
+            // Both are marked as its channel
+            assert_eq!(slot.aach.unwrap().dl_usage, AccessAssignDlUsage::AssignedControl);
+        }
+        assert!(sched.dltx_queues.iter().all(Vec::is_empty));
+
+        // Everything else stays on the highest timeslot
+        sched.dl_enqueue_tma(resource(PDCH_MS.ssi), BitBuffer::from_bitstr("0011000011110000"), None);
+        assert!(next_slot(&mut sched, 3).resources.is_empty());
+        assert_eq!(next_slot(&mut sched, 4).resources.len(), 1);
+    }
+
+    #[test]
+    fn test_wide_pdch_counts_a_grant_over_all_its_timeslots() {
+        let ms = PDCH_MS.ssi;
+        let mut sched = wide_pdch(Turnaround::Duplex);
+        asks(&mut sched, F5, ms, ReservationRequirement::Req3Slots, true);
+        // Clause 23.3.5: the next slot of the channel is the one on TS3
+        let slot = next_slot(&mut sched, 3);
+        assert_eq!(slot.ts, F5.add_timeslots(3));
+        assert_eq!(slot.grant_for(ms), Some(&grant(BasicSlotgrantCapAlloc::Grant3Slots, 0)));
+        for (offset, owner) in [(3, Some(ms)), (4, Some(ms)), (7, Some(ms)), (8, None)] {
+            assert_eq!(sched.ul_get_slot_owner(F5.add_timeslots(offset), PhyBlockNum::Both), owner, "{offset}");
+        }
+    }
+
+    /// An uplink slot is on air two slots after the downlink slot with its number, so the MS that
+    /// sends in TS3 of one frame cannot receive TS4 of the same frame.
+    #[test]
+    fn test_nothing_goes_to_an_ms_while_it_sends() {
+        for (turnaround, heard) in [
+            (Turnaround::Slow, [1, 0, 1, 1]),
+            (Turnaround::Fast, [1, 1, 1, 1]),
+            (Turnaround::Duplex, [1, 1, 1, 1]),
+        ] {
+            let ms = PDCH_MS.ssi;
+            let mut sched = wide_pdch(turnaround);
+            asks(&mut sched, F5, ms, ReservationRequirement::Req1Slot, true);
+            queue_segments(&mut sched, 6);
+            let mut slots = Vec::new();
+            for t in [3, 4, 3, 4] {
+                let slot = next_slot(&mut sched, t);
+                slots.push(slot.resources.iter().filter(|(_, sdu)| sdu.get_len() > 100).count());
+                if slots.len() == 1 {
+                    assert!(slot.grant_for(ms).is_some());
+                }
+            }
+            // The first slot has room for the grant or for a segment
+            slots[0] = 1;
+            assert_eq!(slots, heard, "{turnaround:?}");
+        }
+    }
+
+    #[test]
+    fn test_call_takes_a_timeslot_of_a_wide_pdch() {
+        let ms = PDCH_MS.ssi;
+        let mut sched = wide_pdch(Turnaround::Slow);
+        asks(&mut sched, F5, ms, ReservationRequirement::Req2Slots, true);
+        assert!(next_slot(&mut sched, 3).grant_for(ms).is_some());
+
+        start_call(&mut sched, 3);
+        assert_eq!(sched.take_pdch_narrowed(), [(ms, [false, false, false, true])]);
+        assert!(!sched.is_pdch(3) && sched.is_pdch(4) && sched.pdch_of(ms) == Some(4));
+        assert_eq!(sched.pdch_widths().count(), 0);
+        sched.pdch_enqueue_first(ms, allocation(ChanAllocType::Replace, [false, false, false, true]));
+        // Until it has heard of that, no more grants, and it is not told while it sends
+        asks(&mut sched, F5.add_timeslots(4), ms, ReservationRequirement::Req1Slot, false);
+        assert!(next_slot(&mut sched, 4).resources.is_empty());
+        let slot = loop {
+            let slot = next_slot(&mut sched, 4);
+            if !slot.resources.is_empty() {
+                break slot;
+            }
+            assert!(slot.ts.diff(F5) <= 12, "at the latest when it has used its grant");
+        };
+        assert!(slot.resources[0].0.chan_alloc_element.is_some());
+        assert_eq!(slot.grant_for(ms), None);
+        // From then on the channel has one timeslot
+        assert!(next_slot(&mut sched, 4).grant_for(ms).is_some());
+    }
+
+    /// An allocation for a call that comes before it has gone out does not name the call's timeslot.
+    #[test]
+    fn test_call_takes_a_timeslot_from_an_allocation_in_the_queue() {
+        let mut sched = pdch_with(&[PDCH_MS.ssi], F5);
+        sched.dl_enqueue_tma(allocation(ChanAllocType::Replace, TS3_AND_TS4), BitBuffer::new(0), None);
+        sched.pdch_join_slots(TS3_AND_TS4, PDCH_MS.ssi, Turnaround::Slow);
+        assert!(sched.is_pdch(3), "nobody else gets the timeslot");
+        assert_eq!(sched.pdch_widths().count(), 0, "the MS does not know of it yet");
+        start_call(&mut sched, 3);
+        assert_eq!(sched.take_pdch_narrowed(), []);
+        let slot = next_slot(&mut sched, 4);
+        assert_eq!(slot.resources[0].0.chan_alloc_element.as_ref().unwrap().ts_assigned, [false, false, false, true]);
+        assert_eq!(sched.pdch_widths().count(), 0);
+    }
+
+    #[test]
+    fn test_pdch_gets_wider_when_the_allocation_has_gone_out() {
+        let mut sched = pdch_with(&[PDCH_MS.ssi], F5);
+        sched.dl_enqueue_tma(allocation(ChanAllocType::Replace, TS3_AND_TS4), BitBuffer::new(0), None);
+        sched.pdch_join_slots(TS3_AND_TS4, PDCH_MS.ssi, Turnaround::Slow);
+        queue_segments(&mut sched, 3);
+        assert!(next_slot(&mut sched, 3).resources.is_empty());
+        assert!(next_slot(&mut sched, 4).resources[0].0.chan_alloc_element.is_some());
+        assert_eq!(sched.pdch_widths().collect::<Vec<_>>(), [(PDCH_MS.ssi, 2)]);
+        assert_eq!(next_slot(&mut sched, 3).resources.len(), 1);
+    }
+
+    /// An MS that has not noticed yet that a call has taken its channel asks for capacity there. It gets
+    /// none: the slots belong to the call.
+    #[test]
+    fn test_ms_driven_from_its_pdch_gets_no_grant_in_the_call() {
+        let ms = PDCH_MS.ssi;
+        let mut sched = pdch_with(&[ms], F5);
+        start_call(&mut sched, 4);
+        assert_eq!(sched.pdch_of(ms), None);
+        asks(&mut sched, F5.add_timeslots(8), ms, ReservationRequirement::Req2Slots, true);
+        assert!(!sched.pdch_note_capacity(F5.add_timeslots(40), PDCH_MS, Some(ReservationRequirement::Req2Slots), false, true));
     }
 
     #[test]

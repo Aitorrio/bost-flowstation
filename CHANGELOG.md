@@ -4,6 +4,16 @@ Notas para operadores. El dashboard OTA muestra las secciones posteriores a tu v
 
 English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
+## v0.9.0 — WAP en varias ranuras, fin de una llamada de grupo en todas las estaciones
+
+- **Corregido: la página RF se quedaba vacía con un sample rate de 300 kHz.** El espectro, la cascada, la constelación y los valores de calidad de TX no aparecían nunca, por ejemplo con una µCell a 0,3 MHz. Ahora también se muestran a esa frecuencia de muestreo. La señal emitida no cambia. Probado en simulación, todavía no en una µCell.
+- **Corregido: la actualización no hacía nada con la estación suspendida (RF apagada).** La ventana se quedaba en «Esperando el primer estado…» para siempre. El dashboard había hecho una pregunta que quedaba oculta detrás de esa ventana. Ahora la pregunta aparece delante. Tras la actualización la estación vuelve a emitir.
+- **Corregido: Fleet Control retenía la actualización, el reinicio o un cambio de configuración de una estación suspendida.** Una llamada activa en el momento de apagar la RF contaba como activa hasta el siguiente reinicio.
+- **Nuevo: WAP en hasta tres ranuras (datos por paquetes multirranura).** Las páginas llegan más rápido, las largas hasta cerca del doble de rápido con dos ranuras. La radio necesita datos por paquetes multirranura (en Motorola, una licencia y un ajuste en el codeplug). El número se elige en la página WAP/Datos por paquetes; por defecto sigue siendo una. Después de un cambio, apague y encienda la radio una vez. Probado por radio con una Motorola MTP6650.
+- **Las llamadas siguen teniendo prioridad.** Una llamada quita al instante una ranura a WAP, y la página sigue cargando en el resto. Cuando todas están ocupadas, WAP espera.
+- **Corregido: una radio perdía las llamadas de grupo mientras usaba WAP,** hasta unos 10 segundos después de la última página. La estación ofrece ahora las llamadas de sus grupos también en el canal de datos por paquetes. La radio pasa a la llamada y después carga el resto de la página. Probado con radios simuladas.
+- **Nuevo: cuando cuelga el usuario que inició una llamada de grupo, la llamada termina a la vez en todas las estaciones.** Antes solo se avisaba a las radios de la misma estación; en las demás la llamada terminaba tras su propio tiempo de retención (hang time). Si otra persona está hablando, la llamada continúa, como antes. Requiere un servidor Brew que ofrezca `group-release` y esta versión en ambas estaciones; si no, se aplica el hang time como antes. Probado por radio con dos estaciones.
+
 ## v0.8.5 — WAP por datos por paquetes, telemetría y control automáticos
 
 - **Fleet Control** conserva el canal automático o manual al guardar otros ajustes de Infraestructura. Si falla la validación o la escritura, se conserva la autorización anterior. El panel distingue el permiso local, los fallos de autenticación y la disponibilidad real del canal. La estación deja de mostrar la oferta del canal de control al desconectarse y comprueba las llamadas de todas las células aunque no haya panel local.

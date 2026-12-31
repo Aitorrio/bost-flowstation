@@ -1193,6 +1193,35 @@ pub const BREW_SERVICE_SERVER_NOTICE: u8 = 0x30;
 /// capabilities to get them
 pub const BREW_EXT_SERVER_NOTICE: &str = "server-notice";
 
+/// Service type for a group call released by its owner, in both directions:
+/// `{"uuid":"<session of the call's last over>","issi":2320001}` (brew-server)
+pub const BREW_SERVICE_GROUP_RELEASE: u8 = 0x31;
+
+/// Brew extension a server offers (`X-Brew-Extensions`) when it passes
+/// [`BREW_SERVICE_GROUP_RELEASE`] on; the station then names it in its `SERVICE_BTS_INFO`
+/// capabilities to get them. Never sent to a server without it (TetraPack, BrandMeister).
+pub const BREW_EXT_GROUP_RELEASE: &str = "group-release";
+
+/// Build a [`BREW_SERVICE_GROUP_RELEASE`] message: radio `issi`, owner of the group call whose
+/// last over was session `uuid`, released it with U-DISCONNECT.
+pub fn build_service_group_release(uuid: &Uuid, issi: u32) -> Vec<u8> {
+    let json = serde_json::json!({ "uuid": uuid.to_string(), "issi": issi }).to_string();
+    let mut buf = Vec::with_capacity(3 + json.len());
+    buf.push(BREW_CLASS_SERVICE);
+    buf.push(BREW_SERVICE_GROUP_RELEASE);
+    buf.extend_from_slice(json.as_bytes());
+    buf.push(0); // NULL terminator
+    buf
+}
+
+/// Parse a [`BREW_SERVICE_GROUP_RELEASE`] payload: (session, ISSI). Unknown fields are ignored.
+pub fn parse_group_release(json_data: &str) -> Result<(Uuid, u32), String> {
+    let v: serde_json::Value = serde_json::from_str(json_data).map_err(|e| e.to_string())?;
+    let uuid = v.get("uuid").and_then(|u| u.as_str()).and_then(|u| u.parse().ok()).ok_or("uuid missing or malformed")?;
+    let issi = v.get("issi").and_then(|i| i.as_u64()).and_then(|i| u32::try_from(i).ok()).ok_or("issi missing or malformed")?;
+    Ok((uuid, issi))
+}
+
 /// Step of a server update or restart ([`BREW_SERVICE_SERVER_NOTICE`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerNoticePhase {

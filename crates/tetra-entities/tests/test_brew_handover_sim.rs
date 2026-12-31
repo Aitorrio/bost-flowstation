@@ -205,6 +205,10 @@ struct Relay {
     sds_times: Vec<(usize, Uuid, u64)>,
     /// Every SERVICE_EMERGENCY_END a station sent: (station, issi)
     emergency_ends: Vec<(usize, u32)>,
+    /// The last over of each group that ended: group -> (session, stations in it)
+    ended: HashMap<u32, (Uuid, HashSet<usize>)>,
+    /// Every SERVICE_GROUP_RELEASE a station sent: (station, session, issi)
+    group_releases: Vec<(usize, Uuid, u32)>,
     /// SERVICE_STATUS_MSG whose SDS has not come yet: session -> the message as sent
     status_open: HashMap<Uuid, Vec<u8>>,
     /// Every SERVICE_STATUS_MSG a station sent: (station, status, already answered)
@@ -316,6 +320,9 @@ impl Relay {
                         for p in &call.peers {
                             send(*p, data);
                         }
+                        let mut parties = call.peers;
+                        parties.insert(call.owner);
+                        self.ended.insert(call.gssi, (cc.identifier, parties));
                     }
                 }
                 _ => {}
@@ -369,6 +376,24 @@ impl Relay {
                     let (uuid, status, acked) = parse_status_msg(&svc.json_data).unwrap();
                     self.status_marks.push((from, status, acked));
                     self.status_open.insert(uuid, data.to_vec());
+                }
+                // brew-server `group_release`: to the other capable stations of the call's last over,
+                // unless the group is in use again.
+                BREW_SERVICE_GROUP_RELEASE => {
+                    let (uuid, issi) = parse_group_release(&svc.json_data).unwrap();
+                    self.group_releases.push((from, uuid, issi));
+                    let Some((gssi, parties)) = self.ended.iter().find(|(_, (u, p))| *u == uuid && p.contains(&from)).map(|(g, (_, p))| (*g, p.clone()))
+                    else {
+                        return;
+                    };
+                    if self.calls.values().any(|c| c.gssi == gssi) {
+                        return;
+                    }
+                    for p in parties {
+                        if p != from && self.cells.get(&p).is_some_and(|(_, caps)| caps.iter().any(|c| c == BREW_EXT_GROUP_RELEASE)) {
+                            send(p, data);
+                        }
+                    }
                 }
                 BREW_SERVICE_EMERGENCY_END => {
                     let json: serde_json::Value = serde_json::from_str(&svc.json_data).unwrap();
@@ -1153,6 +1178,13 @@ impl Sim {
         for _ in 0..n {
             self.step();
         }
+    }
+
+    /// Longer than a station waits for late voice behind the end of an over (400 ms wall clock).
+    fn quiet(&mut self) {
+        self.steps(50);
+        std::thread::sleep(Duration::from_millis(450));
+        self.steps(50);
     }
 
     fn submit(&mut self, station: usize, msg: SapMsg) {
@@ -3615,6 +3647,112 @@ fn sim_owner_ending_its_emergency_call_tells_the_server() {
         sim.steps(200);
         assert_eq!(sim.relay.emergency_ends.len(), if offered { 1 } else { 0 });
     }
+}
+
+/// Ten stations, thirty radios, hang time 60 s. The radio that set a group call up releases it with
+/// U-DISCONNECT: in the hang time, while it talks, and after a radio on another station answered.
+/// With `group-release` the radios on the other stations get D-RELEASE "user requested
+/// disconnection" at once (TS 100 392-2 V3.10.1 clauses 14.5.2.3.1 and 14.5.2.3.3); without it the
+/// server is told nothing new and the other stations stay in their hang time.
+#[test]
+fn sim_owner_releasing_a_group_call_releases_it_on_every_station() {
+    for offered in [true, false] {
+        let mut extensions = EXTENSIONS.to_vec();
+        if offered {
+            extensions.push(BREW_EXT_GROUP_RELEASE);
+        }
+        let las: Vec<u16> = (1..=STATIONS as u16).collect();
+        let mut sim = Sim::with_config(&las, &extensions, &|_, config| config.cell.hangtime_secs = 60);
+        for r in 0..RADIOS {
+            sim.register(r as usize % STATIONS, FIRST_ISSI + r, LocationUpdateType::RoamingLocationUpdating, &[GROUPS[(r / 3) as usize % 5]]);
+        }
+        // Radios 0 to 2 and 15 to 17 share a group: stations 0, 1, 2 and 5, 6, 7.
+        let (owner, other, gssi) = (FIRST_ISSI, FIRST_ISSI + 1, GROUPS[0]);
+        let listeners = [1usize, 2, 5, 6, 7];
+        let released = |sim: &Sim| listeners.iter().filter(|s| group_release_sent(&sim.stations[**s].air, gssi)).count();
+        let want = if offered { listeners.len() } else { 0 };
+
+        // 1: in the hang time.
+        sim.clear_air();
+        let session = sim.start_call(0, owner, gssi);
+        let call_id = sim.local_call_id(0, gssi).unwrap();
+        sim.steps(40);
+        sim.submit(0, u_tx_ceased(owner, call_id));
+        sim.run_until("the over ended", |s| s.relay.calls.is_empty());
+        sim.quiet();
+        assert_eq!(released(&sim), 0, "hang time");
+        sim.submit(0, u_disconnect(owner, call_id));
+        sim.quiet();
+        assert!(group_release_sent(&sim.stations[0].air, gssi), "the owner's own station");
+        assert_eq!(released(&sim), want, "in the hang time, offered = {offered}");
+        assert_eq!(sim.relay.group_releases, if offered { vec![(0, session, owner)] } else { vec![] });
+        if !offered {
+            continue;
+        }
+        for s in listeners {
+            assert_eq!(release_cause(&sim.stations[s].air, gssi), Some(DisconnectCause::UserRequestedDisconnection));
+        }
+
+        // 2: while the owner talks: the end of the over comes first, then the release.
+        sim.clear_air();
+        sim.start_call(0, owner, gssi);
+        let call_id = sim.local_call_id(0, gssi).unwrap();
+        sim.steps(40);
+        sim.submit(0, u_disconnect(owner, call_id));
+        sim.quiet();
+        assert!(sim.relay.calls.is_empty());
+        assert_eq!(released(&sim), want, "while talking");
+
+        // 3: a radio on station 1 answered; radio 0 still owns the call (clause 14.5.2.7).
+        sim.clear_air();
+        sim.start_call(0, owner, gssi);
+        let call_id = sim.local_call_id(0, gssi).unwrap();
+        sim.steps(40);
+        sim.submit(0, u_tx_ceased(owner, call_id));
+        sim.run_until("the over ended", |s| s.relay.calls.is_empty());
+        sim.quiet();
+        let there = sim.local_call_id(1, gssi).unwrap();
+        sim.submit(1, u_tx_demand(other, there));
+        sim.run_until("the answer reached the network", |s| s.relay.calls.values().any(|c| c.owner == 1));
+        sim.steps(40);
+        // The answering radio does not own the call: ending it there would end nothing here.
+        sim.submit(1, u_tx_ceased(other, there));
+        sim.run_until("the answer ended", |s| s.relay.calls.is_empty());
+        sim.quiet();
+        assert_eq!(released(&sim), 0, "hang time after the answer");
+        sim.submit(0, u_disconnect(owner, call_id));
+        sim.quiet();
+        assert!(group_release_sent(&sim.stations[0].air, gssi), "the owner's own station after an answer");
+        assert_eq!(released(&sim), want, "after an answer");
+
+        // 4: the owner leaves while the other radio talks: the call goes on.
+        sim.clear_air();
+        sim.start_call(0, owner, gssi);
+        let call_id = sim.local_call_id(0, gssi).unwrap();
+        sim.steps(40);
+        sim.submit(0, u_tx_ceased(owner, call_id));
+        sim.run_until("the over ended", |s| s.relay.calls.is_empty());
+        sim.quiet();
+        let there = sim.local_call_id(1, gssi).unwrap();
+        sim.submit(1, u_tx_demand(other, there));
+        sim.run_until("the answer reached the network", |s| s.relay.calls.values().any(|c| c.owner == 1));
+        sim.quiet();
+        let sent = sim.relay.group_releases.len();
+        sim.submit(0, u_disconnect(owner, call_id));
+        sim.quiet();
+        assert_eq!(sim.relay.group_releases.len(), sent, "somebody talks: nothing to release");
+        assert_eq!(released(&sim), 0);
+        assert_eq!(sim.relay.calls.len(), 1, "the answer goes on");
+    }
+}
+
+/// Disconnect cause of the last D-RELEASE to group `gssi`.
+fn release_cause(air: &[SapMsg], gssi: u32) -> Option<DisconnectCause> {
+    air_to(air, gssi).iter().rev().find_map(|bits| {
+        let mut b = BitBuffer::from_bitstr(bits.strip_prefix(PD_CMCE)?);
+        (b.peek_bits(5) == Some(CmcePduTypeDl::DRelease.into_raw())).then_some(())?;
+        tetra_pdus::cmce::pdus::d_release::DRelease::from_bitbuf(&mut b).ok().map(|r| r.disconnect_cause)
+    })
 }
 
 fn u_status(issi: u32, dest_ssi: u32, status: u16) -> SapMsg {

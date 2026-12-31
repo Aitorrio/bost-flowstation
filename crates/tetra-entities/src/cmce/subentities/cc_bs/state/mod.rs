@@ -177,6 +177,9 @@ pub(super) struct ActiveCall {
     /// flows the other way), so `last_activity_at` goes stale and the network-media watchdog would
     /// release the call mid-transmission. UMAC's UL-inactivity timer owns the stuck-floor case here.
     pub(super) local_floor: bool,
+    /// The local radio that set the call up. It stays the call owner whoever talks after it: only a
+    /// D-CONNECT or D-INFO with "Call ownership" would change that (TS 100 392-2 clause 14.5.2.7).
+    pub(super) owner: Option<u32>,
 }
 
 impl ActiveCall {
@@ -213,6 +216,7 @@ impl ActiveCall {
             queued_tx_demand: None,
             brew_uuid: None,
             local_floor: true,
+            owner: Some(caller_addr.ssi),
         }
     }
 
@@ -249,6 +253,7 @@ impl ActiveCall {
             queued_tx_demand: None,
             brew_uuid: Some(brew_uuid),
             local_floor: false,
+            owner: None,
         }
     }
 

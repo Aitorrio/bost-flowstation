@@ -177,12 +177,19 @@ pub fn valid_live_source(repo: &str, branch: &str) -> bool {
 /// notification until CMCE publishes its next tick.
 pub fn active_calls() -> usize {
     let calls = crate::cmce::subentities::cc_bs::station_call_count();
-    REGISTERED
+    let counted = REGISTERED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|r| r.dashboard.read().ok().map(|s| s.calls.len()))
-        .map_or(calls, |shown| calls.max(shown))
+        .map_or(calls, |shown| calls.max(shown));
+    calls_in_progress(crate::service_control::is_standby(), counted)
+}
+
+/// In stand-by the stack no longer runs, so a call that was up when RF went off is never
+/// cleared from the counts. It is over all the same.
+fn calls_in_progress(standby: bool, counted: usize) -> usize {
+    if standby { 0 } else { counted }
 }
 
 /// Start the OTA like the dashboard's Update button. `during_call`: start even while a call is
@@ -383,6 +390,25 @@ mod tests {
         assert_eq!(try_begin(&u, true, 0), Err(StartRefused::Busy));
         u.lock().unwrap().finish_for_test(true);
         assert_eq!(try_begin(&u, false, 0), Ok(()));
+    }
+
+    #[test]
+    fn a_call_cut_off_by_stand_by_does_not_hold_an_update_back() {
+        let u: SharedUpdateState = Arc::new(Mutex::new(UpdateState::new()));
+        assert_eq!(try_begin(&u, false, calls_in_progress(false, 1)), Err(StartRefused::CallActive));
+        assert_eq!(try_begin(&u, false, calls_in_progress(true, 1)), Ok(()));
+    }
+
+    /// The question window comes before the update window in the page and shares its class, so
+    /// without a layer of its own it is hidden behind it and the update waits for ever.
+    #[test]
+    fn a_question_is_in_front_of_the_update_window() {
+        let css = crate::net_dashboard::html::DASHBOARD_HTML;
+        let layer = |rule: &str| -> u32 {
+            let body = css.split_once(rule).expect(rule).1.split_once('}').unwrap().0;
+            body.split_once("z-index:").unwrap().1.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()
+        };
+        assert!(layer("\n#svc-confirm-modal{") > layer("\n.modal-overlay{"));
     }
 
     #[test]

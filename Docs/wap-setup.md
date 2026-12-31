@@ -66,6 +66,7 @@ custom_url                = "https://example.org/"
 | `address` | string | `"10.0.0.1"` | Gateway IPv4 the radio's browser points at. **Quote it** — a bare `10.0.0.1` is not valid TOML. |
 | `port` | integer | `9200` | UDP port. `0` is rejected (falls back to the default). |
 | `response_ttl` | integer | `32` | TTL on the reply datagram. `0` is rejected. |
+| `timeslots` | integer | `1` | Most timeslots of the packet data channel, `1` to `3` (see *Several timeslots*). |
 | `max_request_payload_bytes` | integer | `1024` | Inbound request cap; clamped to `1`–`1024`. |
 | `brew_page` | bool | `false` | Show the WAP pages of the Brew server, fetched with the login of `[brew]`. Goes before `custom_page`. |
 | `custom_page` | bool | `false` | Show the web page `custom_url` instead of the status page. |
@@ -107,6 +108,38 @@ rejected with "Dynamic address pool empty", and so is a radio whose address
 another radio has taken as a static one, or whose address is that of the
 gateway (with `10.0.0.1` that is ISSI 1 only). Static addresses are compared
 within a cell, not between the cells of a station.
+
+## Several timeslots
+
+With `timeslots = 2` or `3` a radio with multi-slot packet data gets a channel of
+several timeslots, and its pages arrive faster. Choose the number on the page
+**WAP/Packet data**; it works at once. In the simulation a web page of
+7500 letters took 1570 timeslots on one, 846 on two and 626 on three.
+
+- The radio has to name multi-slot channels in its class of MS (TS 100 392-2
+  clause 16.10.5). A Motorola MTP6650 does so with the licence and the setting in
+  the codeplug. Other radios stay on one timeslot.
+- It gets as many as it asks for, at most the number set here. The number is
+  agreed on when the radio sets up its advanced link, so switch the radio off and
+  on once after a change.
+- The channel is TS4, then TS3, then TS2, as far as they are free. Calls take TS2
+  first. A call never waits for WAP: it takes its timeslot at once, and the
+  station tells the radio which ones are left (clause 23.5.4.2.1). A radio that is
+  sending at that moment hears it when it has finished, in the simulation after
+  five TDMA frames (0.3 s) at the latest. The channel gets wider again with the
+  next request of the radio.
+- A radio without duplex cannot receive while it sends. The station holds back
+  what it could not hear.
+
+## Group calls while a radio uses WAP
+
+On the packet data channel a radio does not hear the control channel, and it stays
+there for about 10 seconds after the last page. The station therefore offers a call
+of a group that the radio has attached on the packet data channel too (TS 100 392-2
+clause 28.3.4.2 e), with one timeslot as well as with several. A radio that joins the
+call asks for the packet data channel again afterwards and loads the rest. In the
+simulation it was in the call after 26 timeslots (0.4 s) at the latest. In the
+hangtime of a call, when nobody talks, the station leaves the radio on its page.
 
 ## A web page of your choice
 

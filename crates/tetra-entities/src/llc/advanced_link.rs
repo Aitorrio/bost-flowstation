@@ -6,8 +6,8 @@
 //! hands it the received PDUs and calls [`AdvancedLinks::tick`] in every timeslot; what has to go to
 //! the MAC or to the service user is collected with [`AdvancedLinks::take_output`].
 //!
-//! One link per MS, on one timeslot: the station offers neither extended links nor the
-//! unacknowledged service, and answers a request for several timeslots with "service change".
+//! One link per MS: the station offers neither extended links nor the unacknowledged service, and
+//! answers a request for more timeslots than it offers with "service change".
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -115,9 +115,17 @@ pub struct AdvancedLinks {
     /// Last answer outside a link (AL-DISC, AL-RECONNECT) to each MS, while it waits in the MAC
     answers: HashMap<u32, (String, TxReporter)>,
     out: Vec<AlOutput>,
+    /// Most timeslots a link may ask for, see [`Self::offer_timeslots`]
+    max_timeslots: u8,
 }
 
 impl AdvancedLinks {
+    /// The most timeslots per TDMA frame (N.264) that this station agrees to when a link is set up.
+    /// The channel an MS then gets can have fewer.
+    pub fn offer_timeslots(&mut self, timeslots: u8) {
+        self.max_timeslots = timeslots;
+    }
+
     pub fn take_output(&mut self) -> Vec<AlOutput> {
         std::mem::take(&mut self.out)
     }
@@ -200,12 +208,13 @@ impl AdvancedLinks {
     /// Timers, and whatever is ready to be sent. Called once per timeslot. The link of an MS that was
     /// registered on the cell and is not any more is closed without signalling, as with TL-RELEASE
     /// (clause 22.3.3.4 a).
-    pub fn tick(&mut self, now: TdmaTime, is_registered: impl Fn(u32) -> bool) {
+    /// `width`: how many timeslots the packet data channel of an MS has.
+    pub fn tick(&mut self, now: TdmaTime, is_registered: impl Fn(u32) -> bool, width: impl Fn(u32) -> u8) {
         self.answers.retain(|_, (_, receipt)| receipt.get_state() == TxState::Pending);
         let mut closed = Vec::new();
         for (&ssi, link) in self.links.iter_mut() {
             let was_registered = std::mem::replace(&mut link.registered, is_registered(ssi));
-            link.tick(now, &mut self.out);
+            link.tick(now, width(ssi), &mut self.out);
             if link.closed {
                 closed.push((ssi, "no answer"));
             } else if was_registered && !link.registered {
@@ -284,14 +293,14 @@ impl AdvancedLinks {
                 }
                 _ => {
                     // Clause 22.3.3.1.2 note 2: start a normal set-up
-                    let mut own = acceptable(&setup);
+                    let mut own = acceptable(&setup, self.max_timeslots);
                     own.report = AlSetupReport::ServiceDefinition;
                     self.start_set_up(now, from, own, 0);
                 }
             },
             // Clauses 22.3.3.1.2 to 22.3.3.1.4: in every state a new start with empty buffers
             AlSetupReport::ServiceDefinition | AlSetupReport::ServiceChange | AlSetupReport::Reset => {
-                let mut own = acceptable(&setup);
+                let mut own = acceptable(&setup, self.max_timeslots);
                 own.report = setup.report;
                 let changed = own != setup;
                 own.report = if changed {
@@ -388,13 +397,15 @@ impl AdvancedLinks {
     }
 }
 
-/// The parameters of a proposal this station can work with: the original link on one timeslot. A
-/// proposal without a number of timeslots, or with one, stays as it is (table 21.23 notes 1 to 3).
-fn acceptable(proposal: &AlSetup) -> AlSetup {
+/// The parameters of a proposal this station can work with: the original link on at most
+/// `max_timeslots` timeslots, the same number in both directions. A proposal without a number of
+/// timeslots, or with one, stays as it is (table 21.23 notes 1 to 3).
+fn acceptable(proposal: &AlSetup, max_timeslots: u8) -> AlSetup {
     let mut setup = proposal.clone();
-    let multi_slot = proposal.timeslots.is_some_and(|n| n > 0) || proposal.timeslots_dl.is_some_and(|n| n > 0);
-    if multi_slot && proposal.throughput != AL_THROUGHPUT_UNSPECIFIED {
-        setup.timeslots = None;
+    // The field holds one less than the number
+    let wanted = proposal.timeslots.max(proposal.timeslots_dl).unwrap_or(0) + 1;
+    if wanted > 1 && proposal.throughput != AL_THROUGHPUT_UNSPECIFIED {
+        setup.timeslots = (max_timeslots > 1).then(|| wanted.min(max_timeslots) - 1);
         setup.timeslots_dl = None;
     }
     if proposal.window.is_extended() {
@@ -577,7 +588,7 @@ impl Link {
         };
     }
 
-    fn tick(&mut self, now: TdmaTime, out: &mut Vec<AlOutput>) {
+    fn tick(&mut self, now: TdmaTime, width: u8, out: &mut Vec<AlOutput>) {
         self.poll_answer(out);
         self.poll_set_up_timer(now, out);
         if !self.is_connected() || self.closed {
@@ -585,7 +596,7 @@ impl Link {
         }
         // Acknowledgements first: they free the window of the MS
         self.receiver.send_ack(&self.peer, out);
-        if self.sender.tick(now, &self.peer, out).is_err() {
+        if self.sender.tick(now, width, &self.peer, out).is_err() {
             self.reset(out);
         }
     }
@@ -967,7 +978,7 @@ struct QueuedSdu {
     receipt: Option<TxReporter>,
 }
 
-/// The segment in the MAC
+/// A segment in the MAC
 struct SegmentInMac {
     receipt: TxReporter,
     index: usize,
@@ -978,7 +989,7 @@ struct SegmentInMac {
 struct FailedTransfer;
 
 /// AL_TX_READY (clause 22.3.3.2.6). One TL-SDU at a time and an acknowledgement request with its last
-/// segment, whatever window the MS offers: a radio on one timeslot gains nothing from more.
+/// segment, whatever window the MS offers.
 struct Sender {
     /// N(S) of the current or next TL-SDU
     vs: u8,
@@ -990,7 +1001,8 @@ struct Sender {
     max_segment_retransmissions: u8,
     queue: VecDeque<QueuedSdu>,
     current: Option<TxSdu>,
-    in_mac: Option<SegmentInMac>,
+    /// In the order they go out: as many as the channel has timeslots
+    in_mac: VecDeque<SegmentInMac>,
     /// T.252: when the last acknowledgement request went out, and with which segment
     t252: Option<(TdmaTime, usize)>,
     /// T.271: since when the MS takes no new TL-SDU
@@ -1009,7 +1021,7 @@ impl Sender {
             max_segment_retransmissions: setup.max_segment_retransmissions,
             queue: VecDeque::new(),
             current: None,
-            in_mac: None,
+            in_mac: VecDeque::new(),
             t252: None,
             t271: None,
             refusals: 0,
@@ -1065,12 +1077,24 @@ impl Sender {
         Ok(())
     }
 
-    fn tick(&mut self, now: TdmaTime, to: &AlPeer, out: &mut Vec<AlOutput>) -> Result<(), FailedTransfer> {
-        let ssi = to.addr.ssi;
-        self.poll_mac(now, ssi, out)?;
-        if self.in_mac.is_some() {
-            return Ok(());
+    fn tick(&mut self, now: TdmaTime, width: u8, to: &AlPeer, out: &mut Vec<AlOutput>) -> Result<(), FailedTransfer> {
+        self.poll_mac(now, to.addr.ssi, out)?;
+        if self.in_mac.is_empty() {
+            self.send_next(now, to, out)?;
         }
+        // The other timeslots of the channel take the segments that follow in the same TL-SDU
+        while !self.in_mac.is_empty()
+            && self.in_mac.len() < width as usize
+            && self.t252.is_none()
+            && self.current.as_ref().is_some_and(|sdu| sdu.next_segment().is_some())
+        {
+            self.send_next(now, to, out)?;
+        }
+        Ok(())
+    }
+
+    /// Hands the next segment to the MAC, if there is one to send now
+    fn send_next(&mut self, now: TdmaTime, to: &AlPeer, out: &mut Vec<AlOutput>) -> Result<(), FailedTransfer> {
         if let Some(refused_at) = self.refused_at {
             if (now.diff(refused_at) as u32) < T252_ACK_WAITING_TIMER {
                 return Ok(());
@@ -1137,7 +1161,7 @@ impl Sender {
         pdu.copy_bits(&mut bits, len);
         pdu.seek(0);
         let receipt = TxReporter::new_unacked();
-        self.in_mac = Some(SegmentInMac {
+        self.in_mac.push_back(SegmentInMac {
             receipt: receipt.clone(),
             index,
             ack_requested,
@@ -1153,20 +1177,24 @@ impl Sender {
         Ok(())
     }
 
-    /// TMA-REPORT indication for the segment in the MAC
+    /// TMA-REPORT indications for the segments in the MAC
     fn poll_mac(&mut self, now: TdmaTime, ssi: u32, out: &mut Vec<AlOutput>) -> Result<(), FailedTransfer> {
-        let Some(in_mac) = &self.in_mac else {
-            return Ok(());
-        };
-        let state = in_mac.receipt.get_state();
-        if state == TxState::Pending {
-            return Ok(());
+        let mut refused = false;
+        while self.in_mac.front().is_some_and(|in_mac| in_mac.receipt.get_state() != TxState::Pending) {
+            if let Some(in_mac) = self.in_mac.pop_front() {
+                refused |= !self.segment_left_mac(now, ssi, &in_mac, out);
+            }
         }
+        if refused { self.segments_refused(now, ssi, out) } else { Ok(()) }
+    }
+
+    /// Returns false if the MAC did not send the segment.
+    fn segment_left_mac(&mut self, now: TdmaTime, ssi: u32, in_mac: &SegmentInMac, out: &mut Vec<AlOutput>) -> bool {
+        let state = in_mac.receipt.get_state();
         let (index, ack_requested) = (in_mac.index, in_mac.ack_requested);
-        self.in_mac = None;
         let Some(sdu) = self.current.as_mut() else {
             // Acknowledged completely while its last segment was repeated
-            return Ok(());
+            return true;
         };
 
         if state != TxState::Discarded {
@@ -1184,7 +1212,7 @@ impl Sender {
                     receipt.mark_transmitted();
                 }
             }
-            return Ok(());
+            return true;
         }
 
         // The MS is not on a packet data channel at the moment
@@ -1193,6 +1221,14 @@ impl Sender {
             TxSegmentState::Bad
         } else {
             TxSegmentState::Unsent
+        };
+        false
+    }
+
+    /// The MAC has refused one or more segments
+    fn segments_refused(&mut self, now: TdmaTime, ssi: u32, out: &mut Vec<AlOutput>) -> Result<(), FailedTransfer> {
+        let Some(sdu) = self.current.as_mut() else {
+            return Ok(());
         };
         self.refusals += 1;
         self.refused_at = Some(now);
@@ -1316,13 +1352,13 @@ impl Sender {
         }
 
         // What is in the MAC right now is newer than this report
-        let in_mac = self.in_mac.as_ref().map(|s| s.index);
+        let in_mac: Vec<usize> = self.in_mac.iter().map(|s| s.index).collect();
         let mut bad = Vec::new();
         for (index, status) in received.into_iter().enumerate() {
             let segment = &mut sdu.segments[index];
             match status {
                 Some(true) => segment.state = TxSegmentState::Received,
-                Some(false) if segment.state == TxSegmentState::Sent && in_mac != Some(index) => bad.push(index),
+                Some(false) if segment.state == TxSegmentState::Sent && !in_mac.contains(&index) => bad.push(index),
                 _ => {}
             }
         }
@@ -1387,6 +1423,7 @@ mod tests {
     struct Side {
         links: AdvancedLinks,
         registered: bool,
+        width: u8,
         now: TdmaTime,
         mac: VecDeque<(AlPeer, BitBuffer, TxReporter)>,
         delivered: Vec<(u32, String)>,
@@ -1434,7 +1471,7 @@ mod tests {
         fn ticks(&mut self, timeslots: u32) {
             for _ in 0..timeslots {
                 self.now = self.now.add_timeslots(1);
-                self.links.tick(self.now, |_| self.registered);
+                self.links.tick(self.now, |_| self.registered, |_| self.width);
                 self.collect();
             }
         }
@@ -1617,6 +1654,37 @@ mod tests {
             assert_eq!(station.events, [AlEvent::LinkUp]);
             station.ticks(40);
             assert_eq!(station.sent(), None);
+        }
+    }
+
+    #[test]
+    fn as_many_timeslots_as_the_station_offers_are_accepted() {
+        // The field in the PDU holds one less than the number
+        for (offered, asked, answered) in [(2, 1, Some(1)), (3, 1, Some(1)), (2, 3, Some(1)), (3, 3, Some(2)), (1, 3, None)] {
+            let mut station = Side::default();
+            station.links.offer_timeslots(offered);
+            station.rx(&setup(|s| s.timeslots = Some(asked)));
+            station.tick();
+            let expected = setup(|s| {
+                s.timeslots = answered;
+                s.report = if answered == Some(asked) { AlSetupReport::Success } else { AlSetupReport::ServiceChange };
+            });
+            assert_eq!(station.sent().unwrap(), expected, "{asked} of {offered}");
+        }
+    }
+
+    #[test]
+    fn a_wide_channel_gets_a_segment_for_each_of_its_timeslots() {
+        for width in [0, 1, 2, 3] {
+            let mut station = Side::connected();
+            station.width = width;
+            station.send(&"10".repeat(500));
+            station.ticks(8);
+            assert_eq!(station.mac.len(), width.max(1) as usize);
+            // One goes out, the next one follows
+            assert!(station.sent().unwrap().starts_with("1001"));
+            station.tick();
+            assert_eq!(station.mac.len(), width.max(1) as usize);
         }
     }
 

@@ -998,7 +998,12 @@ impl CcBsSubentity {
             return;
         };
 
-        let is_call_owner = matches!(&call.origin, CallOrigin::Local { caller_addr } if caller_addr.ssi == sender.ssi);
+        // The radio that set the call up owns it (clause 14.5.2.7), also after others talked. As
+        // before, the last local talker may release the call too.
+        let set_it_up = call.owner == Some(sender.ssi);
+        let is_call_owner =
+            set_it_up || matches!(&call.origin, CallOrigin::Local { caller_addr } if caller_addr.ssi == sender.ssi);
+        let gssi = call.dest_gssi;
         // Brew speaking: owner red must not tear the group (WiFi race vs Ethernet Hold/LE).
         let brew_holds_floor = !call.local_floor && call.brew_uuid.is_some();
         // The owner releases its emergency call itself: the user ended the emergency at the radio.
@@ -1023,6 +1028,7 @@ impl CcBsSubentity {
             );
             if let Some(call) = self.active_calls.get_mut(&call_id) {
                 call.origin = CallOrigin::Network { brew_uuid };
+                call.owner = None;
             }
             // Personal leave only — call stays Active for Brew / other listeners.
             let d_release = DRelease {
@@ -1065,6 +1071,11 @@ impl CcBsSubentity {
                 call.begin_disconnect();
             }
             self.release_group_call(queue, call_id, DisconnectCause::UserRequestedDisconnection);
+            // The SwMI should inform the other MSs in the call (clause 14.5.2.3.1): those on other
+            // cells and stations too. Behind the end of the over, if one was running.
+            if set_it_up && BrewNotification::IfGroupRoutable(gssi).enabled(&self.config) {
+                Self::push_control(queue, TetraEntity::Brew, CallControl::GroupCallReleased { issi: sender.ssi, gssi });
+            }
             return;
         }
 
