@@ -911,6 +911,18 @@ impl SiteSwitch {
             }
             // The network entity tells the server; nothing to do for the other cells.
             CallControl::EmergencyEnded { .. } => true,
+            CallControl::GroupCallReleased { gssi, .. } => {
+                // The owner released its group call: so do the other cells it ran on, and the
+                // network. Not while a radio on another cell or in the network talks in it.
+                let gssi = *gssi;
+                if self.sessions.values().any(|s| s.gssi == gssi) {
+                    return false;
+                }
+                for c in self.group_cells(gssi).into_iter().filter(|c| *c != cell) {
+                    self.deliver_cc(queue, c, cc.clone());
+                }
+                self.group_to_network(gssi)
+            }
             CallControl::SiteHandoverPrepare { issi, target_carrier } => {
                 self.prepare_handover(queue, cell, *issi, *target_carrier);
                 return false;
@@ -1679,6 +1691,8 @@ impl SiteSwitch {
                 }
                 None => self.all_cells.iter().copied().collect(),
             },
+            // Released by its owner on another station: on every cell the group may run on.
+            CallControl::GroupCallReleased { gssi, .. } => self.group_cells(*gssi),
             CallControl::NetworkCallMediaActivity { brew_uuid } => match self.sessions.get_mut(brew_uuid) {
                 Some(s) => {
                     s.last_activity = Instant::now();
@@ -2612,6 +2626,34 @@ main_carrier = 1529
         );
         let (_, c1) = site.tick();
         assert!(has_end(&c1), "cell 1 goes to hangtime");
+    }
+
+    #[test]
+    fn a_group_call_released_by_its_owner_is_released_on_the_other_cells() {
+        let released = |msgs: &[SapMsgInner]| got_cc(msgs, |c| matches!(c, CallControl::GroupCallReleased { issi: 100, gssi: 91 }));
+        let release = || cc(CallControl::GroupCallReleased { issi: 100, gssi: 91 });
+        let mut site = Site::new();
+        site.member(0, 100, 91);
+        site.member(1, 200, 91);
+
+        // The owner on cell 0: cell 1 and the network are told, cell 0 is not told again.
+        site.from_cell(0, release());
+        let (c0, c1) = site.tick();
+        assert!(!released(&c0) && released(&c1));
+        assert!(released(&site.net_got()));
+
+        // A radio on cell 1 talks in the group: the call goes on everywhere.
+        site.from_cell(1, granted(6, 200, 91, C1));
+        site.tick();
+        site.net_got();
+        site.from_cell(0, release());
+        let (_, c1) = site.tick();
+        assert!(!released(&c1) && !released(&site.net_got()));
+
+        // From another station: every cell with members of the group.
+        site.from_net(release());
+        let (c0, c1) = site.tick();
+        assert!(released(&c0) && released(&c1));
     }
 
     #[test]

@@ -213,6 +213,11 @@ pub enum CallControl {
     /// owner of an emergency group call ended it with U-DISCONNECT, i.e. the user ended the
     /// emergency at the radio.
     EmergencyEnded { issi: u32 },
+    /// CMCE ↔ network entity (Brew, or the multi-cell site switch in between): `issi`, owner of
+    /// the group call on `gssi`, released it with U-DISCONNECT (TS 100 392-2 clause 14.5.2.3.1).
+    /// From CMCE: tell the other cells and stations. To CMCE: the owner is there; release the call
+    /// here too unless somebody is talking in it.
+    GroupCallReleased { issi: u32, gssi: u32 },
     /// Multi-cell only (MLE → site switch, never forwarded to Brew/LST): the MS was cleared by
     /// D-NEW-CELL to move to the sibling cell on `target_carrier` (announced cell reselection).
     SiteHandoverPrepare { issi: u32, target_carrier: u16 },

@@ -22,6 +22,9 @@ impl CcBsSubentity {
             CallControl::NetworkCallEnd { brew_uuid } => {
                 self.rx_network_call_end(queue, brew_uuid);
             }
+            CallControl::GroupCallReleased { issi, gssi } => {
+                self.rx_network_group_call_released(queue, issi, gssi);
+            }
             CallControl::NetworkCallMediaActivity { brew_uuid } => {
                 self.rx_network_call_media_activity(brew_uuid);
             }

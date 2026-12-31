@@ -12,19 +12,24 @@ use std::time::Duration;
 use common::ComponentTest;
 use packet_radio::{Browser, Burst, Habits, MCCH, Radio, Rng, Segments};
 use tetra_config::bluestation::sec_brew::{CfgBrewDto, apply_brew_patch};
-use tetra_config::bluestation::{CfgWapIp, CfgWapPage, StackMode};
+use tetra_config::bluestation::{CfgWapIp, CfgWapPage, RadioClass, StackMode};
 use tetra_core::tetra_entities::TetraEntity;
-use tetra_core::{BitBuffer, Direction, PhyBlockNum, Sap, TdmaTime, TimeslotOwner};
+use tetra_core::{BitBuffer, Layer2Service, SsiType, TetraAddress, Direction, PhyBlockNum, Sap, TdmaTime, TimeslotOwner};
 use tetra_entities::sndcp::sndcp_bs::Sndcp;
 use tetra_entities::umac::umac_bs::UmacBs;
 use tetra_saps::control::call_control::{CallControl, Circuit, CircuitDlMediaSource};
 use tetra_saps::control::enums::circuit_mode_type::CircuitModeType;
+use tetra_saps::lcmc::LcmcMleUnitdataReq;
+use tetra_saps::lcmc::enums::alloc_type::ChanAllocType;
+use tetra_saps::lcmc::enums::ul_dl_assignment::UlDlAssignment;
+use tetra_saps::lcmc::fields::chan_alloc_req::CmceChanAllocReq;
 use tetra_saps::sapmsg::{SapMsg, SapMsgInner};
 use tetra_saps::tmv::enums::logical_chans::LogicalChannel;
 use tetra_saps::tmv::{TmvUnitdataInd, TmvUnitdataReqSlot};
 
 const MAIN_CARRIER: u16 = 1521;
 const PDCH_TS: u8 = 4;
+const GROUP: u32 = 9;
 /// In timeslots
 const SECOND: u32 = 71;
 
@@ -44,6 +49,11 @@ struct Cell {
 
 impl Cell {
     fn new(seed: u64, loss: u32, radios: Vec<Radio>) -> Self {
+        Cell::with_timeslots(1, seed, loss, radios)
+    }
+
+    /// A station that offers packet data channels with up to so many timeslots
+    fn with_timeslots(timeslots: u8, seed: u64, loss: u32, radios: Vec<Radio>) -> Self {
         let mut config = ComponentTest::get_default_test_config(StackMode::Bs);
         config.cell.wap_ip = Some(CfgWapIp {
             enabled: true,
@@ -51,9 +61,23 @@ impl Cell {
             port: 9200,
             response_ttl: 32,
             max_request_payload_bytes: 1024,
+            timeslots,
         });
         let now = TdmaTime { h: 0, m: 1, f: 1, t: 1 };
         let mut test = ComponentTest::from_config(config, Some(now));
+        // The MM entity knows the class of MS from the registration
+        for radio in &radios {
+            let class = RadioClass {
+                multislot: radio.habits.timeslots > 1,
+                ..RadioClass::default()
+            };
+            test.config.state_write().radio_classes.insert(radio.issi, class);
+            if let Some(gssi) = radio.group() {
+                let mut state = test.config.state_write();
+                state.subscribers.register(radio.issi);
+                state.subscribers.affiliate(radio.issi, gssi);
+            }
+        }
         test.populate_entities(
             vec![TetraEntity::Umac, TetraEntity::Llc, TetraEntity::Mle, TetraEntity::Sndcp],
             vec![TetraEntity::Lmac, TetraEntity::Mm, TetraEntity::Cmce],
@@ -67,6 +91,14 @@ impl Cell {
             radios,
             packet_channel_in_use: false,
         }
+    }
+
+    fn umac(&mut self) -> &mut UmacBs {
+        self.test
+            .router
+            .get_entity(TetraEntity::Umac)
+            .and_then(|umac| umac.as_any_mut().downcast_mut::<UmacBs>())
+            .expect("the station has a UMAC")
     }
 
     fn tick(&mut self) {
@@ -89,9 +121,9 @@ impl Cell {
             let collides =
                 |other: &Burst| burst.block == other.block || burst.block == PhyBlockNum::Both || other.block == PhyBlockNum::Both;
             let collision = bursts.iter().enumerate().any(|(j, other)| i != j && collides(other));
-            // On the packet channel a granted slot is marked as reserved
+            // On a packet channel a granted slot is marked as reserved
             assert!(
-                !(collision && burst.reserved && uplink.t == PDCH_TS),
+                !(collision && burst.reserved && uplink.t != MCCH),
                 "somebody else sends in a granted slot at {uplink}"
             );
             // The lower MAC of the station keeps blocks with a wrong checksum to itself
@@ -121,14 +153,7 @@ impl Cell {
         self.test.run_stack(Some(1));
         self.wait_for_web();
         self.now = self.now.add_timeslots(1);
-        self.packet_channel_in_use = self
-            .test
-            .router
-            .get_entity(TetraEntity::Umac)
-            .and_then(|umac| umac.as_any_mut().downcast_mut::<UmacBs>())
-            .expect("the station has a UMAC")
-            .channel_scheduler
-            .is_pdch(PDCH_TS);
+        self.packet_channel_in_use = self.umac().channel_scheduler.is_pdch(PDCH_TS);
         for msg in self.test.dump_sinks() {
             match msg.msg {
                 SapMsgInner::TmvUnitdataReq(slot) => self.on_air.push(slot),
@@ -162,6 +187,74 @@ impl Cell {
             src: TetraEntity::Cmce,
             dest: TetraEntity::Umac,
             msg: SapMsgInner::CmceCallControl(control),
+        });
+    }
+
+    /// CMCE reserves a timeslot and opens a circuit there
+    fn start_call(&mut self, ts: u8) {
+        self.test
+            .config
+            .state_write()
+            .timeslot_alloc
+            .reserve(TimeslotOwner::Cmce, ts)
+            .unwrap();
+        self.call_control(CallControl::Open(Circuit {
+            direction: Direction::Both,
+            carrier_num: MAIN_CARRIER,
+            ts,
+            peer_carrier_num: None,
+            peer_ts: None,
+            usage: 2 + ts,
+            circuit_mode: CircuitModeType::TchS,
+            speech_service: Some(0),
+            etee_encrypted: false,
+            dl_media_source: CircuitDlMediaSource::SwMI,
+        }));
+    }
+
+    /// CMCE sends the D-SETUP of a group call, or repeats it. What is in it matters only to CMCE.
+    fn announce_call(&mut self, gssi: u32, ts: u8) {
+        let mut timeslots = [false; 4];
+        timeslots[ts as usize - 1] = true;
+        self.test.submit_message(SapMsg {
+            sap: Sap::LcmcSap,
+            src: TetraEntity::Cmce,
+            dest: TetraEntity::Mle,
+            msg: SapMsgInner::LcmcMleUnitdataReq(LcmcMleUnitdataReq {
+                sdu: BitBuffer::from_bitstr(&"0011101".repeat(14)),
+                handle: 0,
+                endpoint_id: 0,
+                link_id: 0,
+                layer2service: Layer2Service::Unacknowledged,
+                pdu_prio: 0,
+                layer2_qos: 0,
+                stealing_permission: false,
+                stealing_repeats_flag: false,
+                chan_alloc: Some(CmceChanAllocReq {
+                    usage: Some(2 + ts),
+                    alloc_type: ChanAllocType::Replace,
+                    carrier: Some(MAIN_CARRIER),
+                    timeslots,
+                    ul_dl_assigned: UlDlAssignment::Both,
+                    cell_change: false,
+                }),
+                main_address: TetraAddress::new(gssi, SsiType::Gssi),
+                tx_reporter: None,
+            }),
+        });
+    }
+
+    fn end_call(&mut self, ts: u8) {
+        self.test
+            .config
+            .state_write()
+            .timeslot_alloc
+            .release(TimeslotOwner::Cmce, ts)
+            .unwrap();
+        self.call_control(CallControl::CloseSlot {
+            direction: Direction::Both,
+            carrier_num: MAIN_CARRIER,
+            ts,
         });
     }
 
@@ -327,25 +420,7 @@ fn call_takes_the_packet_channel_during_a_transfer() {
         cell.run_for(SECOND);
         assert!(!cell.all_pages_arrived());
 
-        // CMCE reserves the timeslot and opens the circuit
-        cell.test
-            .config
-            .state_write()
-            .timeslot_alloc
-            .reserve(TimeslotOwner::Cmce, PDCH_TS)
-            .unwrap();
-        cell.call_control(CallControl::Open(Circuit {
-            direction: Direction::Both,
-            carrier_num: MAIN_CARRIER,
-            ts: PDCH_TS,
-            peer_carrier_num: None,
-            peer_ts: None,
-            usage: 4,
-            circuit_mode: CircuitModeType::TchS,
-            speech_service: Some(0),
-            etee_encrypted: false,
-            dl_media_source: CircuitDlMediaSource::SwMI,
-        }));
+        cell.start_call(PDCH_TS);
         cell.run_until(1, |cell| cell.radios[0].timeslot() == MCCH);
         // It asks for the packet channel again and is not sent into the call
         for _ in 0..5 * SECOND {
@@ -354,20 +429,235 @@ fn call_takes_the_packet_channel_during_a_transfer() {
         }
         assert!(cell.radios[0].rejections > 0);
 
-        cell.test
-            .config
-            .state_write()
-            .timeslot_alloc
-            .release(TimeslotOwner::Cmce, PDCH_TS)
-            .unwrap();
-        cell.call_control(CallControl::CloseSlot {
-            direction: Direction::Both,
-            carrier_num: MAIN_CARRIER,
-            ts: PDCH_TS,
-        });
+        cell.end_call(PDCH_TS);
         cell.run_until(30, Cell::all_pages_arrived);
         check_pages(&cell.radios[0].browser, 1);
     });
+}
+
+fn time_for_pages(timeslots: u8, pages: usize) -> (i32, Cell) {
+    let mut cell = Cell::with_timeslots(timeslots, 7, 0, vec![Radio::new(2320972, Habits::multi_slot(), pages, 7)]);
+    let start = cell.now;
+    cell.run_until(60, Cell::all_pages_arrived);
+    check_pages(&cell.radios[0].browser, pages);
+    (cell.now.diff(start), cell)
+}
+
+/// A radio that asks for four timeslots gets as many as the station offers, and its pages sooner.
+#[test]
+fn pages_come_faster_on_several_timeslots() {
+    Warnings::none_in(|| {
+        let times = [1, 2, 3].map(|offered| {
+            let (time, cell) = time_for_pages(offered, 4);
+            let radio = &cell.radios[0];
+            assert_eq!(radio.widest, offered as usize);
+            assert_eq!((radio.times_on_channel, radio.times_lost, radio.browser.failures), (1, 0, 0));
+            time
+        });
+        println!("timeslots until 4 pages have arrived: {times:?}");
+        assert!(times[1] < times[0] * 85 / 100 && times[2] < times[1], "{times:?}");
+    });
+}
+
+/// The same for a page of 7 500 letters, where the segments of the pages take most of the time
+#[test]
+fn long_page_comes_much_faster_on_several_timeslots() {
+    let times = [1, 2, 3].map(|offered| {
+        let radio = Radio::new(2320972, Habits::multi_slot(), 1, 1);
+        let cell = Cell::with_timeslots(offered, 1, 0, vec![radio]);
+        let start = cell.now;
+        let cell = open_long_page_on(cell, |_| {}, 60);
+        assert_eq!(text_of_parts(&cell.radios[0].browser), whole_text());
+        cell.now.diff(start)
+    });
+    println!("timeslots until the long page has arrived: {times:?}");
+    assert!(times[1] < times[0] * 75 / 100 && times[2] < times[1], "{times:?}");
+}
+
+/// A radio whose class of MS does not name multi-slot channels gets one timeslot, whatever is offered.
+#[test]
+fn radio_without_multi_slot_stays_on_one_timeslot() {
+    let mut cell = Cell::with_timeslots(3, 1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    cell.run_until(5, Cell::all_pages_arrived);
+    assert_eq!((cell.radios[0].widest, cell.radios[0].timeslot()), (1, PDCH_TS));
+}
+
+/// Calls take the timeslots of a packet channel one after the other. The radio goes on with what is
+/// left and does not lose the channel before the last one is gone.
+#[test]
+fn calls_make_the_packet_channel_narrower() {
+    Warnings::none_in(|| {
+        let mut longest = 0;
+        for wait in 0..40 {
+            let mut cell = Cell::with_timeslots(3, 5, 0, vec![Radio::new(2320972, Habits::multi_slot(), 6, 5)]);
+            cell.run_until(5, |cell| cell.radios[0].width() == 3);
+            cell.run_for(SECOND + wait);
+            for (ts, left) in [(2, 2), (3, 1)] {
+                assert!(!cell.all_pages_arrived());
+                cell.start_call(ts);
+                let start = cell.now;
+                cell.run_until(1, |cell| cell.radios[0].width() == left);
+                longest = longest.max(cell.now.diff(start));
+                assert_eq!(cell.radios[0].timeslot(), PDCH_TS);
+                cell.run_for(SECOND);
+            }
+            assert_eq!(cell.radios[0].times_lost, 0);
+            cell.start_call(4);
+            cell.run_until(1, |cell| cell.radios[0].timeslot() == MCCH);
+            for ts in 2..=4 {
+                cell.end_call(ts);
+            }
+            cell.run_until(60, Cell::all_pages_arrived);
+            check_pages(&cell.radios[0].browser, 6);
+        }
+        // The radio hears of it at the latest once it has sent what it was granted before
+        println!("timeslots until the radio has left the slot of a call: {longest}");
+        assert!(longest <= 5 * 4, "{longest} timeslots");
+    });
+}
+
+/// A radio that loads a page is on the packet channel and does not hear the MCCH. A call of its group
+/// is offered there, it goes to the call, and comes back for the rest of its pages.
+#[test]
+fn radio_hears_a_group_call_while_it_loads_pages() {
+    Warnings::none_in(|| {
+        for timeslots in [1, 3] {
+            let mut longest = 0;
+            for wait in 0..40 {
+                let habits = Habits {
+                    timeslots,
+                    ..Habits::field()
+                };
+                let radios = vec![
+                    Radio::new(2320972, habits.clone(), 6, 5).with_group(GROUP),
+                    Radio::new(2320973, habits, 3, 6).with_group(GROUP + 1),
+                ];
+                let mut cell = Cell::with_timeslots(timeslots, 5, 0, radios);
+                cell.run_until(10, |cell| cell.radios.iter().all(|radio| radio.timeslot() == PDCH_TS));
+                cell.run_for(SECOND / 2 + wait);
+                assert_eq!(cell.radios[0].timeslot(), PDCH_TS);
+
+                cell.start_call(2);
+                let start = cell.now;
+                cell.announce_call(GROUP, 2);
+                // CMCE sends it again after 0.1 s. A radio that sends a random access misses one of them.
+                cell.run_for(8);
+                cell.announce_call(GROUP, 2);
+                cell.run_until(2, |cell| cell.radios[0].in_call == Some(2));
+                longest = longest.max(cell.now.diff(start));
+                cell.run_for(8 * SECOND);
+                assert_eq!(cell.radios[1].in_call, None, "another group");
+
+                cell.end_call(2);
+                let now = cell.now;
+                cell.radios[0].leave_call(now);
+                cell.run_until(60, Cell::all_pages_arrived);
+                check_pages(&cell.radios[0].browser, 6);
+                check_pages(&cell.radios[1].browser, 3);
+            }
+            println!("timeslots until the radio is in the call, {timeslots} for packet data: {longest}");
+            assert!(longest <= 8 * 4, "{longest} timeslots");
+        }
+    });
+}
+
+/// In its hangtime a call has nothing to hear, and does not take a radio from its page.
+#[test]
+fn hangtime_of_a_group_call_leaves_the_radio_on_the_packet_channel() {
+    let mut cell = Cell::new(5, 0, vec![Radio::new(2320972, Habits::field(), 4, 5).with_group(GROUP)]);
+    cell.start_call(2);
+    cell.run_for(1);
+    cell.umac().channel_scheduler.set_hangtime(2, true);
+    cell.run_until(5, |cell| cell.radios[0].timeslot() == PDCH_TS);
+    cell.announce_call(GROUP, 2);
+    cell.run_until(30, Cell::all_pages_arrived);
+    assert_eq!((cell.radios[0].in_call, cell.radios[0].times_on_channel), (None, 1));
+}
+
+/// A call of its group comes while the radio waits for the packet channel. It goes to the call and never
+/// acknowledges the answer, which is no fault. Without a call it is one.
+#[test]
+fn call_instead_of_the_packet_channel_is_no_warning() {
+    for called in [true, false] {
+        let warnings = Warnings::default();
+        tracing::subscriber::with_default(warnings.clone(), || {
+            let mut cell = Cell::new(5, 0, vec![Radio::new(2320972, Habits::field(), 1, 5).with_group(GROUP)]);
+            // The answer is on its way, and the radio does not hear it any more
+            cell.run_until(5, Cell::packet_channel_in_use);
+            assert_eq!(cell.radios[0].timeslot(), MCCH);
+            cell.radios[0].in_call = Some(2);
+            cell.start_call(2);
+            for _ in 0..4 {
+                if called {
+                    cell.announce_call(GROUP, 2);
+                }
+                cell.run_for(5 * SECOND);
+            }
+            cell.end_call(2);
+            let now = cell.now;
+            cell.radios[0].leave_call(now);
+            cell.run_until(60, Cell::all_pages_arrived);
+        });
+        let warnings = warnings.0.lock().unwrap();
+        assert_eq!(warnings.is_empty(), called, "{warnings:?}");
+    }
+}
+
+/// A call that is there already keeps its timeslot: the channel only gets what is free.
+#[test]
+fn packet_channel_leaves_out_the_timeslots_of_calls() {
+    let mut cell = Cell::with_timeslots(3, 5, 0, vec![Radio::new(2320972, Habits::multi_slot(), 2, 5)]);
+    cell.start_call(2);
+    cell.run_until(30, Cell::all_pages_arrived);
+    assert_eq!((cell.radios[0].widest, cell.radios[0].times_lost), (2, 0));
+}
+
+/// Radios with one and with several timeslots share the channel on a bad connection while calls come
+/// and go.
+#[test]
+fn radios_and_calls_share_several_timeslots() {
+    for seed in 0..16 {
+        let mut rng = Rng::new(seed);
+        let radios = (0..5)
+            .map(|i| {
+                let timeslots = [1, 2, 4][rng.below(3) as usize];
+                let habits = Habits {
+                    timeslots,
+                    ..Habits::random(&mut rng)
+                };
+                Radio::new(2320972 + i, habits, 2, seed * 10 + i as u64).later(rng.below(90))
+            })
+            .collect();
+        let loss = [0, 2, 10][seed as usize % 3];
+        let mut cell = Cell::with_timeslots(2 + (seed % 2) as u8, seed, loss, radios);
+        // As CMCE does, a call takes the lowest free timeslot
+        let mut calls: Vec<u8> = Vec::new();
+        let mut seconds = 0;
+        while !cell.all_pages_arrived() {
+            assert!(seconds < 300, "not done after 5 minutes, seed {seed}");
+            seconds += 1;
+            match rng.below(6) {
+                0 => {
+                    if let Some(ts) = (2..=4).find(|ts| !calls.contains(ts)) {
+                        cell.start_call(ts);
+                        calls.push(ts);
+                    }
+                }
+                1 | 2 if !calls.is_empty() => cell.end_call(calls.swap_remove(rng.below(calls.len() as u32) as usize)),
+                _ => {}
+            }
+            cell.run_for(SECOND - 6 + rng.below(12));
+        }
+        for radio in &cell.radios {
+            check_pages(&radio.browser, 2);
+        }
+        for ts in calls {
+            cell.end_call(ts);
+        }
+        cell.run_until(60, |cell| {
+            !cell.packet_channel_in_use() && cell.radios.iter().all(|radio| radio.timeslot() == MCCH)
+        });
+    }
 }
 
 #[test]
@@ -388,11 +678,33 @@ fn radio_that_disappears_does_not_keep_the_packet_channel() {
 /// to the one they leave
 #[test]
 fn radios_roam_between_ten_stations() {
+    roam_between_ten_stations(1);
+}
+
+/// The same with stations that offer three timeslots, and radios of all kinds
+#[test]
+fn radios_roam_between_ten_stations_with_several_timeslots() {
+    roam_between_ten_stations(3);
+}
+
+fn roam_between_ten_stations(offered: u8) {
     const PAGES: usize = 3;
     let mut rng = Rng::new(8);
-    let mut cells: Vec<Cell> = (0..10).map(|seed| Cell::new(seed, 3, Vec::new())).collect();
+    let mut cells: Vec<Cell> = (0..10).map(|seed| Cell::with_timeslots(offered, seed, 3, Vec::new())).collect();
     for i in 0..25 {
-        let radio = Radio::new(2320972 + i, Habits::random(&mut rng), PAGES, i as u64).later(rng.below(360));
+        let timeslots = if offered == 1 { 1 } else { [1, 2, 4][i as usize % 3] };
+        let habits = Habits {
+            timeslots,
+            ..Habits::random(&mut rng)
+        };
+        for cell in &cells {
+            let class = RadioClass {
+                multislot: timeslots > 1,
+                ..RadioClass::default()
+            };
+            cell.test.config.state_write().radio_classes.insert(2320972 + i, class);
+        }
+        let radio = Radio::new(2320972 + i, habits, PAGES, i as u64).later(rng.below(360));
         cells[rng.below(10) as usize].radios.push(radio);
     }
 
@@ -575,7 +887,10 @@ fn long_web_site() -> String {
 
 /// A radio whose browser `prepare` has changed opens [`long_web_site`], then the parts behind the first
 fn open_long_page(prepare: impl FnOnce(&mut Browser), seconds: u32) -> Cell {
-    let mut cell = Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]);
+    open_long_page_on(Cell::new(1, 0, vec![Radio::new(2320972, Habits::field(), 1, 1)]), prepare, seconds)
+}
+
+fn open_long_page_on(mut cell: Cell, prepare: impl FnOnce(&mut Browser), seconds: u32) -> Cell {
     cell.test.config.state_write().wap_page_override = Some(CfgWapPage {
         brew: false,
         custom: true,

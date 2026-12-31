@@ -50,6 +50,7 @@ fn wap_stack(components: Vec<TetraEntity>, sinks: Vec<TetraEntity>) -> Component
         port: 9200,
         response_ttl: 32,
         max_request_payload_bytes: 1024,
+        timeslots: 1,
     });
     let mut test = ComponentTest::from_config(config, Some(TdmaTime { h: 0, m: 1, f: 1, t: 1 }));
     test.populate_entities(components, sinks);

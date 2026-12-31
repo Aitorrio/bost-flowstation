@@ -124,6 +124,16 @@ pub fn status_json(primary: &SharedConfig) -> Value {
     let mut status = snapshot();
     status["cells"] = cells.into();
     status["timeslot"] = packet_channel_timeslot().into();
+    // Radios whose channel has several timeslots at the moment
+    let extra = crate::net_site::extra_cells();
+    let configs: Vec<&SharedConfig> = std::iter::once(primary).chain(extra.iter().map(|(_, config)| config)).collect();
+    for radio in status["radios"].as_array_mut().into_iter().flatten() {
+        let issi = radio["issi"].as_u64().unwrap_or(0) as u32;
+        let width = configs.iter().find_map(|config| config.state_read().packet_channel_widths.get(&issi).copied());
+        radio["timeslots"] = width.unwrap_or(1).into();
+    }
+    // Most timeslots of a packet data channel, chosen on the page
+    status["max_timeslots"] = primary.config().cell.wap_ip.unwrap_or_default().timeslots.into();
     let page = primary.effective_wap_page();
     status["page"] = json!({
         "brew": page.brew,
@@ -333,6 +343,7 @@ mod tests {
                 port: 9201,
                 response_ttl: 32,
                 max_request_payload_bytes: 1024,
+                timeslots: 1,
             });
             let status = status_json(&SharedConfig::from_parts(config.clone(), None));
             assert_eq!(status["cells"][0], json!({"id": 0, "enabled": enabled, "address": address, "port": port}));

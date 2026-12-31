@@ -57,6 +57,23 @@ pub struct CfgWapIp {
     pub response_ttl: u8,
     /// Largest uplink UDP request payload accepted, in bytes (1..=1024).
     pub max_request_payload_bytes: usize,
+    /// Most timeslots of a packet data channel (1..=3, default 1). Only radios that report
+    /// multi-slot packet data get more than one, and a call takes them back at any time.
+    pub timeslots: u8,
+}
+
+impl Default for CfgWapIp {
+    /// What an empty `[cell_info.wap_ip]` means
+    fn default() -> Self {
+        CfgWapIp {
+            enabled: false,
+            address: [10, 0, 0, 1],
+            port: 9200,
+            response_ttl: 32,
+            max_request_payload_bytes: 1024,
+            timeslots: 1,
+        }
+    }
 }
 
 /// The page the WAP gateway shows: its own status page, the pages of the Brew server, or a web page of
@@ -89,6 +106,7 @@ pub struct WapIpDto {
     pub port: Option<u16>,
     pub response_ttl: Option<u8>,
     pub max_request_payload_bytes: Option<usize>,
+    pub timeslots: Option<u8>,
     pub brew_page: Option<bool>,
     pub custom_page: Option<bool>,
     pub custom_url: Option<String>,
@@ -638,6 +656,7 @@ pub fn cell_dto_to_cfg(ci: CellInfoDto) -> CfgCellInfo {
             port: w.port.filter(|&p| p != 0).unwrap_or(9200),
             response_ttl: w.response_ttl.filter(|&t| t != 0).unwrap_or(32),
             max_request_payload_bytes: w.max_request_payload_bytes.unwrap_or(1024).clamp(1, 1024),
+            timeslots: w.timeslots.unwrap_or(1).clamp(1, 3),
         }),
         neighbor_cells_ca: ci.neighbor_cells_ca,
         hangtime_secs: ci.hangtime_secs.unwrap_or(5).clamp(0, 300),

@@ -36,7 +36,7 @@ use tetra_saps::{SapMsg, SapMsgInner};
 use crate::lmac::components::scrambler;
 use crate::net_telemetry::{TelemetryEvent, channel::TelemetrySink, events::McchSlotInfo};
 use crate::umac::subcomp::bs_frag::BsFragger;
-use crate::umac::subcomp::bs_sched::{BsChannelScheduler, CarrierDownlinkMode, PrecomputedUmacPdus, TCH_S_CAP};
+use crate::umac::subcomp::bs_sched::{BsChannelScheduler, CarrierDownlinkMode, PrecomputedUmacPdus, TCH_S_CAP, Turnaround};
 use crate::umac::subcomp::fillbits;
 use crate::{MessagePrio, MessageQueue, TetraEntityTrait};
 
@@ -525,7 +525,8 @@ impl UmacBs {
 
     /// The timeslot a channel allocation assigns as a packet data channel, if it is one. A traffic
     /// allocation always carries a usage marker; the one SNDCP attaches to an SN-DATA TRANSMIT
-    /// RESPONSE has none, replaces the current channel and names a slot on the main carrier.
+    /// RESPONSE has none, replaces the current channel and names slots on the main carrier. The
+    /// highest one is the timeslot of the channel, others below it make it wider.
     fn pdch_timeslot(&self, chan_alloc: &CmceChanAllocReq) -> Option<u8> {
         if chan_alloc.usage.is_some() || chan_alloc.alloc_type != ChanAllocType::Replace {
             return None;
@@ -533,7 +534,65 @@ impl UmacBs {
         if chan_alloc.carrier.is_some_and(|c| c != self.main_carrier()) {
             return None;
         }
-        chan_alloc.timeslots.iter().position(|&set| set).map(|i| i as u8 + 1)
+        chan_alloc.timeslots.iter().rposition(|&set| set).map(|i| i as u8 + 1)
+    }
+
+    /// Tells the MSs whose packet data channel a call has made narrower which timeslots are left (TS
+    /// 100 392-2 clause 23.5.4.2.1 a). It has to reach them within N.208 = 3 frames, or they take the
+    /// whole channel for gone when they see the call on their slot (clause 23.5.6.1.1).
+    fn announce_narrowed_packet_channels(&mut self) {
+        for (issi, timeslots) in self.channel_scheduler.take_pdch_narrowed() {
+            let addr = TetraAddress::issi(issi);
+            let alloc = CmceChanAllocReq {
+                usage: None,
+                carrier: None,
+                timeslots,
+                alloc_type: ChanAllocType::Replace,
+                ul_dl_assigned: UlDlAssignment::Both,
+                cell_change: false,
+            };
+            let Some(chan_alloc_element) = self.cmce_to_mac_chanalloc(&alloc, self.main_carrier()) else {
+                continue;
+            };
+            let mut pdu = MacResource {
+                fill_bits: false,
+                pos_of_grant: 0,
+                encryption_mode: self.dl_encryption_mode(addr),
+                random_access_flag: false,
+                length_ind: 0,
+                addr: Some(addr),
+                event_label: None,
+                usage_marker: None,
+                power_control_element: None,
+                slot_granting_element: None,
+                chan_alloc_element: Some(chan_alloc_element),
+            };
+            pdu.update_len_and_fill_ind(0);
+            self.channel_scheduler.pdch_enqueue_first(issi, pdu);
+        }
+    }
+
+    /// How a radio changes between receiving and transmitting, from its class of MS
+    fn turnaround(&self, issi: u32) -> Turnaround {
+        match self.config.state_read().radio_classes.get(&issi) {
+            Some(class) if class.duplex => Turnaround::Duplex,
+            Some(class) if class.fast_switching => Turnaround::Fast,
+            _ => Turnaround::Slow,
+        }
+    }
+
+    /// Lets the LLC know how many timeslots the packet data channels have, so that it hands down
+    /// enough segments to fill them.
+    fn publish_packet_channel_widths(&mut self) {
+        let unchanged = {
+            let state = self.config.state_read();
+            self.channel_scheduler.pdch_widths().count() == state.packet_channel_widths.len()
+                && self.channel_scheduler.pdch_widths().all(|(issi, width)| state.packet_channel_widths.get(&issi) == Some(&width))
+        };
+        if !unchanged {
+            let widths = self.channel_scheduler.pdch_widths().collect();
+            self.config.state_write().packet_channel_widths = widths;
+        }
     }
 
     fn validate_chan_alloc(&self, chan_alloc: &CmceChanAllocReq, carrier_num: u16) -> bool {
@@ -2136,7 +2195,7 @@ impl UmacBs {
         let encryption_mode = prim.air_interface_encryption.map(|v| (v != 0) as u8).unwrap_or_else(|| self.dl_encryption_mode(prim.main_address));
         let individual = prim.main_address.ssi_type != SsiType::Gssi;
         let on_pdch = individual && self.channel_scheduler.pdch_of(prim.main_address.ssi).is_some();
-        let chan_alloc = prim.chan_alloc.filter(|ca| {
+        let mut chan_alloc = prim.chan_alloc.filter(|ca| {
             // With stealing permission an allocation without a usage marker only names the slot to
             // steal from. It is no order to go there once nothing can be stolen.
             let names_stealing_slot = prim.stealing_permission && ca.usage.is_none();
@@ -2148,6 +2207,7 @@ impl UmacBs {
         // usage marker. Any other allocation sent to that MS (SNDCP's end-of-data QuitAndGo, or a
         // traffic channel for a call) takes it off again.
         let pdch_ts = chan_alloc.as_ref().filter(|_| individual).and_then(|ca| self.pdch_timeslot(ca));
+        let mut pdch_slots = [false; 4];
         let released = chan_alloc.as_ref().is_some_and(|ca| ca.alloc_type == ChanAllocType::QuitAndGo && ca.usage.is_none());
         let leaves_pdch = pdch_ts.is_none() && chan_alloc.is_some() && individual;
         if let Some(ts) = pdch_ts {
@@ -2163,6 +2223,13 @@ impl UmacBs {
                     tx_reporter.mark_discarded();
                 }
                 return;
+            }
+            // Calls come first on the other timeslots as well
+            if let Some(chan_alloc) = &mut chan_alloc {
+                for other in 1..ts {
+                    chan_alloc.timeslots[other as usize - 1] &= self.channel_scheduler.pdch_available(other);
+                }
+                pdch_slots = chan_alloc.timeslots;
             }
         } else if let Some(chan_alloc) = &chan_alloc {
             self.note_traffic_encryption(prim.main_address, chan_alloc, encryption_mode != 0);
@@ -2205,6 +2272,8 @@ impl UmacBs {
             }
         }
 
+        self.offer_group_call_on_packet_channels(&pdu, &sdu);
+
         // Normal control signalling must stay on the primary MCCH even when the
         // embedded chan_alloc points at a secondary traffic carrier. Secondary
         // BCCH carriers in `SecondaryBcchNoMcch` mode intentionally have no MCCH,
@@ -2215,13 +2284,49 @@ impl UmacBs {
 
         // The allocation itself was queued on the channel the MS is on now. From here on the MS is
         // on (or off) the packet data channel, and the scheduler routes and advertises accordingly.
-        if let Some(ts) = pdch_ts {
-            self.channel_scheduler.pdch_join(ts, prim.main_address.ssi);
+        if pdch_ts.is_some() {
+            let turnaround = self.turnaround(prim.main_address.ssi);
+            self.channel_scheduler.pdch_join_slots(pdch_slots, prim.main_address.ssi, turnaround);
         } else if released {
             self.channel_scheduler.pdch_leave(prim.main_address.ssi);
         } else if leaves_pdch {
             self.channel_scheduler.pdch_lost(prim.main_address.ssi, "allocated another channel");
             self.report_left_packet_channel(queue);
+        }
+    }
+
+    /// An MS on a packet data channel does not listen to the MCCH. A PDU that sends a group to a traffic
+    /// channel, the D-SETUP and its repetitions, also goes out on the packet data channels where an MS
+    /// has that group attached: "a MS can be offered a group call on the PDCH and the MS may accept the
+    /// group call" (TS 100 392-2 clause 28.3.4.2 e). In the hangtime of a call nobody talks, and the MS
+    /// is left where it is.
+    fn offer_group_call_on_packet_channels(&mut self, pdu: &MacResource, sdu: &BitBuffer) {
+        let Some(group) = pdu.addr.filter(|addr| addr.ssi_type == SsiType::Gssi) else {
+            return;
+        };
+        let Some(alloc) = pdu.chan_alloc_element.as_ref().filter(|_| pdu.usage_marker.is_some()) else {
+            return;
+        };
+        let state = self.config.state_read();
+        let mut offers: Vec<u8> = self
+            .channel_scheduler
+            .pdch_members()
+            .filter(|&(ssi, _)| state.subscribers.is_attached_to(ssi, group.ssi))
+            .map(|(_, ts)| ts)
+            .collect();
+        drop(state);
+        offers.sort_unstable();
+        offers.dedup();
+        if offers.is_empty() {
+            return;
+        }
+        let call = self.scheduler_for(alloc.carrier_num);
+        if (1..=4u8).any(|ts| alloc.ts_assigned[ts as usize - 1] && call.is_hangtime(ts)) {
+            return;
+        }
+        for ts in offers {
+            tracing::info!("rx_ul_tma_unitdata_req: group call of {} is offered on the packet data channel ts {}", group.ssi, ts);
+            self.channel_scheduler.pdch_enqueue_group(ts, pdu.clone(), sdu.clone());
         }
     }
 
@@ -2621,6 +2726,7 @@ impl UmacBs {
                 dl_media_source: circuit.dl_media_source,
             };
             self.scheduler_for_mut(carrier_num).create_circuit(d, c);
+            self.announce_narrowed_packet_channels();
             self.report_left_packet_channel(queue);
 
             // Do NOT arm the UL inactivity (stuck-transmitter) timer merely because a
@@ -3030,6 +3136,7 @@ impl UmacBs {
             | CallControl::NetworkCircuitRelease { .. }
             | CallControl::SiteCallPriority { .. }
             | CallControl::EmergencyEnded { .. }
+            | CallControl::GroupCallReleased { .. }
             | CallControl::SiteHandoverPrepare { .. }
             | CallControl::SiteForwardRegistration { .. }
             | CallControl::SiteForwardRegistrationResult { .. }
@@ -3135,6 +3242,7 @@ impl TetraEntityTrait for UmacBs {
         let mut slots = Vec::with_capacity(1 + self.secondary_channel_schedulers.len());
         slots.push(self.channel_scheduler.finalize_ts_for_tick());
         self.report_left_packet_channel(queue);
+        self.publish_packet_channel_widths();
         for scheduler in &mut self.secondary_channel_schedulers {
             if let Some(slot) = scheduler.finalize_secondary_ts_for_tick() {
                 slots.push(slot);
