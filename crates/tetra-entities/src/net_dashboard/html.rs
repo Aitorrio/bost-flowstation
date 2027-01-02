@@ -8124,11 +8124,13 @@ label.cp-chk{display:flex;flex-direction:row;align-items:center;gap:8px;font-siz
         <label class="field"><span data-i18n="wiz_dup">Duplex spacing</span><select id="wiz-dup" class="form-input" onchange="wizFreqCalc()"></select></label>
         <label class="field"><span data-i18n="cfg_custom_duplex">Custom duplex (MHz)</span><span class="wiz-field-stack"><input type="text" inputmode="decimal" id="wiz-custom-dup" class="form-input" placeholder="7.600000" onblur="normalizeMhzField(this,{min:0.025,max:100,allowEmpty:true,invalidKey:'cfg_duplex_invalid'});wizFreqCalc()" onkeydown="if(event.key==='Enter'){this.blur();}"><small data-i18n="wiz_custom_dup_hint">7.6 is filled to 7.600000 (7600000 Hz). Empty = table value.</small></span></label>
         <label class="field" style="align-items:center;cursor:pointer"><span data-i18n="wiz_reverse">Reverse operation (RX above TX)</span><span class="field-control"><span class="sw"><input type="checkbox" id="wiz-rev" onchange="wizFreqCalc()"><i></i></span></span></label>
+        <label class="field"><span>MCC</span><input type="number" id="wiz-mcc" class="form-input" min="0" max="1023" step="1"></label>
+        <label class="field"><span>MNC</span><span class="wiz-field-stack"><input type="number" id="wiz-mnc" class="form-input" min="0" max="16383" step="1"><small id="wiz-mni-hint" data-i18n="wiz_mni_hint">Country code (0 to 1023) and network code (0 to 16383) of your network, as in the codeplug of the radios.</small></span></label>
         <label class="field"><span data-i18n="cfg_colour">Colour code</span><input type="number" id="wiz-cc" class="form-input" min="0" max="63" value="1"></label>
         <label class="field"><span data-i18n="wiz_la">Location area</span><input type="number" id="wiz-la" class="form-input" min="1" max="16383" value="1"></label>
       </div>
       <div class="wiz-freq-result" id="wiz-freq-result">—</div>
-      <p class="help-text" style="margin-top:10px" data-i18n="wiz_freq_more">All RF settings are under Config → RF later.</p>
+      <p class="help-text" style="margin-top:10px" data-i18n="wiz_freq_more">All RF settings are under Config → RF later, MCC and MNC under Config → TETRA identity.</p>
       <div class="config-msg" id="wiz-freq-msg"></div>
       <div class="setup-wiz-nav">
         <button class="btn" onclick="wizPrev()" data-i18n="wiz_back">Atrás</button>
@@ -8761,7 +8763,7 @@ const LANGS={
     wiz_sdr_title:'Select SDR',wiz_sdr_help:'Scan SoapySDR devices or install a driver (SXceiver / Lime / µCell / USRP / Pluto).',wiz_device_args:'Device args',
     wiz_reboot_title:'Rebooting Pi…',wiz_reboot_body:'µCell needs a reboot so the device-tree overlay can load. The page will come back on its own.',
     wiz_reboot_confirm:'µCell driver installed. Reboot the Pi now so the board can be opened?',
-    wiz_freq_title:'Frequency',wiz_freq_help:'Enter the downlink (TX) frequency of this station. Band, offset, main carrier and the uplink (RX) are calculated from it.',wiz_dup:'Duplex spacing',wiz_dup_custom:'custom (radio table)',wiz_custom_dup_hint:'7.6 is filled to 7.600000 (7600000 Hz). Empty = table value.',wiz_reverse:'Reverse operation (RX above TX)',wiz_la:'Location area',wiz_freq_more:'All RF settings are under Config → RF later.',wiz_freq_line:'Band {band} · Offset {offset} Hz · Main carrier {carrier}',
+    wiz_freq_title:'Frequency',wiz_freq_help:'Enter the downlink (TX) frequency of this station. Band, offset, main carrier and the uplink (RX) are calculated from it.',wiz_dup:'Duplex spacing',wiz_dup_custom:'custom (radio table)',wiz_custom_dup_hint:'7.6 is filled to 7.600000 (7600000 Hz). Empty = table value.',wiz_reverse:'Reverse operation (RX above TX)',wiz_la:'Location area',wiz_freq_more:'All RF settings are under Config → RF later, MCC and MNC under Config → TETRA identity.',wiz_mni_hint:'Country code (0 to 1023) and network code (0 to 16383) of your network, as in the codeplug of the radios.',wiz_mni_networks:'This station has several networks: set MCC and MNC on the Infrastructure page.',wiz_freq_line:'Band {band} · Offset {offset} Hz · Main carrier {carrier}',
     wiz_params_title:'RF / Network / Brew',wiz_params_help:'Use the Config tab forms for full editing, or keep the example defaults for now.',
     wiz_use_defaults:'Use current config defaults',wiz_open_config:'Open Config forms',
     wiz_rf_title:'Enable RF',wiz_rf_help:'Sets phy_io.backend = SoapySdr, writes the device string, and restarts the service.',
@@ -9561,7 +9563,7 @@ const LANGS={
     wiz_sdr_title:'SDR wählen',wiz_sdr_help:'SoapySDR-Geräte scannen oder Treiber installieren (SXceiver / Lime / µCell / USRP / Pluto).',wiz_device_args:'Device-Argumente',
     wiz_reboot_title:'Pi wird neu gestartet…',wiz_reboot_body:'µCell braucht einen Neustart, damit das Device-Tree-Overlay geladen wird. Die Seite kommt von selbst zurück.',
     wiz_reboot_confirm:'µCell-Treiber installiert. Pi jetzt neu starten, damit das Board geöffnet werden kann?',
-    wiz_freq_title:'Frequenz',wiz_freq_help:'Downlink-(TX-)Frequenz dieser Station eingeben. Band, Offset, Main Carrier und Uplink (RX) werden daraus berechnet.',wiz_dup:'Duplexabstand',wiz_dup_custom:'eigener (Tabelle im Funkgerät)',wiz_custom_dup_hint:'7,6 wird zu 7.600000 (7600000 Hz). Leer = Tabellenwert.',wiz_reverse:'Reverse operation (RX über TX)',wiz_la:'Location Area',wiz_freq_more:'Alle RF-Einstellungen später unter Config → RF.',wiz_freq_line:'Band {band} · Offset {offset} Hz · Main Carrier {carrier}',
+    wiz_freq_title:'Frequenz',wiz_freq_help:'Downlink-(TX-)Frequenz dieser Station eingeben. Band, Offset, Main Carrier und Uplink (RX) werden daraus berechnet.',wiz_dup:'Duplexabstand',wiz_dup_custom:'eigener (Tabelle im Funkgerät)',wiz_custom_dup_hint:'7,6 wird zu 7.600000 (7600000 Hz). Leer = Tabellenwert.',wiz_reverse:'Reverse operation (RX über TX)',wiz_la:'Location Area',wiz_freq_more:'Alle RF-Einstellungen später unter Config → RF, MCC und MNC unter Config → TETRA-Identität.',wiz_mni_hint:'Landeskennung (0 bis 1023) und Netzkennung (0 bis 16383) deines Netzes, wie im Codeplug der Funkgeräte.',wiz_mni_networks:'Diese Station hat mehrere Netze: MCC und MNC auf der Seite Infrastruktur einstellen.',wiz_freq_line:'Band {band} · Offset {offset} Hz · Main Carrier {carrier}',
     wiz_params_title:'RF / Netz / Brew',wiz_params_help:'Nutze die Formulare im Tab Config für die volle Bearbeitung oder behalte vorerst die Beispielwerte.',
     wiz_use_defaults:'Aktuelle Standardwerte verwenden',wiz_open_config:'Config öffnen',
     wiz_rf_title:'RF aktivieren',wiz_rf_help:'Setzt phy_io.backend = SoapySdr, speichert device und startet den Dienst neu.',
@@ -11013,7 +11015,7 @@ const LANGS={
     wiz_sdr_title:'Seleccionar SDR',wiz_sdr_help:'Escanea dispositivos SoapySDR o instala un driver (SXceiver / Lime / µCell / USRP / Pluto).',wiz_device_args:'Argumentos device',
     wiz_reboot_title:'Reiniciando la Pi…',wiz_reboot_body:'µCell necesita reiniciar para cargar el overlay del device-tree. La página volverá sola.',
     wiz_reboot_confirm:'Driver µCell instalado. ¿Reiniciar la Pi ahora para que la placa se pueda abrir?',
-    wiz_freq_title:'Frecuencia',wiz_freq_help:'Introduce la frecuencia de bajada (TX) de esta estación. Banda, offset, main carrier y subida (RX) se calculan a partir de ella.',wiz_dup:'Separación dúplex',wiz_dup_custom:'propia (tabla de la radio)',wiz_custom_dup_hint:'7,6 se completa a 7.600000 (7600000 Hz). Vacío = valor de tabla.',wiz_reverse:'Operación inversa (RX por encima de TX)',wiz_la:'Location area',wiz_freq_more:'Todos los ajustes RF, más tarde en Config → RF.',wiz_freq_line:'Banda {band} · Offset {offset} Hz · Main carrier {carrier}',
+    wiz_freq_title:'Frecuencia',wiz_freq_help:'Introduce la frecuencia de bajada (TX) de esta estación. Banda, offset, main carrier y subida (RX) se calculan a partir de ella.',wiz_dup:'Separación dúplex',wiz_dup_custom:'propia (tabla de la radio)',wiz_custom_dup_hint:'7,6 se completa a 7.600000 (7600000 Hz). Vacío = valor de tabla.',wiz_reverse:'Operación inversa (RX por encima de TX)',wiz_la:'Location area',wiz_freq_more:'Todos los ajustes RF, más tarde en Config → RF; MCC y MNC en Config → TETRA identity.',wiz_mni_hint:'Código de país (0 a 1023) y código de red (0 a 16383) de tu red, como en el codeplug de las radios.',wiz_mni_networks:'Esta estación tiene varias redes: configura MCC y MNC en la página Infraestructura.',wiz_freq_line:'Banda {band} · Offset {offset} Hz · Main carrier {carrier}',
     wiz_params_title:'RF / Red / Brew',wiz_params_help:'Usa los formularios de Config para editar todo, o mantén los valores por defecto.',
     wiz_use_defaults:'Usar valores actuales por defecto',wiz_open_config:'Abrir Config',
     wiz_rf_title:'Activar RF',wiz_rf_help:'Pone phy_io.backend = SoapySdr, guarda el device y reinicia el servicio.',
@@ -13161,6 +13163,8 @@ const LANGS={
     "wiz_reverse": "Funcionamento inverso (RX acima de TX)",
     "wiz_la": "Área de localização",
     "wiz_freq_more": "Depois de concluir o assistente, encontrará todas as definições de RF em Configuração → RF.",
+    "wiz_mni_hint": "Código do país (0 a 1023) e código da rede (0 a 16383) da sua rede, como no codeplug dos rádios.",
+    "wiz_mni_networks": "Esta estação tem várias redes: defina o MCC e o MNC na página Infraestrutura.",
     "wiz_freq_line": "Banda {band} · Desvio {offset} Hz · Portadora principal {carrier}",
     "rf_cal_title": "Calibração do ganho de RX",
     "rf_cal_help": "Destina-se ao LimeSDR e a placas SX1255/SX1257 sem amplificador de potência (PA), como o SXceiver e a µCell. Varre os ganhos do LNA e do PGA, mede o ruído de fundo e a fuga de LO/DC e recomenda valores de ganho. Perturba brevemente a receção e repõe os ganhos atuais no fim.",
@@ -15145,6 +15149,8 @@ const LANGS={
     "wiz_reverse": "Mode inversé (fréquence RX supérieure à la fréquence TX)",
     "wiz_la": "Zone de localisation",
     "wiz_freq_more": "Vous retrouverez tous les réglages RF dans Configuration → RF.",
+    "wiz_mni_hint": "Code pays (0 à 1023) et code réseau (0 à 16383) de votre réseau, comme dans le codeplug des radios.",
+    "wiz_mni_networks": "Cette station a plusieurs réseaux : réglez le MCC et le MNC sur la page Infrastructure.",
     "wiz_freq_line": "Bande {band} · Décalage {offset} Hz · Porteuse principale {carrier}",
     "rf_cal_title": "Étalonnage du gain RX",
     "rf_cal_help": "Pour les cartes SX1255/SX1257 sans amplificateur de puissance (SXceiver, µCell) et les LimeSDR. La station fait varier les gains LNA et PGA, mesure le bruit de fond et les fuites LO/DC, puis recommande des gains. La réception est brièvement perturbée. Les gains initiaux sont rétablis à la fin.",
@@ -27288,9 +27294,20 @@ async function wizFreqLoad(){
       const rev=document.getElementById('wiz-rev');if(rev)rev.checked=!!cell.reverse_operation;
       if(cell.colour_code!=null)vcSet('wiz-cc',cell.colour_code);
       if(cell.location_area!=null)vcSet('wiz-la',cell.location_area);
+      const net=d?.net_info||{};
+      if(net.mcc!=null)vcSet('wiz-mcc',net.mcc);
+      if(net.mnc!=null)vcSet('wiz-mnc',net.mnc);
       wizFreqOffset=Number(cell.freq_offset)||0;
     }
   }catch(e){/* keep defaults */}
+  try{ // several networks: each has its own code, set on the Infrastructure page
+    const r=await fetch('/api/setup/brew',{credentials:'same-origin',cache:'no-store'});
+    if(r.ok&&(await r.json()).networks){
+      for(const id of ['wiz-mcc','wiz-mnc']){const el=document.getElementById(id);if(el)el.disabled=true;}
+      const h=document.getElementById('wiz-mni-hint');
+      if(h){h.setAttribute('data-i18n','wiz_mni_networks');h.textContent=t('wiz_mni_networks');}
+    }
+  }catch(e){/* the station checks it again when saving */}
   wizFreqLoaded=true;
   wizFreqCalc();
 }
@@ -27319,13 +27336,18 @@ function wizFreqCalc(){
 async function wizSaveFrequency(){
   const v=wizFreqInputs();
   const msg=document.getElementById('wiz-freq-msg');
-  if(v.txHz==null){wizNext();return;} // nothing entered: keep the config as it is
-  const r=wizFreqCalc();
-  if(!r)return;
+  // Empty or switched off (several networks): the network code stays as it is.
+  const code=id=>{const el=document.getElementById(id);return (!el||el.disabled||(el.value===''&&!el.validity.badInput))?null:Number(el.value||NaN);};
+  const mcc=code('wiz-mcc'), mnc=code('wiz-mnc');
+  const bad=(n,max)=>!Number.isInteger(n)||n<0||n>max;
+  if((mcc!=null||mnc!=null)&&(bad(mcc,1023)||bad(mnc,16383))){if(msg)msg.textContent=t('wiz_mni_hint');return;}
+  if(v.txHz==null&&mcc==null){wizNext();return;} // nothing entered: keep the config as it is
+  const r=v.txHz==null?null:wizFreqCalc();
+  if(v.txHz!=null&&!r)return;
   const cc=Number(document.getElementById('wiz-cc')?.value), la=Number(document.getElementById('wiz-la')?.value);
   try{
     const resp=await fetch('/api/setup/frequency',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({tx_freq:v.txHz,rx_freq:r.rx,freq_band:r.band,main_carrier:r.carrier,freq_offset:r.offset,
+      body:JSON.stringify(!r?{mcc,mnc}:{mcc,mnc,tx_freq:v.txHz,rx_freq:r.rx,freq_band:r.band,main_carrier:r.carrier,freq_offset:r.offset,
         duplex_spacing:v.dupId,custom_duplex_spacing:v.customHz,reverse_operation:v.reverse,colour_code:cc,location_area:la})});
     if(!resp.ok){if(msg)msg.textContent=await resp.text();return;}
   }catch(e){if(msg)msg.textContent=String(e);return;}

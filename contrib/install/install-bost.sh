@@ -330,8 +330,8 @@ tx_freq = 438025000.0
 rx_freq = 433025000.0
 
 [net_info]
-mcc = 204
-mnc = 1337
+mcc = 901
+mnc = 9999
 
 [cell_info]
 freq_band = 4
