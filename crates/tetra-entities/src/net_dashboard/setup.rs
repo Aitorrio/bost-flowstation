@@ -420,14 +420,42 @@ pub fn set_station_language(config_path: &str, language: &str) -> Result<String,
 }
 
 /// Setup wizard "Frequency" step: write TX/RX frequency (`[phy_io.soapysdr]`) and band, carrier,
-/// offset, duplex, reverse operation, colour code and location area (`[cell_info]`). The whole
-/// config is validated before it is written; nothing is restarted.
+/// offset, duplex, reverse operation, colour code and location area (`[cell_info]`), and the
+/// network code `mcc` / `mnc` (`[net_info]`). Without `mcc` and `mnc` the network code stays as it
+/// is; without `tx_freq` only the network code is written. A station with several networks sets
+/// its network codes on the Infrastructure page. The whole config is validated before it is
+/// written; nothing is restarted.
 pub fn set_station_frequency(config_path: &str, v: &JsonValue) -> Result<(), String> {
+    let given = |k: &str| v.get(k).is_some_and(|x| !x.is_null());
     let int = |k: &str| v.get(k).and_then(|x| x.as_i64()).ok_or_else(|| format!("{k} missing or not a number"));
     let ranged = |k: &str, lo: i64, hi: i64| -> Result<i64, String> {
         let n = int(k)?;
         if (lo..=hi).contains(&n) { Ok(n) } else { Err(format!("{k} must be {lo}..{hi}")) }
     };
+    // MCC 10 bits, MNC 14 bits.
+    let mni = if given("mcc") || given("mnc") { Some((ranged("mcc", 0, 1023)?, ranged("mnc", 0, 16383)?)) } else { None };
+    let current = fs::read_to_string(config_path).map_err(|e| e.to_string())?;
+    let mut table: toml::Table = toml::from_str(&current).map_err(|e| format!("parse config: {e}"))?;
+    fn sub<'a>(t: &'a mut toml::Table, k: &str) -> Result<&'a mut toml::Table, String> {
+        t.entry(k.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| format!("{k} must be a table"))
+    }
+    if let Some((mcc, mnc)) = mni {
+        let mut classic = table.clone();
+        crate::net_dashboard::roaming::collapse_single_network(&mut classic);
+        if crate::net_dashboard::roaming::core_links_in_networks(&classic) {
+            return Err("this station has several networks: set MCC and MNC on the Infrastructure page".into());
+        }
+        let net = sub(&mut table, "net_info")?;
+        net.insert("mcc".into(), toml::Value::Integer(mcc));
+        net.insert("mnc".into(), toml::Value::Integer(mnc));
+        if !given("tx_freq") {
+            let rendered = crate::net_dashboard::profiles::render_keeping_comments(&current, &table)?;
+            return crate::net_dashboard::profiles::validate_and_write_toml(config_path, &rendered);
+        }
+    }
     let tx = ranged("tx_freq", 100_000_000, 1_000_000_000)?;
     let rx = ranged("rx_freq", 100_000_000, 1_000_000_000)?;
     let band = ranged("freq_band", 1, 15)?;
@@ -446,14 +474,6 @@ pub fn set_station_frequency(config_path: &str, v: &JsonValue) -> Result<(), Str
     let colour = ranged("colour_code", 0, 63)?;
     let la = ranged("location_area", 1, 16383)?;
 
-    let current = fs::read_to_string(config_path).map_err(|e| e.to_string())?;
-    let mut table: toml::Table = toml::from_str(&current).map_err(|e| format!("parse config: {e}"))?;
-    fn sub<'a>(t: &'a mut toml::Table, k: &str) -> Result<&'a mut toml::Table, String> {
-        t.entry(k.to_string())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| format!("{k} must be a table"))
-    }
     let soapy = sub(sub(&mut table, "phy_io")?, "soapysdr")?;
     soapy.insert("tx_freq".into(), toml::Value::Integer(tx));
     soapy.insert("rx_freq".into(), toml::Value::Integer(rx));
@@ -748,6 +768,52 @@ location_area = 1
             bad[k] = v.into();
             assert!(set_station_frequency(path, &bad).is_err(), "{k} = {v}");
         }
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(format!("{path}.bak"));
+    }
+
+    /// MCC and MNC of the wizard's "Frequency" step go to `[net_info]`; without them, or with a
+    /// value that is not valid, the config keeps its network code.
+    #[test]
+    fn wizard_network_code_is_written_and_loads() {
+        let p = temp_config(CONFIG);
+        let path = p.to_str().unwrap();
+        let mni = || {
+            let cfg = tetra_config::bluestation::from_toml_str(&fs::read_to_string(&p).unwrap()).unwrap();
+            (cfg.net.mcc, cfg.net.mnc)
+        };
+        let body = serde_json::json!({
+            "tx_freq": 438_200_000u64, "rx_freq": 433_200_000u64, "freq_band": 4, "main_carrier": 1528,
+            "freq_offset": 0, "duplex_spacing": 4, "custom_duplex_spacing": null,
+            "reverse_operation": false, "colour_code": 5, "location_area": 12, "mcc": 232, "mnc": 1234,
+        });
+        set_station_frequency(path, &body).unwrap();
+        assert_eq!(mni(), (232, 1234));
+
+        let mut without = body.clone();
+        without["mcc"] = JsonValue::Null;
+        without["mnc"] = JsonValue::Null;
+        set_station_frequency(path, &without).unwrap();
+        assert_eq!(mni(), (232, 1234), "left empty: kept");
+
+        // No frequency entered: only the network code is written.
+        set_station_frequency(path, &serde_json::json!({"mcc": 1023, "mnc": 16383})).unwrap();
+        assert_eq!(mni(), (1023, 16383));
+        let raw: toml::Table = toml::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(raw["phy_io"]["soapysdr"]["tx_freq"].as_integer(), Some(438_200_000));
+
+        for (k, v) in [("mcc", serde_json::json!(1024)), ("mnc", serde_json::json!(16384)), ("mcc", serde_json::json!(-1)), ("mnc", JsonValue::Null)] {
+            let mut bad = body.clone();
+            bad[k] = v.clone();
+            assert!(set_station_frequency(path, &bad).is_err(), "{k} = {v}");
+        }
+        assert_eq!(mni(), (1023, 16383));
+
+        // Several networks: their codes belong to the Infrastructure page.
+        let several = format!("network = \"home\"\n{CONFIG}\n[networks.home]\n[networks.tp]\nmcc = 901\nmnc = 1638\nvia = \"home\"\n");
+        fs::write(&p, &several).unwrap();
+        assert!(set_station_frequency(path, &body).unwrap_err().contains("Infrastructure"));
+        assert_eq!(fs::read_to_string(&p).unwrap(), several);
         let _ = fs::remove_file(&p);
         let _ = fs::remove_file(format!("{path}.bak"));
     }

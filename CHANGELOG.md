@@ -4,6 +4,11 @@ Notas para operadores. El dashboard OTA muestra las secciones posteriores a tu v
 
 English version: [`CHANGELOG_en.md`](CHANGELOG_en.md).
 
+## v0.9.1 — complemento de la configuración sencilla: MCC y MNC en el asistente
+
+- **Nuevo: MCC y MNC en el asistente de configuración.** El paso "Frecuencia" pide ahora también el código de país y el código de red de tu red. Antes, una estación nueva salía al aire con los valores del instalador hasta que alguien los cambiaba en Config → TETRA identity. Una estación con varias redes los configura en la página Infraestructura, como antes. Gracias a Didi, DK7TD, por el aviso.
+- **Las instalaciones nuevas empiezan con 901/9999** en lugar de 204/1337 (204 es Países Bajos). Las estaciones ya instaladas conservan sus valores.
+
 ## v0.9.0 — WAP en varias ranuras, fin de una llamada de grupo en todas las estaciones
 
 - **Corregido: la página RF se quedaba vacía con un sample rate de 300 kHz.** El espectro, la cascada, la constelación y los valores de calidad de TX no aparecían nunca, por ejemplo con una µCell a 0,3 MHz. Ahora también se muestran a esa frecuencia de muestreo. La señal emitida no cambia. Probado en simulación, todavía no en una µCell.
